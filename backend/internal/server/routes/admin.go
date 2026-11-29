@@ -692,6 +692,8 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpA
 		// gptniubi：OpenAI 分组优先级严格分档开关
 		adminSettings.GET("/openai-priority-tier", h.Admin.Setting.GetOpenAIPriorityTierSettings)
 		adminSettings.PUT("/openai-priority-tier", h.Admin.Setting.UpdateOpenAIPriorityTierSettings)
+		adminSettings.GET("/openai-fill-instructions", h.Admin.Setting.GetOpenAIFillInstructionsSettings)
+		adminSettings.PUT("/openai-fill-instructions", h.Admin.Setting.UpdateOpenAIFillInstructionsSettings)
 		// 面板 API 限流配置
 		adminSettings.GET("/panel-rate-limit", h.Admin.Setting.GetPanelRateLimitSettings)
 		adminSettings.PUT("/panel-rate-limit", h.Admin.Setting.UpdatePanelRateLimitSettings)

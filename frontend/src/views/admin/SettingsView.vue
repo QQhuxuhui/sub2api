@@ -5164,6 +5164,7 @@
               </div>
 
               <OpenAIPriorityTierGroups v-if="form.openai_advanced_scheduler_enabled" />
+              <OpenAIFillInstructionsGroups />
 
               <div
                 v-if="form.openai_advanced_scheduler_enabled"
@@ -9075,6 +9076,7 @@ import {
 } from "@/composables/useStepUp";
 import AdminAccessKeysSettings from "@/components/admin/settings/AdminAccessKeysSettings.vue";
 import OpenAIPriorityTierGroups from "@/components/admin/settings/OpenAIPriorityTierGroups.vue";
+import OpenAIFillInstructionsGroups from "@/components/admin/settings/OpenAIFillInstructionsGroups.vue";
 import TotpStepUpDialog from "@/components/auth/TotpStepUpDialog.vue";
 import { affiliatesAPI, type AffiliateAdminEntry, type SimpleUser as AffiliateSimpleUser } from "@/api/admin/affiliates";
 import { extractApiErrorMessage, extractI18nErrorMessage } from "@/utils/apiError";
