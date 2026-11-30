@@ -43,6 +43,13 @@ func TestFillInstructionsEcho_Record(t *testing.T) {
 		})
 	}
 
+	t.Run("oversized blank is not restored", func(t *testing.T) {
+		c := filledEchoContext(t, s, account, `{"instructions":"`+strings.Repeat(" ", openAIFillInstructionsEchoMaxBytes)+`","input":"hi"}`)
+		require.Nil(t, openAIFilledInstructionsOriginal(c, account))
+		ok := filledEchoContext(t, s, account, `{"instructions":"`+strings.Repeat(" ", openAIFillInstructionsEchoMaxBytes-2)+`","input":"hi"}`)
+		require.Len(t, openAIFilledInstructionsOriginal(ok, account), openAIFillInstructionsEchoMaxBytes)
+	})
+
 	t.Run("present is not recorded", func(t *testing.T) {
 		c := fillInstructionsContext("/v1/responses", 4)
 		s.fillOpenAIEmptyInstructions(c, account, []byte(`{"instructions":".","input":"hi"}`))

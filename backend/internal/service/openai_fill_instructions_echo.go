@@ -18,6 +18,11 @@ import (
 
 const openAIFillInstructionsEchoKey = "gptniubi.openai_fill_instructions_original"
 
+// openAIFillInstructionsEchoMaxBytes 是要还原的原值上限。上游可能在每个流事件里
+// 回显 instructions，还原会按事件数复制原值；超长的纯空白原值不还原（下游看到
+// "."），避免放大内存和撑爆流式首包缓冲。正常客户端不会发这么长的空白。
+const openAIFillInstructionsEchoMaxBytes = 1024
+
 // openAIFillInstructionsEchoPaths 是响应里可能回显 instructions 的位置：流式事件的
 // response.instructions；非流式体（含 SSE 转非流式取出的终态，可能不带 object）的
 // 顶层 instructions；非流式出口接受的 data / data.response 包装。
@@ -44,13 +49,16 @@ func clearOpenAIFilledInstructions(c *gin.Context) {
 }
 
 // markOpenAIFilledInstructions 记下补点前的 instructions：缺失或 null 记为 null，
-// 其余（"" 或纯空白串）记其 JSON 文本。字符串字面量不含裸换行，写回 SSE data 行不拆帧。
+// 其余（"" 或纯空白串）记其 JSON 文本；超过上限时不记（不还原）。字符串字面量不含裸换行，写回 SSE data 行不拆帧。
 func markOpenAIFilledInstructions(c *gin.Context, accountID int64, original gjson.Result) {
 	if c == nil {
 		return
 	}
 	raw := []byte("null")
 	if original.Exists() && original.Type != gjson.Null && original.Raw != "" {
+		if len(original.Raw) > openAIFillInstructionsEchoMaxBytes {
+			return
+		}
 		raw = append([]byte(nil), original.Raw...)
 	}
 	c.Set(openAIFillInstructionsEchoKey, &openAIFilledInstructionsRecord{accountID: accountID, raw: raw})
