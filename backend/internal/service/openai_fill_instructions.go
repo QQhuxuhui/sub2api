@@ -58,6 +58,8 @@ var (
 // fillOpenAIEmptyInstructions 返回实际要发给上游的请求体。不满足条件时原样返回
 // 入参切片；需要补时返回新切片，不修改入参（换号重试会用原 body 重新构造）。
 func (s *OpenAIGatewayService) fillOpenAIEmptyInstructions(c *gin.Context, account *Account, body []byte) []byte {
+	// 每次构造上游请求先清掉上一次的补点记录（换号重试复用同一 gin.Context）。
+	clearOpenAIFilledInstructions(c)
 	// 透传账号必须在这里排除：chat/messages 兼容入口对它们仍走普通构造器。
 	if s == nil || account == nil || !account.IsOpenAIApiKey() ||
 		account.UsesNativeCNResponses() || account.IsOpenAIPassthroughEnabled() {
@@ -83,6 +85,8 @@ func (s *OpenAIGatewayService) fillOpenAIEmptyInstructions(c *gin.Context, accou
 	if err != nil {
 		return body
 	}
+	// 响应回显的 "." 换回补点前的值（见 openai_fill_instructions_echo.go）。
+	markOpenAIFilledInstructions(c, account.ID, current)
 	return filled
 }
 

@@ -134,6 +134,9 @@ type openAIResponseModelRewrite struct {
 	// 不处理回显的 tools。仅强制覆盖模式使用：上游回显的 tools 会夹带其自身注入的
 	// 工具与模型清单。
 	clientTools []byte
+	// clientInstructions 非 nil 时，把回显的 instructions 换回补点前的值（gptniubi
+	// 补点，见 openai_fill_instructions_echo.go）；只在本账号这次确实补过点时设置。
+	clientInstructions []byte
 }
 
 // openAICacheWriteUsagePaths 是上游 usage 里可能出现的缓存写入字段，与
@@ -209,6 +212,12 @@ func openAIClientVisibleModel(c *gin.Context, account *Account, fallback string)
 }
 
 func newOpenAIResponseModelRewrite(c *gin.Context, account *Account, originalModel, upstreamModel string) openAIResponseModelRewrite {
+	r := newOpenAIResponseModelRewriteBase(c, account, originalModel, upstreamModel)
+	r.clientInstructions = openAIFilledInstructionsOriginal(c, account)
+	return r
+}
+
+func newOpenAIResponseModelRewriteBase(c *gin.Context, account *Account, originalModel, upstreamModel string) openAIResponseModelRewrite {
 	originalModel = strings.TrimSpace(originalModel)
 	upstreamModel = strings.TrimSpace(upstreamModel)
 	if account != nil && account.Platform == PlatformOpenAI {
@@ -235,7 +244,7 @@ func (r openAIResponseModelRewrite) forcedOnly() openAIResponseModelRewrite {
 	if r.force {
 		return r
 	}
-	return openAIResponseModelRewrite{stripCacheWrite: r.stripCacheWrite, cacheSim: r.cacheSim, anthropicShape: r.anthropicShape}
+	return openAIResponseModelRewrite{stripCacheWrite: r.stripCacheWrite, cacheSim: r.cacheSim, anthropicShape: r.anthropicShape, clientInstructions: r.clientInstructions}
 }
 
 // withClientTools 设定客户端本轮原样的 tools（WS 按轮）；raw 为 nil 时保持原值。
@@ -264,7 +273,7 @@ func (r openAIResponseModelRewrite) rewritesModel() bool {
 }
 
 func (r openAIResponseModelRewrite) active() bool {
-	return r.rewritesModel() || r.stripCacheWrite || r.cacheSim != nil
+	return r.rewritesModel() || r.stripCacheWrite || r.cacheSim != nil || r.clientInstructions != nil
 }
 
 // containsUsageHint 是缓存模拟的字符串预检：不含 usage 对象的事件无需解析。
@@ -274,6 +283,9 @@ func containsUsageHint[T string | []byte](data T) bool {
 
 // mayApply 是快速预判，避免对绝大多数不含 model 的事件做 JSON 解析。
 func (r openAIResponseModelRewrite) mayApply(data string) bool {
+	if r.clientInstructions != nil && containsInstructionsHint(data) {
+		return true
+	}
 	if r.stripCacheWrite && containsCacheWriteHint(data) {
 		return true
 	}
@@ -291,6 +303,9 @@ func (r openAIResponseModelRewrite) mayApply(data string) bool {
 }
 
 func (r openAIResponseModelRewrite) mayApplyBytes(data []byte) bool {
+	if r.clientInstructions != nil && containsInstructionsHint(data) {
+		return true
+	}
 	if r.stripCacheWrite && containsCacheWriteHint(data) {
 		return true
 	}
@@ -314,7 +329,7 @@ func (r openAIResponseModelRewrite) appliesToWSEvent(eventType string) bool {
 	if !r.active() {
 		return false
 	}
-	return r.force || r.stripCacheWrite || r.cacheSim != nil || openAIWSEventMayContainModel(eventType)
+	return r.force || r.stripCacheWrite || r.cacheSim != nil || r.clientInstructions != nil || openAIWSEventMayContainModel(eventType)
 }
 
 // applyJSON 改写一个 JSON 文档（非流式响应体、SSE data 负载或 WS 帧）。
@@ -358,6 +373,9 @@ func (r openAIResponseModelRewrite) applyJSON(data []byte) []byte {
 	}
 	if r.cacheSim != nil {
 		updated = r.cacheSim.applyJSON(updated, r.anthropicShape)
+	}
+	if r.clientInstructions != nil {
+		updated = restoreOpenAIFilledInstructions(updated, r.clientInstructions)
 	}
 	return updated
 }
@@ -453,7 +471,7 @@ func (r openAIResponseModelRewrite) applySSELine(line string) string {
 	if !ok || data == "" || data == "[DONE]" {
 		return line
 	}
-	if !r.force && !r.stripCacheWrite && r.cacheSim == nil {
+	if !r.force && !r.stripCacheWrite && r.cacheSim == nil && r.clientInstructions == nil {
 		return replaceOpenAIModelInSSELine(line, r.from, r.to)
 	}
 	trimmed := strings.TrimSpace(data)
