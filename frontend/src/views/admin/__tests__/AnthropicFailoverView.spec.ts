@@ -131,6 +131,19 @@ describe('AnthropicFailoverView', () => {
     expect(showError).toHaveBeenCalledWith('rule "x": status 429 already switches accounts')
   })
 
+  it('shows the cache fill panel on its own tab without loading the rule table', async () => {
+    const wrapper = mount(AnthropicFailoverView, {
+      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Icon: true, AnthropicCacheFillPanel: { template: '<div data-test="cache-fill-stub" />' } } }
+    })
+    await flushPromises()
+    getOverview.mockClear()
+    await wrapper.find('[data-test="failover-platform-cacheFill"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-test="cache-fill-stub"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="failover-save"]').exists()).toBe(false)
+    expect(getOverview).not.toHaveBeenCalled()
+  })
+
   it('switches to the OpenAI table with OpenAI groups and no stream statistics', async () => {
     getAll.mockImplementation(async (platform: string) =>
       platform === 'openai' ? [{ id: 45, name: '国模' }] : [{ id: 18, name: 'G18' }]

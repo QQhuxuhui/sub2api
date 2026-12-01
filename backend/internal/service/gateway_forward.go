@@ -210,6 +210,10 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		return s.handleWebSearchEmulation(ctx, c, account, parsed)
 	}
 
+	// 缓存断点兜底（分组开关，见 gateway_anthropic_cache_fill.go）
+	cacheFill := s.beginAnthropicCacheFill(ctx, c, account)
+	defer cacheFill.finish(&result, &err)
+
 	if account != nil && account.IsAnthropicAPIKeyPassthroughEnabled() {
 		passthroughBody := parsed.Body.Bytes()
 		passthroughModel := parsed.Model
@@ -466,6 +470,12 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		}
 	}
 
+	if filled, ok := cacheFill.apply(body, reqModel); ok {
+		if err := replaceBody(filled); err != nil {
+			return nil, err
+		}
+	}
+
 	// 重试循环
 	var resp *http.Response
 	lastWireBody := body
@@ -500,6 +510,22 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 				token = rotatedToken
 				retriedRotatedToken = true
 				continue
+			}
+		}
+
+		// 补的缓存断点被拒（400/422）：去掉补点在同账号重发一次，耗时不计入重试预算
+		if cacheFill.shouldRevert(resp) {
+			revertResp, revertWire, probeElapsed, revertErr := s.revertAnthropicCacheFill(ctx, c, account, resp, cacheFill, anthropicCacheFillResend{
+				token: token, tokenType: tokenType, model: reqModel, stream: reqStream, mimic: shouldMimicClaudeCode, proxyURL: proxyURL, tlsProfile: tlsProfile,
+			})
+			retryStart = retryStart.Add(probeElapsed)
+			if revertErr != nil {
+				return nil, revertErr
+			}
+			resp, lastWireBody = revertResp, revertWire
+			if err := replaceBody(cacheFill.Original()); err != nil {
+				_ = resp.Body.Close()
+				return nil, err
 			}
 		}
 

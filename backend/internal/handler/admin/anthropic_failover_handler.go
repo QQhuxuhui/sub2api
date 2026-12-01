@@ -9,12 +9,13 @@ import (
 
 // AnthropicFailoverHandler 管理端「Anthropic 换号规则」页：规则表、分组开关与换号统计。
 type AnthropicFailoverHandler struct {
-	policyService *service.AnthropicFailoverPolicyService
+	policyService    *service.AnthropicFailoverPolicyService
+	cacheFillService *service.AnthropicCacheFillService
 }
 
 // NewAnthropicFailoverHandler 构造。
-func NewAnthropicFailoverHandler(policyService *service.AnthropicFailoverPolicyService) *AnthropicFailoverHandler {
-	return &AnthropicFailoverHandler{policyService: policyService}
+func NewAnthropicFailoverHandler(policyService *service.AnthropicFailoverPolicyService, cacheFillService *service.AnthropicCacheFillService) *AnthropicFailoverHandler {
+	return &AnthropicFailoverHandler{policyService: policyService, cacheFillService: cacheFillService}
 }
 
 // Overview GET /admin/anthropic-failover

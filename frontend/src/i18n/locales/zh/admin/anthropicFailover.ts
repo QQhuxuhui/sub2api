@@ -8,7 +8,8 @@ export default {
     platforms: {
       aria: '平台',
       anthropic: 'Anthropic',
-      openai: 'OpenAI'
+      openai: 'OpenAI',
+      cacheFill: '缓存兜底'
     },
     groups: {
       title: '启用分组',
@@ -52,6 +53,19 @@ export default {
     stream: {
       title: '流内报错换号',
       hint: '上游只发过心跳就在流里报错时自动换号，不经过规则表'
+    },
+    cacheFill: {
+      title: '缓存断点兜底',
+      hint: '请求的 messages 和顶层都没有 cache_control 时，在最后一条消息补一个断点；上游拒绝则去掉重发。仅 API Key 账号、非透传、/v1/messages。',
+      modes: { off: '关', observe: '观察', apply: '生效' },
+      group: '分组',
+      mode: '模式',
+      filters: '名单',
+      userIds: '用户 ID',
+      apiKeyIds: '令牌 ID',
+      idsPlaceholder: '留空不限，逗号或换行分隔',
+      invalidIds: '名单只能填正整数 ID',
+      empty: '没有 Anthropic 分组'
     },
     recent: {
       title: '最近事件',

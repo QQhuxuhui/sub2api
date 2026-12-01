@@ -62,6 +62,9 @@ type GatewayHandler struct {
 	maxAccountSwitchesGemini       int
 	cfg                            *config.Config
 	settingService                 *service.SettingService
+
+	// anthropicCacheFillService 提供分组的缓存断点兜底开关；为 nil 时等同全部分组关闭。
+	anthropicCacheFillService *service.AnthropicCacheFillService
 }
 
 // NewGatewayHandler creates a new GatewayHandler
@@ -675,6 +678,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		// 策略跟随实际调度的分组；未启用的分组写入 nil 以覆盖上一分组的策略。
 		c.Request = c.Request.WithContext(service.WithAnthropicFailoverPolicy(c.Request.Context(),
 			h.anthropicFailoverPolicyService.PolicyForGroup(c.Request.Context(), currentAPIKey.GroupID)))
+		c.Request = c.Request.WithContext(service.WithAnthropicCacheFillScope(c.Request.Context(),
+			h.anthropicCacheFillService.ScopeFor(c.Request.Context(), currentAPIKey.GroupID, subject.UserID, apiKey.ID, body, h.gatewayService.ResolveAnthropicCacheFillGroupID)))
 
 		for {
 			attemptParsedReq, err := parsedReq.CloneForBody(body)

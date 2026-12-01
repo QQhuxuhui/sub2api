@@ -1,7 +1,7 @@
 <template>
   <AppLayout>
     <div class="space-y-6">
-      <div class="tabs inline-flex w-full max-w-xs sm:w-auto" role="tablist" :aria-label="t('admin.anthropicFailover.platforms.aria')">
+      <div class="tabs inline-flex w-full max-w-sm sm:w-auto" role="tablist" :aria-label="t('admin.anthropicFailover.platforms.aria')">
         <button
           v-for="option in platforms"
           :key="option"
@@ -16,7 +16,8 @@
           {{ t(`admin.anthropicFailover.platforms.${option}`) }}
         </button>
       </div>
-      <div v-if="!form" class="card p-6 text-sm text-gray-500">{{ loading ? t('common.loading') : loadError }}</div>
+      <AnthropicCacheFillPanel v-if="platform === 'cacheFill'" />
+      <div v-else-if="!form" class="card p-6 text-sm text-gray-500">{{ loading ? t('common.loading') : loadError }}</div>
       <template v-else>
         <!-- 启用分组 + 上限 -->
         <section class="card space-y-4 p-5">
@@ -204,6 +205,7 @@ import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import Icon from '@/components/icons/Icon.vue'
+import AnthropicCacheFillPanel from './AnthropicCacheFillPanel.vue'
 import { adminAPI } from '@/api/admin'
 import {
   ANTHROPIC_FAILOVER_STREAM_REASON,
@@ -216,7 +218,7 @@ import {
 import type { OpenAIFailoverConfig, OpenAIFailoverOverview } from '@/api/admin/openaiFailover'
 import { useAppStore } from '@/stores/app'
 
-type Platform = 'anthropic' | 'openai'
+type Platform = 'anthropic' | 'openai' | 'cacheFill'
 
 interface RuleRow {
   key: number
@@ -237,7 +239,7 @@ interface FormState extends Omit<AnthropicFailoverConfig, 'rules'> {
 const { t } = useI18n()
 const appStore = useAppStore()
 
-const platforms: Platform[] = ['anthropic', 'openai']
+const platforms: Platform[] = ['anthropic', 'openai', 'cacheFill']
 const platform = ref<Platform>('anthropic')
 const loading = ref(true)
 const loadError = ref('')
@@ -332,6 +334,8 @@ function selectPlatform(target: Platform) {
   recent.value = []
   groups.value = []
   streamRetryDraft.value = ''
+  // The cache fill panel loads its own data.
+  if (target === 'cacheFill') return
   load()
 }
 

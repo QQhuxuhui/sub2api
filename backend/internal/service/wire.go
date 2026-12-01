@@ -986,6 +986,7 @@ var ProviderSet = wire.NewSet(
 	NewTotpService,
 	NewErrorPassthroughService,
 	NewAnthropicFailoverPolicyService,
+	NewAnthropicCacheFillService,
 	NewOpenAIFailoverPolicyService,
 	NewTLSFingerprintProfileService,
 	ProvidePluginManager,

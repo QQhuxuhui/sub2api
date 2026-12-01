@@ -152,6 +152,8 @@ func registerAnthropicFailoverRoutes(admin *gin.RouterGroup, h *handler.Handlers
 	{
 		anthropicFailover.GET("", h.Admin.AnthropicFailover.Overview)
 		anthropicFailover.PUT("", h.Admin.AnthropicFailover.UpdateConfig)
+		anthropicFailover.GET("/cache-fill", h.Admin.AnthropicFailover.CacheFillConfig)
+		anthropicFailover.PUT("/cache-fill", h.Admin.AnthropicFailover.UpdateCacheFillConfig)
 	}
 }
 
