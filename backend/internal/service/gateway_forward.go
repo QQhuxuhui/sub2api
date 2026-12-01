@@ -493,6 +493,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 		lastWireBody = wireBody
 
 		// 发送请求
+		cacheFill.markAttempt()
 		resp, err = s.httpUpstream.DoWithTLS(upstreamReq, proxyURL, account.ID, account.Concurrency, tlsProfile)
 		if err != nil {
 			if resp != nil && resp.Body != nil {
@@ -513,7 +514,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 			}
 		}
 
-		// 补的缓存断点被拒（400/422）：去掉补点在同账号重发一次，耗时不计入重试预算
+		// 补的缓存断点被拒（400/422）：去掉补点在同账号重发一次；被拒那次尝试与重发的耗时都不计入重试预算
 		if cacheFill.shouldRevert(resp) {
 			revertResp, revertWire, probeElapsed, revertErr := s.revertAnthropicCacheFill(ctx, c, account, resp, cacheFill, anthropicCacheFillResend{
 				token: token, tokenType: tokenType, model: reqModel, stream: reqStream, mimic: shouldMimicClaudeCode, proxyURL: proxyURL, tlsProfile: tlsProfile,

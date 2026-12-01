@@ -526,3 +526,30 @@ func TestResolveAnthropicCacheFillGroupIDFollowsClaudeCodeFallback(t *testing.T)
 	require.Nil(t, svc.ResolveAnthropicCacheFillGroupID(context.Background(), &missing))
 	require.Nil(t, svc.ResolveAnthropicCacheFillGroupID(context.Background(), nil))
 }
+
+// A slow rejected attempt (header wait past the budget) must not cost the
+// request its same-account retry either.
+func TestForwardCacheFillSlowRejectedAttemptOutsideRetryBudget(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits past maxRetryElapsed")
+	}
+	account := apiKeyAccountNoPassthrough()
+	account.Credentials["custom_error_codes_enabled"] = true
+	account.Credentials["custom_error_codes"] = []any{float64(418)}
+	up := &cacheFillUpstream{
+		responses: []func() *http.Response{
+			cacheFillJSON(400, cacheFillRejected),
+			cacheFillJSON(503, `{"type":"error","error":{"type":"api_error","message":"busy"}}`),
+			cacheFillJSON(200, cacheFillOK),
+		},
+		onCall: func(n int) {
+			if n == 1 {
+				time.Sleep(maxRetryElapsed + 500*time.Millisecond)
+			}
+		},
+	}
+	result, err, _ := runCacheFillForward(t, cacheFillForwardCase{mode: AnthropicCacheFillModeApply, upstream: up, account: account})
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Len(t, up.bodies, 3)
+}

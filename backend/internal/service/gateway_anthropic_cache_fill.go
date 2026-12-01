@@ -68,6 +68,7 @@ type anthropicCacheFill struct {
 	target        string
 
 	applied      bool
+	attemptStart time.Time
 	original     []byte
 	reverted     bool
 	keywordHit   bool
@@ -326,6 +327,15 @@ func (f *anthropicCacheFill) Original() []byte {
 	return f.original
 }
 
+// markAttempt records when Forward sends an attempt, so a revert can give the
+// retry budget back the whole rejected attempt, header wait included.
+func (f *anthropicCacheFill) markAttempt() {
+	if f == nil || !f.applied || f.reverted {
+		return
+	}
+	f.attemptStart = time.Now()
+}
+
 func (f *anthropicCacheFill) shouldRevert(resp *http.Response) bool {
 	if f == nil || !f.applied || f.reverted || resp == nil {
 		return false
@@ -347,10 +357,14 @@ type anthropicCacheFillResend struct {
 
 // revertAnthropicCacheFill consumes the rejected response and sends the
 // request once more on the same account without the added breakpoint. The
-// send is outside Forward's attempt count; the returned duration is what the
-// revert took, so Forward can keep it out of its retry time budget.
+// send is outside Forward's attempt count; the returned duration covers the
+// rejected attempt (from its send) plus the revert, so Forward can keep both
+// out of its retry time budget.
 func (s *GatewayService) revertAnthropicCacheFill(ctx context.Context, c *gin.Context, account *Account, resp *http.Response, f *anthropicCacheFill, rs anthropicCacheFillResend) (*http.Response, []byte, time.Duration, error) {
-	start := time.Now()
+	start := f.attemptStart
+	if start.IsZero() {
+		start = time.Now()
+	}
 	status := resp.StatusCode
 	upstreamRequestID := resp.Header.Get("x-request-id")
 	respBody, readErr := s.readUpstreamErrorBody(resp)
