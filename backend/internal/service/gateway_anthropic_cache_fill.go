@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -34,6 +35,10 @@ const (
 
 	anthropicCacheFillRevertKind = "cache_fill_revert"
 )
+
+// anthropicCacheFillErrorBodyTimeout bounds the read of a rejected response's
+// body; a var so tests can shorten it.
+var anthropicCacheFillErrorBodyTimeout = 3 * time.Second
 
 // anthropicCacheFillEligibleBlockTypes are the content block types the
 // Messages API accepts cache_control on.
@@ -367,8 +372,7 @@ func (s *GatewayService) revertAnthropicCacheFill(ctx context.Context, c *gin.Co
 	}
 	status := resp.StatusCode
 	upstreamRequestID := resp.Header.Get("x-request-id")
-	respBody, readErr := s.readUpstreamErrorBody(resp)
-	_ = resp.Body.Close()
+	respBody, readErr := s.readAnthropicCacheFillErrorBody(ctx, resp)
 	f.reverted = true
 	f.keywordHit = readErr == nil && bytes.Contains(bytes.ToLower(respBody), []byte("cache_control"))
 
@@ -412,6 +416,36 @@ func (s *GatewayService) revertAnthropicCacheFill(ctx context.Context, c *gin.Co
 	f.resendStatus = newResp.StatusCode
 	return newResp, wireBody, time.Since(start), nil
 }
+
+// readAnthropicCacheFillErrorBody reads the rejected response's body for the
+// keyword check only, within a short limit: an upstream that sends the error
+// headers and then stalls must not hold the revert. On timeout or client
+// cancel the body is closed to unblock the read and the check counts as a miss.
+func (s *GatewayService) readAnthropicCacheFillErrorBody(ctx context.Context, resp *http.Response) ([]byte, error) {
+	type readResult struct {
+		body []byte
+		err  error
+	}
+	done := make(chan readResult, 1)
+	go func() {
+		body, err := s.readUpstreamErrorBody(resp)
+		done <- readResult{body, err}
+	}()
+	timer := time.NewTimer(anthropicCacheFillErrorBodyTimeout)
+	defer timer.Stop()
+	select {
+	case r := <-done:
+		_ = resp.Body.Close()
+		return r.body, r.err
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	_ = resp.Body.Close()
+	<-done
+	return nil, errAnthropicCacheFillErrorBodyTimeout
+}
+
+var errAnthropicCacheFillErrorBodyTimeout = errors.New("cache fill: error body read stopped")
 
 // finish runs when Forward returns. The account/model pair is remembered only
 // when the upstream named cache_control, the resend itself was accepted, and

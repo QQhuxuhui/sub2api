@@ -553,3 +553,53 @@ func TestForwardCacheFillSlowRejectedAttemptOutsideRetryBudget(t *testing.T) {
 	require.NotNil(t, result)
 	require.Len(t, up.bodies, 3)
 }
+
+// stallingBody blocks reads until it is closed, like an upstream that sends
+// the error headers and then stops.
+type stallingBody struct {
+	once   sync.Once
+	closed chan struct{}
+}
+
+func (b *stallingBody) Read([]byte) (int, error) {
+	<-b.closed
+	return 0, io.ErrUnexpectedEOF
+}
+
+func (b *stallingBody) Close() error {
+	b.once.Do(func() { close(b.closed) })
+	return nil
+}
+
+func TestForwardCacheFillRevertsWhenErrorBodyStalls(t *testing.T) {
+	old := anthropicCacheFillErrorBodyTimeout
+	anthropicCacheFillErrorBodyTimeout = 50 * time.Millisecond
+	defer func() { anthropicCacheFillErrorBodyTimeout = old }()
+
+	stalled := func() *http.Response {
+		return &http.Response{
+			StatusCode: 422,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       &stallingBody{closed: make(chan struct{})},
+		}
+	}
+	fillSvc := NewAnthropicCacheFillService(newFailoverSettingRepo())
+	up := &cacheFillUpstream{responses: []func() *http.Response{stalled, cacheFillJSON(200, cacheFillOK)}}
+	done := make(chan struct{})
+	var result *ForwardResult
+	var err error
+	go func() {
+		defer close(done)
+		result, err, _ = runCacheFillForward(t, cacheFillForwardCase{mode: AnthropicCacheFillModeApply, svc: fillSvc, upstream: up})
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("revert blocked on a stalled error body")
+	}
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Len(t, up.bodies, 2)
+	require.False(t, hasCacheControl(up.bodies[1]))
+	require.False(t, fillSvc.inCooldown(201, "claude-opus-5-5"), "an unread body is not a keyword hit")
+}
