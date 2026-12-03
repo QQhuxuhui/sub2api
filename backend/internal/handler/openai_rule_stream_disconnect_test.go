@@ -299,4 +299,15 @@ func TestOpenAIRuleFailoverErrorTypeAndCode(t *testing.T) {
 	require.Empty(t, code, "non-scalar fields are dropped")
 	_, code = openAIRuleFailoverErrorTypeAndCode([]byte(`{"error":{"code":"{\"internal_token\":\"abc\"}"}}`))
 	require.Empty(t, code, "an object already turned into a string is dropped too")
+
+	// 任何上游路径漏脱敏的凭据都不能借 code/type 回给客户端。
+	for _, leaked := range []string{"sk-test-secret-123", "sess-AbCdEf0123456789", "eyJhbGciOiJIUzI1NiJ9.payload.sig", "Invalid_Request", "a b"} {
+		body := []byte(`{"error":{"type":"` + leaked + `","code":"` + leaked + `"}}`)
+		errType, code := openAIRuleFailoverErrorTypeAndCode(body)
+		require.Equal(t, "invalid_request_error", errType, leaked)
+		require.Empty(t, code, leaked)
+	}
+	errType, code = openAIRuleFailoverErrorTypeAndCode([]byte(`{"error":{"type":"content_policy_violation","code":"invalid_encrypted_content"}}`))
+	require.Equal(t, "content_policy_violation", errType)
+	require.Equal(t, "invalid_encrypted_content", code)
 }

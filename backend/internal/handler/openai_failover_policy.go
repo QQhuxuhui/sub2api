@@ -120,25 +120,42 @@ func (h *OpenAIGatewayHandler) writeOpenAIRuleFailoverExhausted(c *gin.Context, 
 	h.handleStreamingAwareErrorWithCode(c, status, errType, code, message, streamStarted, false)
 }
 
-// openAIRuleFailoverErrorTypeAndCode 从规则换号携带的错误体里取标量 type/code（流内与
-// 透传路径的错误体都已由 service 侧重组过）；取不到时沿用原来的 invalid_request_error。
+// openAIRuleFailoverErrorTypeAndCode 从规则换号携带的错误体里取 type/code 写回已开始的流。
+// 错误体来自多条上游路径（原生、透传、影子账号），脱敏口径不一，所以这里只放行形如错误码
+// 标识符的值（小写字母、数字、下划线，不超过 64 字符，如 invalid_encrypted_content）：
+// API Key、令牌等凭据含连字符、大写或点，过不了这一关，取不到时沿用原来的 invalid_request_error。
 func openAIRuleFailoverErrorTypeAndCode(body []byte) (string, string) {
-	const maxLen = 256
-	scalar := func(path string) string {
+	identifier := func(path string) string {
 		value := gjson.GetBytes(body, path)
-		if value.Type != gjson.String && value.Type != gjson.Number {
+		if value.Type != gjson.String {
 			return ""
 		}
-		text := strings.TrimSpace(value.String())
-		// 上游对象/数组被转成字符串后也不透出。
-		if len(text) > maxLen || strings.HasPrefix(text, "{") || strings.HasPrefix(text, "[") {
+		text := strings.TrimSpace(value.Str)
+		if !isOpenAIErrorIdentifier(text) {
 			return ""
 		}
 		return text
 	}
-	errType := scalar("error.type")
+	errType := identifier("error.type")
 	if errType == "" || errType == "upstream_error" {
 		errType = "invalid_request_error"
 	}
-	return errType, scalar("error.code")
+	return errType, identifier("error.code")
+}
+
+func isOpenAIErrorIdentifier(text string) bool {
+	if len(text) == 0 || len(text) > 64 {
+		return false
+	}
+	hasLetter := false
+	for i := 0; i < len(text); i++ {
+		switch b := text[i]; {
+		case b >= 'a' && b <= 'z':
+			hasLetter = true
+		case b >= '0' && b <= '9', b == '_':
+		default:
+			return false
+		}
+	}
+	return hasLetter
 }
