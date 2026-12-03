@@ -525,3 +525,62 @@ func TestGeminiStreamPrelude_MiddlewareSkips(t *testing.T) {
 	timed := servertiming.WithCollector(context.Background(), servertiming.New(time.Now()))
 	require.False(t, serve(http.MethodPost, timed), "Server-Timing requests keep their writer")
 }
+
+func TestGeminiStreamPrelude_LeadingBlankLinesScannedOnce(t *testing.T) {
+	start := time.Now()
+	rec, _ := serveGeminiPrelude(t, 10*time.Millisecond, nil, func(h *geminiPreludeHarness) {
+		h.begin(false)
+		waitPast(10 * time.Millisecond)
+		h.c.Status(http.StatusOK)
+		h.c.Header("Content-Type", "application/json")
+		for i := 0; i < 200000; i++ {
+			h.write("\n")
+		}
+		h.write(`{"candidates":[3]}`)
+		h.pause(nil)
+	})
+	require.Less(t, time.Since(start), 5*time.Second)
+	require.Equal(t, []string{"{}", `{"candidates":[3]}`}, geminiSSEEvents(rec.Body.String()))
+}
+
+func TestGeminiStreamPrelude_LargeArrayStreamsElements(t *testing.T) {
+	array := "[" + strings.Repeat("{},", 99999) + "{}]"
+	rec, w := serveGeminiPrelude(t, 10*time.Millisecond, nil, func(h *geminiPreludeHarness) {
+		h.begin(false)
+		waitPast(10 * time.Millisecond)
+		h.c.Status(http.StatusOK)
+		h.c.Header("Content-Type", "application/json")
+		h.write(array)
+		h.pause(nil)
+	})
+	require.Len(t, geminiSSEEvents(rec.Body.String()), 100001)
+	require.Equal(t, service.OpenAIStreamPreludeOutcomeOK, w.outcome)
+}
+
+func TestGeminiStreamPrelude_UnterminatedErrorEventIsDispatched(t *testing.T) {
+	rec, w := serveGeminiPrelude(t, 10*time.Millisecond, nil, func(h *geminiPreludeHarness) {
+		h.begin(false)
+		h.sse()
+		waitPast(10 * time.Millisecond)
+		h.write("data: {\"error\":\"busy\"}\n")
+		h.pause(errors.New("unexpected EOF"))
+	})
+	events := geminiSSEEvents(rec.Body.String())
+	require.Equal(t, []string{"{}", `{"error":"busy"}`}, events)
+	require.Equal(t, service.OpenAIStreamPreludeOutcomeFailed, w.outcome)
+}
+
+func TestGeminiStreamPrelude_ClientGoneDuringConversion(t *testing.T) {
+	_, w := serveGeminiPrelude(t, 10*time.Millisecond, nil, func(h *geminiPreludeHarness) {
+		h.begin(false)
+		waitPast(10 * time.Millisecond)
+		h.w.mu.Lock()
+		h.w.writeErr = errors.New("broken pipe")
+		h.w.mu.Unlock()
+		h.c.Status(http.StatusOK)
+		h.write(`[{"candidates":[1]},{"candidates":[2]}]`)
+		h.pause(nil)
+	})
+	require.Equal(t, service.OpenAIStreamPreludeOutcomeClientGone, w.outcome)
+	require.False(t, w.sawOutput)
+}

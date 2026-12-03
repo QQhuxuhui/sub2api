@@ -380,12 +380,14 @@ type geminiStreamPreludeWriter struct {
 	fwdSize       int
 	mode          geminiStreamPreludeMode
 	pre           []byte // bytes before the first non-whitespace byte decides the mode
+	preScanned    int    // how much of pre is known to be whitespace
 	bomChecked    bool
 	buf           []byte // bare JSON
 	bufOverflow   bool
 	errBuf        []byte
 	sawOutput     bool
 	sawError      bool
+	eventError    bool // the open event has an error data line
 	terminal      bool // the gateway wrote an error event
 	forwardFailed bool
 	delivered     bool
@@ -769,13 +771,15 @@ func (w *geminiStreamPreludeWriter) decideLocked(p []byte) {
 		w.bomChecked = true
 		w.pre = bytes.TrimPrefix(w.pre, utf8BOM)
 	}
+	// Bytes before preScanned are known whitespace: scan only the new ones.
 	idx := -1
-	for i, b := range w.pre {
-		if !geminiIsWhitespace(b) {
+	for i := w.preScanned; i < len(w.pre); i++ {
+		if !geminiIsWhitespace(w.pre[i]) {
 			idx = i
 			break
 		}
 	}
+	w.preScanned = len(w.pre)
 	if idx < 0 {
 		if len(w.pre) > geminiStreamPreludeBufferMax {
 			w.mode = geminiPreludePass
@@ -823,13 +827,21 @@ func (w *geminiStreamPreludeWriter) observeLine(line []byte, overflow bool) {
 		}
 		return
 	}
+	if len(line) == 0 {
+		// The event is dispatched: an error in it reached the client.
+		if w.eventError {
+			w.sawError = true
+			w.eventError = false
+		}
+		return
+	}
 	payload, ok := geminiSSEDataPayload(line)
 	if !ok || len(payload) == 0 || string(payload) == "[DONE]" {
 		return
 	}
 	w.noteOutput()
 	if geminiPayloadIsError(payload) {
-		w.sawError = true
+		w.eventError = true
 	}
 }
 
@@ -861,6 +873,10 @@ func (w *geminiStreamPreludeWriter) deliverLocked() {
 		w.emitErrorLocked(geminiStreamPreludeErrorEvent(w.errBuf, status))
 	case w.mode == geminiPreludeBuffer:
 		w.convertBufferLocked()
+	default:
+		if w.eventError {
+			w.closeEventLocked() // dispatches the upstream error
+		}
 	}
 	if !w.terminal && !w.sawError && (w.forwardFailed || !w.sawOutput) {
 		w.emitErrorLocked(geminiStreamPreludeErrorEvent(nil, http.StatusBadGateway))
@@ -872,14 +888,18 @@ func (w *geminiStreamPreludeWriter) deliverLocked() {
 
 // emitErrorLocked writes an error event as an event of its own.
 func (w *geminiStreamPreludeWriter) emitErrorLocked(event []byte) {
-	// Close an open line and event first. A line just ended by CR takes the
-	// next LF as its own end, hence the loop.
-	for i := 0; i < 3 && (w.lines.lineOpen() || w.lines.midEvent); i++ {
-		w.emit([]byte("\n"))
-		w.lines.feed([]byte("\n"), func([]byte, bool) {})
-	}
+	w.closeEventLocked()
 	w.emit(event)
 	w.terminal = true
+}
+
+// closeEventLocked ends an open line and event on the network. A line just
+// ended by CR takes the next LF as its own end, hence the loop.
+func (w *geminiStreamPreludeWriter) closeEventLocked() {
+	for i := 0; i < 3 && (w.lines.lineOpen() || w.lines.midEvent); i++ {
+		w.emit([]byte("\n"))
+		w.lines.feed([]byte("\n"), w.observeLine)
+	}
 }
 
 // convertBufferLocked turns a bare JSON body into data events: one per array
@@ -890,31 +910,33 @@ func (w *geminiStreamPreludeWriter) convertBufferLocked() {
 		w.emitErrorLocked(geminiStreamPreludeErrorEvent(nil, http.StatusBadGateway))
 		return
 	}
-	var elements []json.RawMessage
-	if body[0] == '[' {
-		if err := json.Unmarshal(body, &elements); err != nil {
-			w.emitErrorLocked(geminiStreamPreludeErrorEvent(nil, http.StatusBadGateway))
-			return
+	// Elements are walked in place (no decoded copy of the array) and stop
+	// once the client is gone.
+	var compact bytes.Buffer
+	emitElement := func(raw string) bool {
+		compact.Reset()
+		if err := json.Compact(&compact, []byte(raw)); err != nil || compact.Len() == 0 {
+			return w.writeErr == nil
 		}
-	} else {
-		elements = []json.RawMessage{body}
-	}
-	for _, element := range elements {
-		var compact bytes.Buffer
-		if err := json.Compact(&compact, element); err != nil {
-			continue
-		}
-		payload := compact.Bytes()
-		if len(payload) == 0 {
-			continue
-		}
-		event := make([]byte, 0, len(payload)+8)
+		event := make([]byte, 0, compact.Len()+8)
 		event = append(event, "data: "...)
-		event = append(event, payload...)
+		event = append(event, compact.Bytes()...)
 		event = append(event, '\n', '\n')
 		w.emit(event)
-		w.observeLine(event[:len(event)-2], false)
+		if w.writeErr != nil {
+			return false
+		}
+		w.lines.feed(event, w.observeLine)
+		return true
 	}
+	parsed := gjson.ParseBytes(body)
+	if !parsed.IsArray() {
+		emitElement(parsed.Raw)
+		return
+	}
+	parsed.ForEach(func(_, element gjson.Result) bool {
+		return emitElement(element.Raw)
+	})
 }
 
 // geminiStreamPreludeErrorEvent is the in-stream form of an error response:
@@ -972,7 +994,7 @@ func (w *geminiStreamPreludeWriter) finish() {
 	_, markedStreamError := service.GetOpsStreamError(w.c)
 	outcome := service.OpenAIStreamPreludeOutcomeOK
 	switch {
-	case w.clientGone:
+	case w.clientGone || w.writeErr != nil:
 		outcome = service.OpenAIStreamPreludeOutcomeClientGone
 	case w.terminal || w.sawError || w.forwardFailed || markedStreamError:
 		outcome = service.OpenAIStreamPreludeOutcomeFailed
