@@ -447,6 +447,8 @@ func (s *OpenAIGatewayService) newOpenAIRuleStreamFailoverError(
 	if code == "" {
 		code = strings.TrimSpace(extractUpstreamErrorCode(payload))
 	}
+	// 与普通透传错误字段一样抹掉账号凭据与自定义上游主机名。
+	code = sanitizeOpenAIPassthroughClientErrorText(account, code)
 	if code != "" && len(code) <= openAIPassthroughClientErrorFieldMaxBytes && !strings.HasPrefix(code, "{") && !strings.HasPrefix(code, "[") {
 		errorPayload["code"] = code
 	}

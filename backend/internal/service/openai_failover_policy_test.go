@@ -421,3 +421,17 @@ func TestPassthroughStreamRuleFailoverDropsNonScalarCode(t *testing.T) {
 	require.NotContains(t, string(failoverErr.ResponseBody), "tok-internal")
 	require.False(t, gjson.GetBytes(failoverErr.ResponseBody, "error.code").Exists(), string(failoverErr.ResponseBody))
 }
+
+// 流内换号错误体的 code 会写回客户端，回显的账号凭据要和普通透传字段一样被抹掉。
+func TestPassthroughStreamRuleFailoverRedactsCredentialInCode(t *testing.T) {
+	const failed = `{"type":"response.failed","sequence_number":1,"response":{"status":"failed","error":{"code":"sk-test-secret-123","message":"Encrypted function output content could not be decrypted or decoded.","type":"invalid_request_error"}}}`
+	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body: io.NopCloser(strings.NewReader("data: " + `{"type":"response.created","sequence_number":0,"response":{"id":"resp_1"}}` + "\n\ndata: " + failed + "\n\n"))}
+	c, _, svc, account, body := failoverPassthroughFixture(t, enabledFailoverPolicy(DefaultOpenAIFailoverRules()...), resp, true)
+	account.Credentials["api_key"] = "sk-test-secret-123"
+	_, err := svc.Forward(c.Request.Context(), c, account, body)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.NotEmpty(t, failoverErr.FailoverRuleID)
+	require.NotContains(t, string(failoverErr.ResponseBody), "sk-test-secret-123")
+}
