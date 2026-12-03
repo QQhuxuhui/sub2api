@@ -329,3 +329,18 @@ func (s *OpenAIGatewayService) hasIntentRoutedGroupAccountNow(ctx context.Contex
 	account, err = s.selectAccountForModelWithExclusions(withOpenAIProxyStreamQuarantineBypass(ctx), &targetGroupID, normalized, "", requestedModel, nil, false, 0, capability, false)
 	return err == nil && account != nil
 }
+
+// withIntentRouteImageSizeTier 让意图选号同样遵守上游 v0.2.25 的生图尺寸档位限制：
+// 显式 2K/4K 尺寸只允许档位覆盖它的账号。没有显式尺寸（auto/未传）时只是偏好排序，
+// 不构成限制，意图规则的账号顺序优先，不装筛选轮次。
+func withIntentRouteImageSizeTier(ctx context.Context) context.Context {
+	size, ok := openAIImageSizeRoutingFromContext(ctx)
+	if !ok {
+		return ctx
+	}
+	tier, explicit := ClassifyImageBillingTier(size)
+	if !explicit {
+		return ctx
+	}
+	return context.WithValue(ctx, openAIImageSizePassCtxKey{}, &openAIImageSizePass{tier: tier})
+}

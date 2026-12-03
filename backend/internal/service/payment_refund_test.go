@@ -263,6 +263,12 @@ func TestExecuteEasyPayRefundSuccessCode(t *testing.T) {
 					balance -= amount
 					return amount, nil
 				},
+				// gptniubi 非强制退款走精确扣款（DeductBalanceExact）。
+				deductBalanceExactFn: func(_ context.Context, id int64, amount float64) (float64, error) {
+					require.Equal(t, user.ID, id)
+					balance -= amount
+					return amount, nil
+				},
 				updateBalanceFn: func(_ context.Context, id int64, amount float64) error {
 					require.Equal(t, user.ID, id)
 					balance += amount

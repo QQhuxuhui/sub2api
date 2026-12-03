@@ -55,7 +55,8 @@ func TestOpenAIStreamNoopKeepsRealOutput(t *testing.T) {
 		{"unknown event", "unknown_event", `{"type":"unknown_event"}`},
 		{"text delta", "response.output_text.delta", `{"type":"response.output_text.delta","delta":"hi"}`},
 		{"listed event name with [DONE]", "codex.client.keepalive", `[DONE]`},
-		{"listed event name with plain text", "codex.rate_limits", `hello`},
+		// codex.rate_limits 自上游 v0.2.25 起按事件名归为元数据（openAIStreamEventIsMetadata），这里换用只在 noop 清单里的事件名。
+		{"listed event name with plain text", "response.audio.done", `hello`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.False(t, openAIStreamEventCarriesNoOutput(tc.data, tc.eventType))

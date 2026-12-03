@@ -184,3 +184,23 @@ func TestOpenAIIntentRoute_RespectsPreviousResponseBinding(t *testing.T) {
 		require.Equal(t, int64(49001), selectWithPrevious(t, svc, groupID, route, "resp_never_seen"))
 	})
 }
+
+// 上游 v0.2.25 的生图尺寸档位限制对意图规则指定的账号同样生效：
+// 显式 4K 请求不能落到只允许 1K 的规则账号上；档位覆盖时照常选中。
+func TestOpenAIIntentRoute_RespectsExplicitImageSizeTier(t *testing.T) {
+	only1K := foreignOpenAIAccount()
+	only1K.Extra = map[string]any{AccountExtraOpenAIImageSizeTiers: []any{"1K"}}
+
+	svc, groupID := newIntentRouteOpenAIFixture(t, only1K)
+	route := &IntentRouteDecision{Intent: "coding", AccountIDs: []int64{49001}, UnavailableStatus: 429}
+	ctx := WithOpenAIImageSizeRouting(WithIntentRouteDecision(context.Background(), route), "3840x2160")
+	selection, _, err := svc.SelectAccountWithScheduler(ctx, groupID, "", "", "gpt-5.1", nil, OpenAIUpstreamTransportAny, false)
+	require.ErrorIs(t, err, ErrIntentRouteUnavailable)
+	require.Nil(t, selection)
+
+	svc, groupID = newIntentRouteOpenAIFixture(t, only1K)
+	route = &IntentRouteDecision{Intent: "coding", AccountIDs: []int64{49001}}
+	ctx = WithOpenAIImageSizeRouting(WithIntentRouteDecision(context.Background(), route), "1024x1024")
+	routed, _ := selectOpenAIForIntentTest(t, svc, ctx, groupID, nil)
+	require.Equal(t, int64(49001), routed.Account.ID)
+}

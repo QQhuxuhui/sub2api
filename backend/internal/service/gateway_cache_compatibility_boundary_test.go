@@ -68,13 +68,13 @@ func TestAnthropicConverterOutputCacheFields(t *testing.T) {
 				var err error
 				switch route {
 				case "chat buffered":
-					result, err = service.bufferChatCompletionsAsAnthropic(ctx, response, "gpt-5.4", "gpt-5.4", "gpt-5.4", nil, nil, time.Now())
+					result, err = service.bufferChatCompletionsAsAnthropic(ctx, response, cacheBoundaryTestAccount(), "gpt-5.4", "gpt-5.4", "gpt-5.4", "gpt-5.4", nil, nil, time.Now())
 				case "chat terminal", "chat eof":
-					result, err = service.streamChatCompletionsAsAnthropic(ctx, response, "gpt-5.4", "gpt-5.4", "gpt-5.4", nil, nil, time.Now())
+					result, err = service.streamChatCompletionsAsAnthropic(ctx, response, cacheBoundaryTestAccount(), "gpt-5.4", "gpt-5.4", "gpt-5.4", "gpt-5.4", nil, nil, time.Now())
 				case "responses buffered":
-					result, err = service.handleAnthropicBufferedStreamingResponse(response, ctx, rawChatCompletionsTestAccount(), "gpt-5.4", "gpt-5.4", "gpt-5.4", time.Now())
+					result, err = service.handleAnthropicBufferedStreamingResponse(response, ctx, cacheBoundaryTestAccount(), "gpt-5.4", "gpt-5.4", "gpt-5.4", time.Now())
 				default:
-					result, err = service.handleAnthropicStreamingResponse(response, ctx, rawChatCompletionsTestAccount(), "gpt-5.4", "gpt-5.4", "gpt-5.4", time.Now())
+					result, err = service.handleAnthropicStreamingResponse(response, ctx, cacheBoundaryTestAccount(), "gpt-5.4", "gpt-5.4", "gpt-5.4", time.Now())
 				}
 				var failoverErr *UpstreamFailoverError
 				if beforeOutput {
@@ -172,9 +172,9 @@ func TestResponsesTerminalUsageMatchesAnthropicOutput(t *testing.T) {
 			var result *OpenAIForwardResult
 			var err error
 			if stream {
-				result, err = service.handleAnthropicStreamingResponse(response, ctx, rawChatCompletionsTestAccount(), "gpt-5.4", "gpt-5.4", "gpt-5.4", time.Now())
+				result, err = service.handleAnthropicStreamingResponse(response, ctx, cacheBoundaryTestAccount(), "gpt-5.4", "gpt-5.4", "gpt-5.4", time.Now())
 			} else {
-				result, err = service.handleAnthropicBufferedStreamingResponse(response, ctx, rawChatCompletionsTestAccount(), "gpt-5.4", "gpt-5.4", "gpt-5.4", time.Now())
+				result, err = service.handleAnthropicBufferedStreamingResponse(response, ctx, cacheBoundaryTestAccount(), "gpt-5.4", "gpt-5.4", "gpt-5.4", time.Now())
 			}
 			require.NoError(t, err)
 			require.NotNil(t, result)
@@ -271,4 +271,12 @@ func TestCacheCreationZeroAggregateBillingProjection(t *testing.T) {
 	}
 	require.Zero(t, claude.CacheCreationInputTokens)
 	require.Zero(t, openAI.CacheCreationInputTokens)
+}
+
+// gptniubi 的「抹掉缓存写入」账号级默认开启，会刻意删掉下游的缓存写入字段；
+// 这里测的是上游协议转换本身，显式关掉该开关。
+func cacheBoundaryTestAccount() *Account {
+	account := rawChatCompletionsTestAccount()
+	account.Extra = map[string]any{openAIStripCacheCreationKey: false}
+	return account
 }

@@ -340,7 +340,22 @@ func applyUsageBillingBatchSubscriptions(ctx context.Context, tx *sql.Tx, cmds [
 }
 
 func applyUsageBillingBatchBalance(ctx context.Context, tx *sql.Tx, userID int64, cmds []*service.UsageBillingCommand, applied []bool, outcomes []service.UsageBillingBatchOutcome) error {
-	groups, _ := groupUsageBillingAmounts(cmds, applied, func(cmd *service.UsageBillingCommand) (int64, float64, bool) {
+	// gptniubi 余额延迟扣减：与单条 Apply 一致，延迟的命令只写待结算流水，不碰 users.balance。
+	deducted := make([]bool, len(applied))
+	for i, cmd := range cmds {
+		if !applied[i] {
+			continue
+		}
+		if cmd.DeferBalance && cmd.BalanceCost > 0 {
+			if err := insertUsageBillingBalancePending(ctx, tx, cmd); err != nil {
+				return err
+			}
+			outcomes[i].Result.BalanceDeferred = true
+			continue
+		}
+		deducted[i] = true
+	}
+	groups, _ := groupUsageBillingAmounts(cmds, deducted, func(cmd *service.UsageBillingCommand) (int64, float64, bool) {
 		return userID, cmd.BalanceCost, true
 	})
 	group := groups[userID]

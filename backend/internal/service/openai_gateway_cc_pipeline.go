@@ -414,8 +414,10 @@ func preserveCCCacheCreationUsage(usage *apicompat.ChatUsage, raw OpenAIUsage) {
 		}
 		usage.PromptTokensDetails = &apicompat.ChatTokenDetails{}
 	}
+	// 两种写法是同一数量的别名。上游 v0.2.25 起只要 JSON 里出现过 cache_write_tokens
+	// 就优先取它，置 0 会让 Anthropic 输出的缓存写入归零、input_tokens 虚高，所以两者同值。
 	usage.PromptTokensDetails.CacheCreationTokens = raw.CacheCreationInputTokens
-	usage.PromptTokensDetails.CacheWriteTokens = 0
+	usage.PromptTokensDetails.CacheWriteTokens = raw.CacheCreationInputTokens
 }
 
 // writeOpenAIResponsesFallbackError 以 /v1/responses 回退路径的既有错误格式回写

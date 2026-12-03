@@ -1902,6 +1902,8 @@ func (s *BillingService) computeTokenBreakdown(
 		outputPrice = firstPositivePrice(pricing.OutputPricePerTokenUltrafast, ultrafastByMultiplier(outputPrice), pricing.OutputPricePerTokenPriority, outputPrice)
 		cacheReadPrice = firstPositivePrice(pricing.CacheReadPricePerTokenUltrafast, ultrafastByMultiplier(cacheReadPrice), pricing.CacheReadPricePerTokenPriority, cacheReadPrice)
 		cacheCreationPrice = firstPositivePrice(pricing.CacheCreationPricePerTokenUltrafast, ultrafastByMultiplier(cacheCreationPrice), pricing.CacheCreationPricePerTokenPriority, cacheCreationPrice)
+		// 12h 写入价与 priority 分支同口径：按本档普通写入价相对标准价的比例换算。
+		cacheCreationPricing = tierScaledCacheCreation12hPricing(pricing, serviceTier, inputPrice, cacheCreationPrice)
 	} else if usePriorityServiceTierPricing(serviceTier, pricing) {
 		if pricing.InputPricePerTokenPriority > 0 {
 			inputPrice = pricing.InputPricePerTokenPriority
@@ -1915,19 +1917,7 @@ func (s *BillingService) computeTokenBreakdown(
 		if pricing.CacheCreationPricePerTokenPriority > 0 {
 			cacheCreationPrice = pricing.CacheCreationPricePerTokenPriority
 		}
-		if pricing.CacheCreation12hPricePerToken != nil {
-			// Free short writes and free ordinary input have no usable catalog ratio.
-			ratio := configuredServiceTierMultiplier(serviceTier, pricing)
-			if pricing.CacheCreationPricePerToken > 0 {
-				ratio = cacheCreationPrice / pricing.CacheCreationPricePerToken
-			} else if pricing.InputPricePerToken > 0 {
-				ratio = inputPrice / pricing.InputPricePerToken
-			}
-			cloned := *pricing
-			price := *pricing.CacheCreation12hPricePerToken * ratio
-			cloned.CacheCreation12hPricePerToken = &price
-			cacheCreationPricing = &cloned
-		}
+		cacheCreationPricing = tierScaledCacheCreation12hPricing(pricing, serviceTier, inputPrice, cacheCreationPrice)
 	} else {
 		tierMultiplier = configuredServiceTierMultiplier(serviceTier, pricing)
 	}
@@ -2011,6 +2001,25 @@ func (s *BillingService) computeTokenBreakdown(
 	bd.LongContextBillingApplied = baselineCost != nil && bd.ActualCost > baselineCost.ActualCost
 
 	return bd
+}
+
+// tierScaledCacheCreation12hPricing 把 12h 缓存写入价按本档（priority / ultrafast）普通写入价
+// 相对标准价的比例换算；没有 12h 价时原样返回。
+func tierScaledCacheCreation12hPricing(pricing *ModelPricing, serviceTier string, inputPrice, cacheCreationPrice float64) *ModelPricing {
+	if pricing.CacheCreation12hPricePerToken == nil {
+		return pricing
+	}
+	// Free short writes and free ordinary input have no usable catalog ratio.
+	ratio := configuredServiceTierMultiplier(serviceTier, pricing)
+	if pricing.CacheCreationPricePerToken > 0 {
+		ratio = cacheCreationPrice / pricing.CacheCreationPricePerToken
+	} else if pricing.InputPricePerToken > 0 {
+		ratio = inputPrice / pricing.InputPricePerToken
+	}
+	cloned := *pricing
+	price := *pricing.CacheCreation12hPricePerToken * ratio
+	cloned.CacheCreation12hPricePerToken = &price
+	return &cloned
 }
 
 // computeCacheCreationCost handles OpenAI 30m/12h, Anthropic 5m/1h, or aggregate writes.
