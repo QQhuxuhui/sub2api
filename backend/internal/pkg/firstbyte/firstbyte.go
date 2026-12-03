@@ -7,6 +7,7 @@ package firstbyte
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"sync/atomic"
 	"time"
 )
@@ -44,7 +45,7 @@ func (t *Tracker) MarkWrite(data []byte) {
 	if t == nil || t.markedFirst.Load() || len(data) == 0 {
 		return
 	}
-	if isSSECommentOnly(data) {
+	if isSSEHeartbeatOnly(data) {
 		t.sseKeepalive.Add(1)
 		return
 	}
@@ -121,6 +122,59 @@ func isSSECommentOnly(data []byte) bool {
 		sawComment = true
 	}
 	return sawComment
+}
+
+// IsSSEHeartbeatOnly 判断一段写出是否只是保活：SSE 注释行、空行，以及上游 keepalive 事件
+// （"event: keepalive" 行与 type 为 keepalive 的 data 行）。上游 v0.2.25 起原生 Responses 流在
+// 首个输出前把上游 keepalive 事件逐行直发客户端（为 Codex 续命），这些帧同样不算真实输出。
+func IsSSEHeartbeatOnly(data []byte) bool { return isSSEHeartbeatOnly(data) }
+
+func isSSEHeartbeatOnly(data []byte) bool {
+	// 上游 keepalive 事件的结束空行是单独一次写出，只有空行的写出同样不携带内容。
+	rest := data
+	sawHeartbeat := len(bytes.TrimSpace(data)) == 0 && len(data) > 0
+	for len(rest) > 0 {
+		line := rest
+		if idx := bytes.IndexByte(rest, '\n'); idx >= 0 {
+			line = rest[:idx]
+			rest = rest[idx+1:]
+		} else {
+			rest = nil
+		}
+		line = bytes.TrimRight(line, "\r")
+		if len(line) == 0 {
+			continue
+		}
+		if !isSSEHeartbeatLine(line) {
+			return false
+		}
+		sawHeartbeat = true
+	}
+	return sawHeartbeat
+}
+
+func isSSEHeartbeatLine(line []byte) bool {
+	if line[0] == ':' {
+		return true
+	}
+	if value, ok := sseFieldValue(line, "event"); ok {
+		return string(value) == "keepalive"
+	}
+	if value, ok := sseFieldValue(line, "data"); ok {
+		var frame struct {
+			Type string `json:"type"`
+		}
+		return json.Unmarshal(value, &frame) == nil && frame.Type == "keepalive"
+	}
+	return false
+}
+
+// sseFieldValue 取 "name:" 或 "name: " 开头的 SSE 字段值。
+func sseFieldValue(line []byte, name string) ([]byte, bool) {
+	if !bytes.HasPrefix(line, []byte(name)) || len(line) <= len(name) || line[len(name)] != ':' {
+		return nil, false
+	}
+	return bytes.TrimSpace(line[len(name)+1:]), true
 }
 
 type ctxKey struct{}

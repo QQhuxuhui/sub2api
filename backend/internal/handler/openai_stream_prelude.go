@@ -444,7 +444,7 @@ func (w *openAIStreamPreludeWriter) Write(p []byte) (int, error) {
 	case preludeArmed:
 		w.syncHeaderLocked()
 		// Real output or an error body first: no early event for this request.
-		if len(p) > 0 && (w.ResponseWriter.Status() >= http.StatusBadRequest || !firstbyte.IsSSECommentOnly(p)) {
+		if len(p) > 0 && (w.ResponseWriter.Status() >= http.StatusBadRequest || !firstbyte.IsSSEHeartbeatOnly(p)) {
 			w.disarmLocked()
 		}
 		return w.ResponseWriter.Write(p)
@@ -473,7 +473,7 @@ func (w *openAIStreamPreludeWriter) Write(p []byte) (int, error) {
 		}
 		return len(p), nil
 	}
-	if !w.output && !firstbyte.IsSSECommentOnly(p) {
+	if !w.output && !firstbyte.IsSSEHeartbeatOnly(p) {
 		w.output = true
 		w.outputAt = time.Now()
 	}

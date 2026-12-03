@@ -90,3 +90,43 @@ func TestContextRoundTrip(t *testing.T) {
 		t.Fatalf("nil tracker must be a no-op")
 	}
 }
+
+func TestIsSSEHeartbeatOnly(t *testing.T) {
+	for _, data := range []string{
+		": ping\n\n",
+		"\n",
+		"event: keepalive\n",
+		`data: {"type":"keepalive","sequence_number":2}` + "\n",
+		"\n" + `data:{"type":"keepalive"}` + "\n\n",
+		"event: keepalive\n" + `data: {"type":"keepalive"}` + "\n\n: ping\n\n",
+	} {
+		if !IsSSEHeartbeatOnly([]byte(data)) {
+			t.Fatalf("want heartbeat: %q", data)
+		}
+	}
+	for _, data := range []string{
+		"",
+		"event: response.created\n",
+		`data: {"type":"response.output_text.delta","delta":"keepalive"}` + "\n",
+		"event: keepalive\n" + `data: {"type":"response.created"}` + "\n",
+		"data: keepalive\n",
+		"event: keepalives\n",
+	} {
+		if IsSSEHeartbeatOnly([]byte(data)) {
+			t.Fatalf("want output: %q", data)
+		}
+	}
+}
+
+func TestTrackerSkipsUpstreamKeepaliveEvents(t *testing.T) {
+	tr := New(time.Now())
+	tr.MarkWrite([]byte("event: keepalive\n"))
+	tr.MarkWrite([]byte(`data: {"type":"keepalive"}` + "\n"))
+	if _, ok := tr.FirstByteAt(); ok {
+		t.Fatal("upstream keepalive must not count as the client first byte")
+	}
+	tr.MarkWrite([]byte("event: response.created\n"))
+	if _, ok := tr.FirstByteAt(); !ok {
+		t.Fatal("real output marks the first byte")
+	}
+}

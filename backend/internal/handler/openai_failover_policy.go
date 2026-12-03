@@ -3,8 +3,10 @@ package handler
 import (
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -112,5 +114,30 @@ func (h *OpenAIGatewayHandler) writeOpenAIRuleFailoverExhausted(c *gin.Context, 
 		service.WriteOpenAIUpstreamClientError(c, status, failoverErr.ResponseBody, message)
 		return
 	}
-	h.handleStreamingAwareError(c, status, "invalid_request_error", message, streamStarted)
+	// 流已开始（例如首输出前已直发上游 keepalive）时同样带上上游的错误码：客户端靠
+	// invalid_encrypted_content 这类码决定是否丢弃失效密文后重试，换成通用码就失去了恢复信号。
+	errType, code := openAIRuleFailoverErrorTypeAndCode(failoverErr.ResponseBody)
+	h.handleStreamingAwareErrorWithCode(c, status, errType, code, message, streamStarted, false)
+}
+
+// openAIRuleFailoverErrorTypeAndCode 从规则换号携带的错误体里取标量 type/code（流内与
+// 透传路径的错误体都已由 service 侧重组过）；取不到时沿用原来的 invalid_request_error。
+func openAIRuleFailoverErrorTypeAndCode(body []byte) (string, string) {
+	const maxLen = 256
+	scalar := func(path string) string {
+		value := gjson.GetBytes(body, path)
+		if value.Type != gjson.String && value.Type != gjson.Number {
+			return ""
+		}
+		text := strings.TrimSpace(value.String())
+		if len(text) > maxLen {
+			return ""
+		}
+		return text
+	}
+	errType := scalar("error.type")
+	if errType == "" || errType == "upstream_error" {
+		errType = "invalid_request_error"
+	}
+	return errType, scalar("error.code")
 }

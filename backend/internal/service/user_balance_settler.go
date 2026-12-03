@@ -86,6 +86,10 @@ type userBalanceLowChecker interface {
 	CheckBalanceAfterDeduction(ctx context.Context, user *User, oldBalance, cost float64)
 }
 
+type userBalanceLowAsyncChecker interface {
+	SubmitBalanceCheckAfterDeduction(user *User, oldBalance, cost float64) bool
+}
+
 type userBalanceWriteMode interface {
 	ShouldDefer(ctx context.Context, userID int64) bool
 	Mode(ctx context.Context) string
@@ -502,6 +506,11 @@ func (s *UserBalanceSettler) notifyAfterSettlement(ctx context.Context, settleme
 	user, err := s.users.GetByID(ctx, settlement.UserID)
 	if err != nil {
 		slog.Debug("billing.balance_settle_notify_skipped", "user_id", settlement.UserID, "error", err)
+		return
+	}
+	// 结算循环不等 SMTP：通知方支持异步提交时交给有界工作池。
+	if async, ok := s.notifier.(userBalanceLowAsyncChecker); ok {
+		async.SubmitBalanceCheckAfterDeduction(user, settlement.OldBalance, settlement.Amount)
 		return
 	}
 	s.notifier.CheckBalanceAfterDeduction(ctx, user, settlement.OldBalance, settlement.Amount)

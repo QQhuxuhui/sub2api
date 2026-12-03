@@ -348,3 +348,60 @@ func TestOpenAIStreamPrelude_ResponsesEventCountsDownstream(t *testing.T) {
 		require.NotEqual(t, skipped, openAIStreamPreludeResponsesEvent)
 	}
 }
+
+// 上游 v0.2.25 起原生 Responses 流在首输出前把上游 keepalive 事件逐行直发客户端。
+// 这些帧与 SSE 注释一样只是保活：既不能取消尚未触发的首字前导，也不能在前导已发出后
+// 被当成真实输出而停掉心跳。
+func TestOpenAIStreamPrelude_UpstreamKeepaliveEventsAreNotOutput(t *testing.T) {
+	writeUpstreamKeepalive := func(c *gin.Context) {
+		// 与 openai_gateway_response_handling.go 的 writeKeepaliveDirect 一样逐行写出。
+		_, _ = c.Writer.WriteString("event: keepalive\n")
+		_, _ = c.Writer.WriteString(`data: {"type":"keepalive","sequence_number":2}` + "\n")
+		_, _ = c.Writer.WriteString("\n")
+		_, _ = c.Writer.WriteString(`data: {"type":"keepalive"}` + "\n\n")
+		c.Writer.Flush()
+	}
+
+	t.Run("before the moment", func(t *testing.T) {
+		r := preludeTestEngine("/v1/responses", func(c *gin.Context) {
+			w := armPrelude(t, c, false, 30*time.Millisecond)
+			c.Header("Content-Type", "text/event-stream")
+			c.Status(http.StatusOK)
+			c.Writer.Flush()
+			writeUpstreamKeepalive(c)
+			require.Equal(t, preludeArmed, preludeState(w), "upstream keepalive events do not count as output")
+			require.Eventually(t, func() bool { return preludeState(w) == preludeActive }, time.Second, 2*time.Millisecond)
+			_, _ = c.Writer.WriteString("event: response.created\ndata: {\"type\":\"response.created\"}\n\n")
+		})
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{}`)))
+		require.Equal(t, 1, strings.Count(rec.Body.String(), "event: response.relay_ready"), rec.Body.String())
+	})
+
+	t.Run("after the early event", func(t *testing.T) {
+		old := openAIStreamPreludeHeartbeat
+		openAIStreamPreludeHeartbeat = 15 * time.Millisecond
+		t.Cleanup(func() { openAIStreamPreludeHeartbeat = old })
+		r := preludeTestEngine("/v1/responses", func(c *gin.Context) {
+			activatePrelude(t, c, false)
+			value, _ := c.Get(openAIStreamPreludeWriterKey)
+			pw := value.(*openAIStreamPreludeWriter)
+			count := func() int {
+				pw.mu.Lock()
+				defer pw.mu.Unlock()
+				return pw.heartbeats
+			}
+			require.Eventually(t, func() bool { return count() >= 1 }, time.Second, 5*time.Millisecond)
+			c.Header("Content-Type", "text/event-stream")
+			writeUpstreamKeepalive(c)
+			pw.mu.Lock()
+			output := pw.output
+			pw.mu.Unlock()
+			require.False(t, output, "an upstream keepalive is not the first output")
+			before := count()
+			require.Eventually(t, func() bool { return count() > before }, time.Second, 5*time.Millisecond, "heartbeats keep going")
+		})
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{}`)))
+	})
+}

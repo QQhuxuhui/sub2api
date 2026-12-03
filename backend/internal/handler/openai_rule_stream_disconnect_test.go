@@ -268,3 +268,33 @@ func TestOpsErrorLoggerMiddleware_StreamDisconnectExhaustedJSONIsUpstream(t *tes
 	require.Equal(t, "upstream_error", job.entry.ErrorType)
 	require.Equal(t, "upstream", job.entry.ErrorPhase)
 }
+
+// 首输出前上游 keepalive 已直发（上游 v0.2.25）时流已开始，换号耗尽仍要把上游错误码
+// （如 invalid_encrypted_content）带给客户端，不能被映射成通用的 invalid_request。
+func TestOpenAIRuleFailoverExhausted_StartedStreamKeepsUpstreamCode(t *testing.T) {
+	c, rec := newStreamDisconnectHandlerContext()
+	c.Header("Content-Type", "text/event-stream")
+	_, _ = c.Writer.WriteString("event: keepalive\ndata: {\"type\":\"keepalive\"}\n\n")
+	c.Writer.Flush()
+
+	failoverErr := &service.UpstreamFailoverError{
+		StatusCode:     http.StatusBadRequest,
+		FailoverRuleID: "encrypted-content",
+		ResponseBody:   []byte(`{"error":{"type":"invalid_request_error","code":"invalid_encrypted_content","message":"Encrypted content could not be verified."}}`),
+	}
+	(&OpenAIGatewayHandler{}).writeOpenAIRuleFailoverExhausted(c, failoverErr, true)
+
+	events := responsesFailedEvents(rec.Body.String())
+	require.Len(t, events, 1, rec.Body.String())
+	require.Equal(t, "invalid_encrypted_content", events[0].Get("response.error.code").String())
+	require.Contains(t, events[0].Get("response.error.message").String(), "could not be verified")
+}
+
+func TestOpenAIRuleFailoverErrorTypeAndCode(t *testing.T) {
+	errType, code := openAIRuleFailoverErrorTypeAndCode([]byte(`{"error":{"type":"upstream_error","code":"thinking_signature_invalid"}}`))
+	require.Equal(t, "invalid_request_error", errType, "the stream-failure body's fallback type keeps the old type")
+	require.Equal(t, "thinking_signature_invalid", code)
+	errType, code = openAIRuleFailoverErrorTypeAndCode([]byte(`{"error":{"type":{"x":1},"code":["a"]}}`))
+	require.Equal(t, "invalid_request_error", errType)
+	require.Empty(t, code, "non-scalar fields are dropped")
+}

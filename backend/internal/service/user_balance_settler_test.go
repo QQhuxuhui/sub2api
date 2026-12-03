@@ -618,3 +618,45 @@ func TestUserBalanceSettler_HungListingIsBoundedAndLeftoversStillRun(t *testing.
 	require.True(t, deadline, "the listing runs under its own timeout")
 	require.Equal(t, []int64{2, 3}, repo.takeSettled(), "a failed listing does not hold up users already owed a turn")
 }
+
+// settlerAsyncNotifyFake 的同步检查会一直阻塞，模拟慢 SMTP；结算器必须走异步提交。
+type settlerAsyncNotifyFake struct {
+	block     chan struct{}
+	submitted [][2]float64
+}
+
+func (n *settlerAsyncNotifyFake) CheckBalanceAfterDeduction(context.Context, *User, float64, float64) {
+	<-n.block
+}
+
+func (n *settlerAsyncNotifyFake) SubmitBalanceCheckAfterDeduction(_ *User, oldBalance, cost float64) bool {
+	n.submitted = append(n.submitted, [2]float64{oldBalance, cost})
+	return true
+}
+
+// 上游 v0.2.25 起余额告警在调用线程同步发信；结算循环不能等 SMTP，否则一个慢邮件服务器
+// 会拖住其余用户的结算。
+func TestUserBalanceSettler_NotifyDoesNotWaitForEmail(t *testing.T) {
+	repo := newSettlerRepoFake(1, 2)
+	repo.settle = func(userID int64) (*UserBalanceSettlement, error) {
+		return &UserBalanceSettlement{UserID: userID, Entries: 1, Amount: 2, OldBalance: 10, NewBalance: 8}, nil
+	}
+	rig := newSettlerRig(repo)
+	notify := &settlerAsyncNotifyFake{block: make(chan struct{})}
+	defer close(notify.block)
+	rig.settler.notifier = notify
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		result, err := rig.settler.RunRound(context.Background())
+		require.NoError(t, err)
+		require.Equal(t, 2, result.Settled)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("settlement waited for the email")
+	}
+	require.Equal(t, [][2]float64{{10, 2}, {10, 2}}, notify.submitted)
+}
