@@ -121,41 +121,50 @@ func (h *OpenAIGatewayHandler) writeOpenAIRuleFailoverExhausted(c *gin.Context, 
 }
 
 // openAIRuleFailoverErrorTypeAndCode 从规则换号携带的错误体里取 type/code 写回已开始的流。
-// 错误体来自多条上游路径（原生、透传、影子账号），脱敏口径不一，所以这里只放行形如错误码
-// 标识符的值（小写字母、数字、下划线，不超过 64 字符，如 invalid_encrypted_content）：
-// API Key、令牌等凭据含连字符、大写或点，过不了这一关，取不到时沿用原来的 invalid_request_error。
+// 错误体来自多条上游路径（原生、透传、影子账号），脱敏口径不一，凭据也可能长得像错误码
+// （如小写十六进制 API Key），所以只放行已知的 OpenAI 错误类型与错误码：写回 code 的目的
+// 只是把客户端认识的恢复信号（如 invalid_encrypted_content）传下去。其余一律不带，type 沿用
+// 原来的 invalid_request_error。
 func openAIRuleFailoverErrorTypeAndCode(body []byte) (string, string) {
-	identifier := func(path string) string {
+	known := func(path string, allowed map[string]struct{}) string {
 		value := gjson.GetBytes(body, path)
 		if value.Type != gjson.String {
 			return ""
 		}
 		text := strings.TrimSpace(value.Str)
-		if !isOpenAIErrorIdentifier(text) {
+		if _, ok := allowed[text]; !ok {
 			return ""
 		}
 		return text
 	}
-	errType := identifier("error.type")
-	if errType == "" || errType == "upstream_error" {
+	errType := known("error.type", openAIRuleFailoverKnownErrorTypes)
+	if errType == "" {
 		errType = "invalid_request_error"
 	}
-	return errType, identifier("error.code")
+	return errType, known("error.code", openAIRuleFailoverKnownErrorCodes)
 }
 
-func isOpenAIErrorIdentifier(text string) bool {
-	if len(text) == 0 || len(text) > 64 {
-		return false
-	}
-	hasLetter := false
-	for i := 0; i < len(text); i++ {
-		switch b := text[i]; {
-		case b >= 'a' && b <= 'z':
-			hasLetter = true
-		case b >= '0' && b <= '9', b == '_':
-		default:
-			return false
-		}
-	}
-	return hasLetter
+var openAIRuleFailoverKnownErrorTypes = map[string]struct{}{
+	"invalid_request_error":    {},
+	"content_policy_violation": {},
+	"rate_limit_error":         {},
+	"server_error":             {},
+	"api_error":                {},
+}
+
+var openAIRuleFailoverKnownErrorCodes = map[string]struct{}{
+	"invalid_encrypted_content":   {},
+	"thinking_signature_invalid":  {},
+	"context_length_exceeded":     {},
+	"content_policy_violation":    {},
+	"invalid_prompt":              {},
+	"invalid_request":             {},
+	"invalid_parameter":           {},
+	"invalid_type":                {},
+	"invalid_function_parameters": {},
+	"model_not_found":             {},
+	"rate_limit_exceeded":         {},
+	"server_is_overloaded":        {},
+	"server_error":                {},
+	"request_timeout":             {},
 }

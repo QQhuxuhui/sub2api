@@ -301,7 +301,7 @@ func TestOpenAIRuleFailoverErrorTypeAndCode(t *testing.T) {
 	require.Empty(t, code, "an object already turned into a string is dropped too")
 
 	// 任何上游路径漏脱敏的凭据都不能借 code/type 回给客户端。
-	for _, leaked := range []string{"sk-test-secret-123", "sess-AbCdEf0123456789", "eyJhbGciOiJIUzI1NiJ9.payload.sig", "Invalid_Request", "a b"} {
+	for _, leaked := range []string{"sk-test-secret-123", "sess-AbCdEf0123456789", "eyJhbGciOiJIUzI1NiJ9.payload.sig", "Invalid_Request", "a b", "0123456789abcdef0123456789abcdef", "custom_key_abc123", "upstream_error"} {
 		body := []byte(`{"error":{"type":"` + leaked + `","code":"` + leaked + `"}}`)
 		errType, code := openAIRuleFailoverErrorTypeAndCode(body)
 		require.Equal(t, "invalid_request_error", errType, leaked)
