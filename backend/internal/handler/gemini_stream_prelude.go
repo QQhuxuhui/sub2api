@@ -333,6 +333,9 @@ func geminiPayloadIsError(payload []byte) bool {
 	if len(payload) == 0 || payload[0] != '{' || !bytes.Contains(payload, []byte(`"error"`)) {
 		return false
 	}
+	if !gjson.ValidBytes(payload) {
+		return false // a cut-off error is not one the client can read
+	}
 	e := gjson.GetBytes(payload, "error")
 	return e.Exists() && (e.IsObject() || e.Type == gjson.String)
 }
@@ -379,8 +382,7 @@ type geminiStreamPreludeWriter struct {
 	status        int
 	fwdSize       int
 	mode          geminiStreamPreludeMode
-	pre           []byte // bytes before the first non-whitespace byte decides the mode
-	preScanned    int    // how much of pre is known to be whitespace
+	pre           []byte // whitespace (or a partial BOM) before the first byte that decides the mode
 	bomChecked    bool
 	buf           []byte // bare JSON
 	bufOverflow   bool
@@ -763,24 +765,44 @@ func (w *geminiStreamPreludeWriter) writeActiveLocked(p []byte) (int, error) {
 // decideLocked collects the body until its first non-whitespace byte, which
 // picks the mode: `{` or `[` is a bare JSON body, anything else a stream.
 func (w *geminiStreamPreludeWriter) decideLocked(p []byte) {
-	w.pre = append(w.pre, p...)
 	if !w.bomChecked {
-		if len(w.pre) < len(utf8BOM) && bytes.HasPrefix(utf8BOM, w.pre) {
+		// pre holds the BOM bytes matched so far (at most two).
+		matched := len(w.pre)
+		rest := utf8BOM[matched:]
+		if len(p) < len(rest) && bytes.HasPrefix(rest, p) {
+			w.pre = append(w.pre, p...)
 			return
 		}
 		w.bomChecked = true
-		w.pre = bytes.TrimPrefix(w.pre, utf8BOM)
+		if bytes.HasPrefix(p, rest) {
+			w.pre = w.pre[:0]
+			p = p[len(rest):]
+		} else if matched > 0 {
+			// Not a BOM after all: those bytes are content and come first.
+			partial := w.pre
+			w.pre = nil
+			w.decideChunkLocked(partial)
+			if w.mode != geminiPreludeUndecided {
+				w.forwardDecidedLocked(p)
+				return
+			}
+		}
 	}
-	// Bytes before preScanned are known whitespace: scan only the new ones.
+	w.decideChunkLocked(p)
+}
+
+// decideChunkLocked looks for the first non-whitespace byte in p. Until it
+// comes, pre holds only whitespace; p itself is never copied to find it.
+func (w *geminiStreamPreludeWriter) decideChunkLocked(p []byte) {
 	idx := -1
-	for i := w.preScanned; i < len(w.pre); i++ {
-		if !geminiIsWhitespace(w.pre[i]) {
+	for i, b := range p {
+		if !geminiIsWhitespace(b) {
 			idx = i
 			break
 		}
 	}
-	w.preScanned = len(w.pre)
 	if idx < 0 {
+		w.pre = append(w.pre, p...)
 		if len(w.pre) > geminiStreamPreludeBufferMax {
 			w.mode = geminiPreludePass
 			pre := w.pre
@@ -789,15 +811,26 @@ func (w *geminiStreamPreludeWriter) decideLocked(p []byte) {
 		}
 		return
 	}
+	if p[idx] == '{' || p[idx] == '[' {
+		w.mode = geminiPreludeBuffer
+	} else {
+		w.mode = geminiPreludePass
+	}
 	pre := w.pre
 	w.pre = nil
-	if pre[idx] == '{' || pre[idx] == '[' {
-		w.mode = geminiPreludeBuffer
-		w.appendBufferLocked(pre)
+	w.forwardDecidedLocked(pre)
+	w.forwardDecidedLocked(p)
+}
+
+func (w *geminiStreamPreludeWriter) forwardDecidedLocked(p []byte) {
+	if len(p) == 0 {
 		return
 	}
-	w.mode = geminiPreludePass
-	w.passLocked(pre)
+	if w.mode == geminiPreludeBuffer {
+		w.appendBufferLocked(p)
+		return
+	}
+	w.passLocked(p)
 }
 
 func (w *geminiStreamPreludeWriter) appendBufferLocked(p []byte) {
@@ -878,7 +911,7 @@ func (w *geminiStreamPreludeWriter) deliverLocked() {
 			w.closeEventLocked() // dispatches the upstream error
 		}
 	}
-	if !w.terminal && !w.sawError && (w.forwardFailed || !w.sawOutput) {
+	if !w.terminal && !w.sawError && !w.clientGone && (w.forwardFailed || !w.sawOutput) {
 		w.emitErrorLocked(geminiStreamPreludeErrorEvent(nil, http.StatusBadGateway))
 	}
 	if w.writeErr == nil {
@@ -923,10 +956,15 @@ func (w *geminiStreamPreludeWriter) convertBufferLocked() {
 		event = append(event, compact.Bytes()...)
 		event = append(event, '\n', '\n')
 		w.emit(event)
-		if w.writeErr != nil {
+		if w.writeErr != nil || w.c.Request.Context().Err() != nil {
+			w.clientGone = true
 			return false
 		}
-		w.lines.feed(event, w.observeLine)
+		// A complete event of its own: judged whole, whatever its size.
+		w.noteOutput()
+		if geminiPayloadIsError(compact.Bytes()) {
+			w.sawError = true
+		}
 		return true
 	}
 	parsed := gjson.ParseBytes(body)

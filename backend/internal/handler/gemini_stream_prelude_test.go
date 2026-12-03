@@ -584,3 +584,83 @@ func TestGeminiStreamPrelude_ClientGoneDuringConversion(t *testing.T) {
 	require.Equal(t, service.OpenAIStreamPreludeOutcomeClientGone, w.outcome)
 	require.False(t, w.sawOutput)
 }
+
+func TestGeminiStreamPrelude_ModeDecisionAcrossBOMAndWhitespace(t *testing.T) {
+	run := func(t *testing.T, parts ...string) string {
+		rec, _ := serveGeminiPrelude(t, 10*time.Millisecond, nil, func(h *geminiPreludeHarness) {
+			h.begin(false)
+			h.sse()
+			waitPast(10 * time.Millisecond)
+			for _, part := range parts {
+				h.write(part)
+			}
+			h.pause(nil)
+		})
+		return strings.TrimPrefix(rec.Body.String(), "data: {}\n\n")
+	}
+	// A BOM split across writes is dropped; the stream passes byte for byte.
+	require.Equal(t, "\n"+geminiPreludeTestChunk, run(t, "\xEF", "\xBB", "\xBF\n", geminiPreludeTestChunk))
+	// Bytes that only start like a BOM are content.
+	require.True(t, strings.HasPrefix(run(t, "\xEF", "x\n\n"), "\xEFx\n\n"))
+	// Whitespace before an SSE line is passed on in order.
+	require.Equal(t, "\n\n"+geminiPreludeTestChunk, run(t, "\n", "\n", geminiPreludeTestChunk))
+}
+
+func TestGeminiStreamPrelude_CutOffErrorStillGets502(t *testing.T) {
+	rec, w := serveGeminiPrelude(t, 10*time.Millisecond, nil, func(h *geminiPreludeHarness) {
+		h.begin(false)
+		h.sse()
+		waitPast(10 * time.Millisecond)
+		h.write("data: {\"error\":\"busy\",\n")
+		h.pause(errors.New("unexpected EOF"))
+	})
+	events := geminiSSEEvents(rec.Body.String())
+	require.Len(t, events, 3)
+	require.Equal(t, int64(502), gjson.Get(events[2], "error.code").Int())
+	require.Equal(t, service.OpenAIStreamPreludeOutcomeFailed, w.outcome)
+}
+
+func TestGeminiStreamPrelude_LargeBareJSONErrorIsFailed(t *testing.T) {
+	big := `{"error":{"code":500,"message":"` + strings.Repeat("x", 2<<20) + `"}}`
+	_, w := serveGeminiPrelude(t, 10*time.Millisecond, nil, func(h *geminiPreludeHarness) {
+		h.begin(false)
+		waitPast(10 * time.Millisecond)
+		h.c.Status(http.StatusOK)
+		h.write(big)
+		h.pause(nil)
+	})
+	require.Equal(t, service.OpenAIStreamPreludeOutcomeFailed, w.outcome)
+}
+
+// cancelOnFlushWriter cancels the request at the first flush after the early
+// event: the client goes away while converted events are being written.
+type cancelOnFlushWriter struct {
+	gin.ResponseWriter
+	cancel  context.CancelFunc
+	flushes int
+}
+
+func (w *cancelOnFlushWriter) Flush() {
+	w.ResponseWriter.Flush()
+	w.flushes++
+	if w.flushes == 2 {
+		w.cancel()
+	}
+}
+
+func TestGeminiStreamPrelude_CancelDuringConversion(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rec, w := serveGeminiPrelude(t, 10*time.Millisecond, ctx, func(h *geminiPreludeHarness) {
+		h.w.mu.Lock()
+		h.w.ResponseWriter = &cancelOnFlushWriter{ResponseWriter: h.w.ResponseWriter, cancel: cancel}
+		h.w.mu.Unlock()
+		h.begin(false)
+		waitPast(10 * time.Millisecond)
+		h.c.Status(http.StatusOK)
+		h.write(`[{"candidates":[1]},{"candidates":[2]}]`)
+		h.pause(nil)
+	})
+	require.Equal(t, service.OpenAIStreamPreludeOutcomeClientGone, w.outcome)
+	require.NotContains(t, rec.Body.String(), `"candidates":[2]`)
+}
