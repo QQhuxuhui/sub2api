@@ -867,8 +867,7 @@ func (s *OpenAIGatewayService) finishOpenAIPassthroughErrorResponse(
 			Message:            upstreamMsg,
 		})
 		// 换号耗尽时这份错误体会原样回给客户端，与普通透传错误一样先抹掉账号凭据与上游地址。
-		body = redactOpenAIPassthroughAccountSecrets(account, body)
-		upstreamMsg = sanitizeOpenAIPassthroughClientErrorText(account, upstreamMsg)
+		body, upstreamMsg = sanitizeOpenAIPassthroughRuleFailoverBody(account, body, upstreamMsg)
 		return newOpenAIRuleFailoverError(ruleID, resp.StatusCode, resp.Header, body, upstreamMsg)
 	}
 	return s.handleErrorResponsePassthrough(ctx, resp, c, account, requestBody, responseBody)

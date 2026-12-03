@@ -375,10 +375,11 @@ func TestPassthroughStreamFailureFollowsFailoverRules(t *testing.T) {
 	})
 }
 
-// 换号耗尽时规则分支的错误体会回给客户端，必须与上游 v0.2.25 的透传错误脱敏一致：
-// 上游回显的账号密钥与自定义 base_url 主机名不得出现在错误体和消息里。
+// 换号耗尽时规则分支的错误体会回给客户端，必须与上游 v0.2.25 的透传结构化错误同口径：
+// 明文或 JSON 转义回显的账号密钥、自定义 base_url 主机名都不得出现；type/code/param 只保留标量，
+// 上游夹带的对象字段与扩展字段一律丢弃。断言一直走到写给客户端的最终回包。
 func TestPassthroughRuleFailoverRedactsAccountSecrets(t *testing.T) {
-	const upstreamBody = `{"error":{"code":"thinking_signature_invalid","message":"Encrypted function output content could not be decrypted (key sk-test-secret-123 at API.Example.TEST)","type":"invalid_request_error"}}`
+	const upstreamBody = `{"error":{"code":"thinking_signature_invalid","message":"Encrypted function output content could not be decrypted (key sk-\u0074est-secret-123 at API.Example.TEST)","type":"invalid_request_error","param":{"internal_url":"https://api.example.test/internal","token":"tok-internal"}},"debug":{"upstream_token":"tok-internal"}}`
 	resp := &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(upstreamBody))}
 	c, _, svc, account, body := failoverPassthroughFixture(t, enabledFailoverPolicy(DefaultOpenAIFailoverRules()...), resp, false)
 	account.Credentials["api_key"] = "sk-test-secret-123"
@@ -387,10 +388,21 @@ func TestPassthroughRuleFailoverRedactsAccountSecrets(t *testing.T) {
 	var failoverErr *UpstreamFailoverError
 	require.ErrorAs(t, err, &failoverErr)
 	require.NotEmpty(t, failoverErr.FailoverRuleID)
-	for _, leaked := range []string{string(failoverErr.ResponseBody), failoverErr.Error()} {
-		require.NotContains(t, leaked, "sk-test-secret-123")
-		require.NotContains(t, strings.ToLower(leaked), "api.example.test")
-	}
 	require.True(t, gjson.ValidBytes(failoverErr.ResponseBody))
-	require.Contains(t, string(failoverErr.ResponseBody), "could not be decrypted")
+
+	// 与 handler 的 writeOpenAIRuleFailoverExhausted 相同的回写方式。
+	rec := httptest.NewRecorder()
+	out, _ := gin.CreateTestContext(rec)
+	message := SanitizeUpstreamErrorMessage(ExtractUpstreamErrorMessage(failoverErr.ResponseBody))
+	WriteOpenAIUpstreamClientError(out, failoverErr.StatusCode, failoverErr.ResponseBody, message)
+
+	for _, leaked := range []string{string(failoverErr.ResponseBody), failoverErr.Error(), rec.Body.String()} {
+		require.NotContains(t, leaked, "sk-test-secret-123")
+		require.NotContains(t, leaked, `\u0074est-secret`)
+		require.NotContains(t, strings.ToLower(leaked), "api.example.test")
+		require.NotContains(t, leaked, "tok-internal")
+	}
+	require.Contains(t, rec.Body.String(), "could not be decrypted")
+	require.Equal(t, "thinking_signature_invalid", gjson.Get(rec.Body.String(), "error.code").String())
+	require.False(t, gjson.Get(rec.Body.String(), "error.param").Exists())
 }

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -828,29 +827,28 @@ func (s *OpenAIFailoverPolicyService) stats(ctx context.Context, cfg OpenAIFailo
 	return stats, nil
 }
 
-// redactOpenAIPassthroughAccountSecrets 在原始错误体里抹掉账号凭据与自定义 base_url 主机名，
-// 与 sanitizeOpenAIPassthroughClientErrorText 对单个字段的处理一致。替换值不含 JSON 特殊字符，
-// 不会破坏错误体结构；主机名无法安全匹配时整体退回通用错误体，宁可丢信息也不外泄。
-func redactOpenAIPassthroughAccountSecrets(account *Account, body []byte) []byte {
-	if account == nil || len(body) == 0 {
-		return body
+// sanitizeOpenAIPassthroughRuleFailoverBody 重新组装规则换号携带的错误体。换号耗尽时这份错误体
+// 会回给客户端，所以与上游 v0.2.25 的透传结构化错误（writeOpenAIPassthroughStructuredErrorEnvelope）
+// 同口径：只保留 type/code/param/message 四个标准字段，字段取解码后的值再脱敏（JSON 转义的
+// 凭据也会被抹掉），type/code/param 只接受字符串或数字并限长，不夹带上游扩展字段。
+func sanitizeOpenAIPassthroughRuleFailoverBody(account *Account, body []byte, upstreamMsg string) ([]byte, string) {
+	errorPayload := map[string]any{}
+	if errType := openAIPassthroughClientErrorField(account, gjson.GetBytes(body, "error.type")); errType != "" {
+		errorPayload["type"] = errType
 	}
-	text := string(body)
-	for _, credKey := range []string{"api_key", "access_token", "refresh_token"} {
-		if secret := strings.TrimSpace(account.GetCredential(credKey)); len(secret) >= 6 {
-			text = strings.ReplaceAll(text, secret, "[redacted]")
-		}
+	if code := openAIPassthroughClientErrorCode(account, body); code != "" {
+		errorPayload["code"] = code
 	}
-	if rawBaseURL := strings.TrimSpace(account.GetCredential("base_url")); rawBaseURL != "" {
-		if parsed, err := url.Parse(rawBaseURL); err == nil {
-			if host := strings.TrimSpace(parsed.Hostname()); host != "" {
-				replaced := replaceCaseInsensitive(text, host, "[upstream]")
-				if replaced == "" && text != "" {
-					return []byte(`{"error":{"type":"upstream_error","message":"Upstream request failed"}}`)
-				}
-				text = replaced
-			}
-		}
+	if param := openAIPassthroughClientErrorField(account, gjson.GetBytes(body, "error.param")); param != "" {
+		errorPayload["param"] = param
 	}
-	return []byte(text)
+	message := sanitizeOpenAIPassthroughClientErrorText(account, upstreamMsg)
+	if message != "" {
+		errorPayload["message"] = message
+	}
+	sanitized, err := json.Marshal(map[string]any{"error": errorPayload})
+	if err != nil {
+		return []byte(`{"error":{"type":"upstream_error","message":"Upstream request failed"}}`), message
+	}
+	return sanitized, message
 }
