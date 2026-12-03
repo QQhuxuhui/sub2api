@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -649,8 +650,21 @@ func (w *geminiStreamPreludeWriter) Written() bool {
 	return w.fwdSize >= 0
 }
 
+// WriteString does not copy s: ForwardNative writes whole SSE lines, which
+// can be tens of MiB for images. Nothing below keeps the bytes (the line
+// tracker, pre and the buffers copy what they keep), and the underlying
+// writers only read them.
 func (w *geminiStreamPreludeWriter) WriteString(s string) (int, error) {
-	return w.Write([]byte(s))
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.state == preludeDormant {
+		return w.ResponseWriter.WriteString(s)
+	}
+	p := unsafe.Slice(unsafe.StringData(s), len(s))
+	if w.state == preludeArmed {
+		return w.writeArmedLocked(p)
+	}
+	return w.writeActiveLocked(p)
 }
 
 func (w *geminiStreamPreludeWriter) Flush() {
@@ -955,7 +969,10 @@ func (w *geminiStreamPreludeWriter) convertBufferLocked() {
 		event = append(event, "data: "...)
 		event = append(event, compact.Bytes()...)
 		event = append(event, '\n', '\n')
-		w.emit(event)
+		// Written without a flush each: deliverLocked flushes once at the end.
+		if w.writeErr == nil {
+			_, w.writeErr = w.ResponseWriter.Write(event)
+		}
 		if w.writeErr != nil || w.c.Request.Context().Err() != nil {
 			w.clientGone = true
 			return false

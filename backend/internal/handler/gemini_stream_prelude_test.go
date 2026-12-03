@@ -99,6 +99,8 @@ func geminiSSEEvents(body string) []string {
 	var data []string
 	hasData := false
 	lines := strings.Split(strings.ReplaceAll(strings.ReplaceAll(body, "\r\n", "\n"), "\r", "\n"), "\n")
+	// The last piece is either empty or a line without its end: never a line.
+	lines = lines[:len(lines)-1]
 	for _, line := range lines {
 		if line == "" {
 			if hasData {
@@ -632,20 +634,21 @@ func TestGeminiStreamPrelude_LargeBareJSONErrorIsFailed(t *testing.T) {
 	require.Equal(t, service.OpenAIStreamPreludeOutcomeFailed, w.outcome)
 }
 
-// cancelOnFlushWriter cancels the request at the first flush after the early
+// cancelOnWriteWriter cancels the request at the first write after the early
 // event: the client goes away while converted events are being written.
-type cancelOnFlushWriter struct {
+type cancelOnWriteWriter struct {
 	gin.ResponseWriter
-	cancel  context.CancelFunc
-	flushes int
+	cancel context.CancelFunc
+	writes int
 }
 
-func (w *cancelOnFlushWriter) Flush() {
-	w.ResponseWriter.Flush()
-	w.flushes++
-	if w.flushes == 2 {
+func (w *cancelOnWriteWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	w.writes++
+	if w.writes == 2 {
 		w.cancel()
 	}
+	return n, err
 }
 
 func TestGeminiStreamPrelude_CancelDuringConversion(t *testing.T) {
@@ -653,7 +656,7 @@ func TestGeminiStreamPrelude_CancelDuringConversion(t *testing.T) {
 	defer cancel()
 	rec, w := serveGeminiPrelude(t, 10*time.Millisecond, ctx, func(h *geminiPreludeHarness) {
 		h.w.mu.Lock()
-		h.w.ResponseWriter = &cancelOnFlushWriter{ResponseWriter: h.w.ResponseWriter, cancel: cancel}
+		h.w.ResponseWriter = &cancelOnWriteWriter{ResponseWriter: h.w.ResponseWriter, cancel: cancel}
 		h.w.mu.Unlock()
 		h.begin(false)
 		waitPast(10 * time.Millisecond)
