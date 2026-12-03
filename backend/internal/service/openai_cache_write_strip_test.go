@@ -142,3 +142,31 @@ func TestOpenAIGatewayServiceRecordUsage_StripsCacheCreationByDefault(t *testing
 		require.Equal(t, 2677, log.CacheCreationTokens)
 	})
 }
+
+// 上游 v0.2.25 起 billingUsageTokens 在缓存写入总数为 0 时回退用 5m+1h 明细求和，
+// 并新增 30m/12h 明细。开关开着时这些明细也必须清掉，否则缓存写入会从明细里重新计费、落库。
+func TestOpenAIGatewayServiceRecordUsage_StripsCacheCreationBreakdowns(t *testing.T) {
+	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+	svc := newOpenAIRecordUsageServiceForTest(usageRepo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	usage := OpenAIUsage{
+		InputTokens: 100000, CacheReadInputTokens: 90000, CacheCreationInputTokens: 4000,
+		CacheCreation5mTokens: 3000, CacheCreation1hTokens: 1000,
+		CacheCreation30mInputTokens: 2500, CacheCreation12hInputTokens: 1500,
+		OutputTokens: 200,
+	}
+	err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+		Result:  &OpenAIForwardResult{RequestID: "resp_cw_breakdown", Model: "gpt-5.4", UpstreamModel: "gpt-5.4", Usage: usage, Duration: time.Second},
+		APIKey:  &APIKey{ID: 10},
+		User:    &User{ID: 20},
+		Account: &Account{ID: 30, Platform: PlatformOpenAI, Type: AccountTypeAPIKey},
+	})
+	require.NoError(t, err)
+	log := usageRepo.lastLog
+	require.NotNil(t, log)
+	require.Zero(t, log.CacheCreationTokens)
+	require.Zero(t, log.CacheCreation5mTokens)
+	require.Zero(t, log.CacheCreation1hTokens)
+	require.Zero(t, log.CacheCreation30mTokens)
+	require.Zero(t, log.CacheCreation12hTokens)
+	require.Zero(t, log.CacheCreationCost)
+}

@@ -1,6 +1,7 @@
 import adminAccessKeys from './adminAccessKeys'
 import openaiPriorityTier from './openaiPriorityTier'
 import openaiFillInstructions from './openaiFillInstructions'
+import mcp from './mcp'
 import landing from './landing'
 import common from './common'
 import dashboard from './dashboard'
@@ -16,6 +17,7 @@ export default {
   adminAccessKeys,
   openaiPriorityTier,
   openaiFillInstructions,
+  mcp,
   ...landing,
   ...common,
   ...dashboard,

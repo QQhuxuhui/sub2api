@@ -167,7 +167,12 @@ func TestOpenAIStreamingKeepaliveThenOverloadFailsOver(t *testing.T) {
 
 	var failoverErr *UpstreamFailoverError
 	require.ErrorAs(t, err, &failoverErr)
-	require.Empty(t, rec.Body.String())
+	// 上游 v0.2.25（c1c9d195b）起原生路径首输出前的 keepalive 直发客户端（Codex 只认解析出的
+	// SSE 事件续命），但不提交本次尝试：生命周期事件和失败事件都不外泄，仍可换号。
+	body := rec.Body.String()
+	require.Contains(t, body, `"type":"keepalive"`)
+	require.NotContains(t, body, "response.created")
+	require.NotContains(t, body, "overloaded")
 }
 
 func TestOpenAIStreamingPassthroughKeepaliveThenOverloadFailsOver(t *testing.T) {
@@ -202,6 +207,13 @@ func TestOpenAIStreamingKeepaliveIsForwardedWithTheRealOutput(t *testing.T) {
 			body := rec.Body.String()
 			created, keepalive, output := strings.Index(body, "response.created"), strings.Index(body, `"type":"keepalive"`), strings.Index(body, "hello")
 			require.GreaterOrEqual(t, created, 0)
+			require.GreaterOrEqual(t, keepalive, 0)
+			if name == "native" {
+				// 原生路径 keepalive 首输出前直发，排在暂存的 response.created 之前（上游 c1c9d195b）。
+				require.Less(t, keepalive, created)
+				require.Greater(t, output, created)
+				return
+			}
 			require.Greater(t, keepalive, created, "the frame keeps its place")
 			require.Greater(t, output, keepalive)
 		})

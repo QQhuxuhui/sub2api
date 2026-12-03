@@ -147,6 +147,8 @@ var openAICacheWriteUsageFields = []string{
 	"input_tokens_details.cache_creation_tokens",
 	"prompt_tokens_details.cache_write_tokens",
 	"prompt_tokens_details.cache_creation_tokens",
+	"input_tokens_details.cache_write_tokens_details",
+	"prompt_tokens_details.cache_write_tokens_details",
 	"cache_write_tokens",
 	"cache_creation_input_tokens",
 	"cache_write_input_tokens",

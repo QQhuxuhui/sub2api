@@ -49,7 +49,7 @@ func jsonBodyMayEscapeTokenChar(body []byte, token string) bool {
 			if i+6 > len(body) {
 				return true
 			}
-			value, ok := parseJSONHex4(body[i+2 : i+6])
+			value, ok := parseJSONHex4Uint16(body[i+2 : i+6])
 			if !ok || (value < 0x80 && chars[value]) {
 				return true
 			}
@@ -64,7 +64,7 @@ func jsonBodyMayEscapeTokenChar(body []byte, token string) bool {
 	}
 }
 
-func parseJSONHex4(digits []byte) (uint16, bool) {
+func parseJSONHex4Uint16(digits []byte) (uint16, bool) {
 	var value uint16
 	for _, digit := range digits {
 		value <<= 4
