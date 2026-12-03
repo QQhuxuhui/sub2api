@@ -352,8 +352,8 @@ export default {
     },
     streamPrelude: {
       failedToday: '失败 {n}',
-      title: 'OpenAI 流式首字前导',
-      intro: 'OpenAI 流式请求在下面区间内的随机时刻先发一个空事件，下游会记为首字；真实内容先到就不发。',
+      title: '流式首字前导',
+      intro: 'OpenAI 与 Gemini 原生流式请求在下面区间内的随机时刻先发一个空事件，下游会记为首字；真实内容先到就不发。Gemini 在选到账号后才发。',
       delay: '前导时刻（从请求到达起，毫秒）',
       delayHint: '每次在区间内随机取，最大 10000。',
       today: '今日前导 {n} 次，其中 {failed} 次以流内错误结束',

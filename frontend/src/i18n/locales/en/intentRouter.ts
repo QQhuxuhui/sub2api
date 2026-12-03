@@ -352,8 +352,8 @@ export default {
     },
     streamPrelude: {
       failedToday: '{n} failed',
-      title: 'Early first event on OpenAI streams',
-      intro: 'OpenAI streams get an empty event at a random moment in the range below, which downstream records as the first token; skipped when real output comes first.',
+      title: 'Early first event on streams',
+      intro: 'OpenAI and Gemini native streams get an empty event at a random moment in the range below, which downstream records as the first token; skipped when real output comes first. Gemini sends it only after an account is selected.',
       delay: 'Moment of the early event (ms after arrival)',
       delayHint: 'Picked at random within the range, up to 10000.',
       today: '{n} early events today, {failed} ended with an in-stream error',

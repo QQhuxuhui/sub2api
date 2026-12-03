@@ -756,6 +756,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		}
 		// 账号槽位/等待计数需要在超时或断开时安全回收
 		accountReleaseFunc = wrapReleaseOnDone(c.Request.Context(), accountReleaseFunc)
+		geminiStreamPreludeBegin(c, geminiStreamPreludeRequest{apiKey: apiKey, userID: authSubject.UserID, model: urlModel, eligible: stream && cachedContentBinding == nil && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformGemini, viaAntigravity: account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey})
 
 		// 5) forward (根据平台分流)
 		var result *service.ForwardResult
@@ -763,6 +764,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		if fs.SwitchCount > 0 {
 			requestCtx = service.WithAccountSwitchCount(requestCtx, fs.SwitchCount, h.metadataBridgeEnabled())
 		}
+		requestCtx = geminiStreamPreludeTraceContext(c, requestCtx)
 		sessionGroupID := derefGroupID(apiKey.GroupID)
 		if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {
 			result, err = h.antigravityGatewayService.ForwardGemini(
@@ -779,6 +781,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		} else {
 			result, err = h.geminiCompatService.ForwardNative(requestCtx, c, account, modelName, action, stream, body)
 		}
+		geminiStreamPreludePause(c, result, err)
 		if accountReleaseFunc != nil {
 			accountReleaseFunc()
 		}
@@ -892,6 +895,7 @@ func parseGeminiModelAction(rest string) (model string, action string, err error
 }
 
 func (h *GatewayHandler) handleGeminiFailoverExhausted(c *gin.Context, failoverErr *service.UpstreamFailoverError) {
+	defer geminiStreamPreludeDeliver(c)
 	if failoverErr == nil {
 		googleError(c, http.StatusBadGateway, "Upstream request failed")
 		return
