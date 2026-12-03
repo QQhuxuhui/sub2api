@@ -297,4 +297,6 @@ func TestOpenAIRuleFailoverErrorTypeAndCode(t *testing.T) {
 	errType, code = openAIRuleFailoverErrorTypeAndCode([]byte(`{"error":{"type":{"x":1},"code":["a"]}}`))
 	require.Equal(t, "invalid_request_error", errType)
 	require.Empty(t, code, "non-scalar fields are dropped")
+	_, code = openAIRuleFailoverErrorTypeAndCode([]byte(`{"error":{"code":"{\"internal_token\":\"abc\"}"}}`))
+	require.Empty(t, code, "an object already turned into a string is dropped too")
 }

@@ -130,7 +130,8 @@ func openAIRuleFailoverErrorTypeAndCode(body []byte) (string, string) {
 			return ""
 		}
 		text := strings.TrimSpace(value.String())
-		if len(text) > maxLen {
+		// 上游对象/数组被转成字符串后也不透出。
+		if len(text) > maxLen || strings.HasPrefix(text, "{") || strings.HasPrefix(text, "[") {
 			return ""
 		}
 		return text

@@ -406,3 +406,18 @@ func TestPassthroughRuleFailoverRedactsAccountSecrets(t *testing.T) {
 	require.Equal(t, "thinking_signature_invalid", gjson.Get(rec.Body.String(), "error.code").String())
 	require.False(t, gjson.Get(rec.Body.String(), "error.param").Exists())
 }
+
+// 流内 response.failed 命中换号规则时，对象型 code 不能被转成 JSON 文本带进错误体：
+// 换号耗尽后这份错误体的 code 会写回客户端。
+func TestPassthroughStreamRuleFailoverDropsNonScalarCode(t *testing.T) {
+	const failed = `{"type":"response.failed","sequence_number":1,"response":{"status":"failed","error":{"code":{"internal_token":"tok-internal"},"message":"Encrypted function output content could not be decrypted or decoded.","type":"invalid_request_error"}}}`
+	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body: io.NopCloser(strings.NewReader("data: " + `{"type":"response.created","sequence_number":0,"response":{"id":"resp_1"}}` + "\n\ndata: " + failed + "\n\n"))}
+	c, _, svc, account, body := failoverPassthroughFixture(t, enabledFailoverPolicy(DefaultOpenAIFailoverRules()...), resp, true)
+	_, err := svc.Forward(c.Request.Context(), c, account, body)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.NotEmpty(t, failoverErr.FailoverRuleID)
+	require.NotContains(t, string(failoverErr.ResponseBody), "tok-internal")
+	require.False(t, gjson.GetBytes(failoverErr.ResponseBody, "error.code").Exists(), string(failoverErr.ResponseBody))
+}

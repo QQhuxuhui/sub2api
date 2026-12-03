@@ -439,11 +439,15 @@ func (s *OpenAIGatewayService) newOpenAIRuleStreamFailoverError(
 ) *UpstreamFailoverError {
 	message = s.recordOpenAIStreamUpstreamError(c, account, passthrough, upstreamRequestID, "failover", payload, sanitizeUpstreamErrorMessage(strings.TrimSpace(message)))
 	errorPayload := gin.H{"type": openAIUpstreamClientErrorFallbackType, "message": message}
-	code := gjson.GetBytes(payload, "response.error.code").String()
-	if code == "" {
-		code = extractUpstreamErrorCode(payload)
+	// code 只接受标量：换号耗尽时它会写回客户端，对象/数组转成的 JSON 文本可能夹带上游内部字段。
+	code := ""
+	if value := gjson.GetBytes(payload, "response.error.code"); value.Type == gjson.String || value.Type == gjson.Number {
+		code = strings.TrimSpace(value.String())
 	}
-	if code != "" {
+	if code == "" {
+		code = strings.TrimSpace(extractUpstreamErrorCode(payload))
+	}
+	if code != "" && len(code) <= openAIPassthroughClientErrorFieldMaxBytes && !strings.HasPrefix(code, "{") && !strings.HasPrefix(code, "[") {
 		errorPayload["code"] = code
 	}
 	body, _ := json.Marshal(gin.H{"error": errorPayload})
