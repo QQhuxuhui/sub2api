@@ -163,6 +163,7 @@ var openAIRuleFailoverKnownErrorCodes = map[string]struct{}{
 	"invalid_type":                {},
 	"invalid_function_parameters": {},
 	"model_not_found":             {},
+	"previous_response_not_found": {},
 	"rate_limit_exceeded":         {},
 	"server_is_overloaded":        {},
 	"server_error":                {},

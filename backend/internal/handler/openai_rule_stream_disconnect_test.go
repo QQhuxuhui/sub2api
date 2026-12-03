@@ -310,4 +310,7 @@ func TestOpenAIRuleFailoverErrorTypeAndCode(t *testing.T) {
 	errType, code = openAIRuleFailoverErrorTypeAndCode([]byte(`{"error":{"type":"content_policy_violation","code":"invalid_encrypted_content"}}`))
 	require.Equal(t, "content_policy_violation", errType)
 	require.Equal(t, "invalid_encrypted_content", code)
+	errType, code = openAIRuleFailoverErrorTypeAndCode([]byte(`{"error":{"type":"invalid_request_error","code":"previous_response_not_found"}}`))
+	require.Equal(t, "invalid_request_error", errType)
+	require.Equal(t, "previous_response_not_found", code)
 }
