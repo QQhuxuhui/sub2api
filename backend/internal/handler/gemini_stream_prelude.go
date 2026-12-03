@@ -341,6 +341,13 @@ func geminiPayloadIsError(payload []byte) bool {
 	return e.Exists() && (e.IsObject() || e.Type == gjson.String)
 }
 
+// geminiPayloadStartsWithError reports whether a data value starts as an
+// object whose first key is "error".
+func geminiPayloadStartsWithError(payload []byte) bool {
+	rest, ok := bytes.CutPrefix(bytes.TrimSpace(payload), []byte("{"))
+	return ok && bytes.HasPrefix(bytes.TrimLeft(rest, " \t\r\n"), []byte(`"error"`))
+}
+
 func geminiIsWhitespace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
@@ -816,13 +823,16 @@ func (w *geminiStreamPreludeWriter) decideChunkLocked(p []byte) {
 		}
 	}
 	if idx < 0 {
-		w.pre = append(w.pre, p...)
-		if len(w.pre) > geminiStreamPreludeBufferMax {
-			w.mode = geminiPreludePass
-			pre := w.pre
-			w.pre = nil
-			w.passLocked(pre)
+		if len(w.pre)+len(p) <= geminiStreamPreludeBufferMax {
+			w.pre = append(w.pre, p...)
+			return
 		}
+		// Too much whitespace to hold: pass it on as a stream, uncopied.
+		w.mode = geminiPreludePass
+		pre := w.pre
+		w.pre = nil
+		w.forwardDecidedLocked(pre)
+		w.forwardDecidedLocked(p)
 		return
 	}
 	if p[idx] == '{' || p[idx] == '[' {
@@ -869,8 +879,13 @@ func (w *geminiStreamPreludeWriter) passLocked(p []byte) {
 
 func (w *geminiStreamPreludeWriter) observeLine(line []byte, overflow bool) {
 	if overflow {
-		if bytes.HasPrefix(line, []byte("data:")) {
+		// Only the head of the line is kept: an error is recognized by how
+		// its object starts (`{"error"`), as it cannot be parsed whole.
+		if payload, ok := bytes.CutPrefix(line, []byte("data:")); ok {
 			w.noteOutput()
+			if geminiPayloadStartsWithError(payload) {
+				w.eventError = true
+			}
 		}
 		return
 	}
@@ -930,6 +945,11 @@ func (w *geminiStreamPreludeWriter) deliverLocked() {
 	}
 	if w.writeErr == nil {
 		w.ResponseWriter.Flush()
+	}
+	// A connection that fails on the last flush shows up only as a canceled
+	// request.
+	if w.writeErr != nil || w.c.Request.Context().Err() != nil {
+		w.clientGone = true
 	}
 }
 

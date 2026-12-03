@@ -667,3 +667,64 @@ func TestGeminiStreamPrelude_CancelDuringConversion(t *testing.T) {
 	require.Equal(t, service.OpenAIStreamPreludeOutcomeClientGone, w.outcome)
 	require.NotContains(t, rec.Body.String(), `"candidates":[2]`)
 }
+
+func TestGeminiStreamPrelude_LargeCompleteErrorEventNoExtra502(t *testing.T) {
+	big := `data: {"error":{"code":429,"message":"quota","details":"` + strings.Repeat("x", 2<<20) + `"}}` + "\n\n"
+	rec, w := serveGeminiPrelude(t, 10*time.Millisecond, nil, func(h *geminiPreludeHarness) {
+		h.begin(false)
+		h.sse()
+		waitPast(10 * time.Millisecond)
+		h.write(big)
+		h.pause(errors.New("unexpected EOF"))
+	})
+	events := geminiSSEEvents(rec.Body.String())
+	require.Len(t, events, 2)
+	require.Equal(t, "quota", gjson.Get(events[1], "error.message").String())
+	require.Equal(t, service.OpenAIStreamPreludeOutcomeFailed, w.outcome)
+}
+
+// cancelOnFlushWriter cancels the request at the given flush.
+type cancelOnFlushWriter struct {
+	gin.ResponseWriter
+	cancel  context.CancelFunc
+	at      int
+	flushes int
+}
+
+func (w *cancelOnFlushWriter) Flush() {
+	w.ResponseWriter.Flush()
+	w.flushes++
+	if w.flushes == w.at {
+		w.cancel()
+	}
+}
+
+func TestGeminiStreamPrelude_CancelOnFinalFlush(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, w := serveGeminiPrelude(t, 10*time.Millisecond, ctx, func(h *geminiPreludeHarness) {
+		h.w.mu.Lock()
+		h.w.ResponseWriter = &cancelOnFlushWriter{ResponseWriter: h.w.ResponseWriter, cancel: cancel, at: 2}
+		h.w.mu.Unlock()
+		h.begin(false)
+		waitPast(10 * time.Millisecond)
+		h.c.Status(http.StatusOK)
+		_, _ = h.c.Writer.WriteString(`{"candidates":[1]}`)
+		h.pause(nil)
+	})
+	require.Equal(t, service.OpenAIStreamPreludeOutcomeClientGone, w.outcome)
+}
+
+func TestGeminiStreamPrelude_HugeWhitespacePassesThrough(t *testing.T) {
+	blank := strings.Repeat(" ", geminiStreamPreludeBufferMax+1) + "\n"
+	rec, w := serveGeminiPrelude(t, 10*time.Millisecond, nil, func(h *geminiPreludeHarness) {
+		h.begin(false)
+		h.sse()
+		waitPast(10 * time.Millisecond)
+		h.write(blank)
+		h.write("\n" + geminiPreludeTestChunk)
+		h.pause(nil)
+	})
+	require.Equal(t, "data: {}\n\n"+blank+"\n"+geminiPreludeTestChunk, rec.Body.String())
+	require.Equal(t, service.OpenAIStreamPreludeOutcomeOK, w.outcome)
+}
