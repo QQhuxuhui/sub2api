@@ -374,3 +374,23 @@ func TestPassthroughStreamFailureFollowsFailoverRules(t *testing.T) {
 		require.Contains(t, rec.Body.String(), "could not be decrypted")
 	})
 }
+
+// 换号耗尽时规则分支的错误体会回给客户端，必须与上游 v0.2.25 的透传错误脱敏一致：
+// 上游回显的账号密钥与自定义 base_url 主机名不得出现在错误体和消息里。
+func TestPassthroughRuleFailoverRedactsAccountSecrets(t *testing.T) {
+	const upstreamBody = `{"error":{"code":"thinking_signature_invalid","message":"Encrypted function output content could not be decrypted (key sk-test-secret-123 at API.Example.TEST)","type":"invalid_request_error"}}`
+	resp := &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(upstreamBody))}
+	c, _, svc, account, body := failoverPassthroughFixture(t, enabledFailoverPolicy(DefaultOpenAIFailoverRules()...), resp, false)
+	account.Credentials["api_key"] = "sk-test-secret-123"
+
+	_, err := svc.Forward(c.Request.Context(), c, account, body)
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.NotEmpty(t, failoverErr.FailoverRuleID)
+	for _, leaked := range []string{string(failoverErr.ResponseBody), failoverErr.Error()} {
+		require.NotContains(t, leaked, "sk-test-secret-123")
+		require.NotContains(t, strings.ToLower(leaked), "api.example.test")
+	}
+	require.True(t, gjson.ValidBytes(failoverErr.ResponseBody))
+	require.Contains(t, string(failoverErr.ResponseBody), "could not be decrypted")
+}

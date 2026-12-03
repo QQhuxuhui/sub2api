@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -825,4 +826,31 @@ func (s *OpenAIFailoverPolicyService) stats(ctx context.Context, cfg OpenAIFailo
 		})
 	}
 	return stats, nil
+}
+
+// redactOpenAIPassthroughAccountSecrets 在原始错误体里抹掉账号凭据与自定义 base_url 主机名，
+// 与 sanitizeOpenAIPassthroughClientErrorText 对单个字段的处理一致。替换值不含 JSON 特殊字符，
+// 不会破坏错误体结构；主机名无法安全匹配时整体退回通用错误体，宁可丢信息也不外泄。
+func redactOpenAIPassthroughAccountSecrets(account *Account, body []byte) []byte {
+	if account == nil || len(body) == 0 {
+		return body
+	}
+	text := string(body)
+	for _, credKey := range []string{"api_key", "access_token", "refresh_token"} {
+		if secret := strings.TrimSpace(account.GetCredential(credKey)); len(secret) >= 6 {
+			text = strings.ReplaceAll(text, secret, "[redacted]")
+		}
+	}
+	if rawBaseURL := strings.TrimSpace(account.GetCredential("base_url")); rawBaseURL != "" {
+		if parsed, err := url.Parse(rawBaseURL); err == nil {
+			if host := strings.TrimSpace(parsed.Hostname()); host != "" {
+				replaced := replaceCaseInsensitive(text, host, "[upstream]")
+				if replaced == "" && text != "" {
+					return []byte(`{"error":{"type":"upstream_error","message":"Upstream request failed"}}`)
+				}
+				text = replaced
+			}
+		}
+	}
+	return []byte(text)
 }
