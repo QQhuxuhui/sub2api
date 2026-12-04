@@ -73,6 +73,7 @@ export default {
       hint: 'Requests without a session (no metadata.user_id, a blank one or bare hex) are sent with a few stable Claude Code sessions so the upstream holds fewer session slots. Requests with a session, claude-cli or a session header are untouched. API Key accounts, no passthrough, /v1/messages only; after a failed injected attempt the request sends the original.',
       instanceHint: 'Counters are per process: instance · config id',
       pendingHint: 'Saved config id; this instance has not loaded it yet (about 30 s)',
+      statsUnavailable: 'Statistics unavailable',
       inflight: 'In flight',
       modes: { off: 'Off', observe: 'Observe', apply: 'Apply' },
       mode: 'Mode',

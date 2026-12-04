@@ -29,6 +29,9 @@
         </div>
       </div>
 
+      <p v-if="statsError" class="text-xs text-amber-600 dark:text-amber-400" data-test="session-merge-stats-error">
+        {{ t('admin.anthropicFailover.sessionMerge.statsUnavailable') }}: {{ statsError }}
+      </p>
       <p v-if="rows.length === 0" class="text-sm text-gray-500">{{ t('admin.anthropicFailover.sessionMerge.empty') }}</p>
       <ul v-else class="divide-y divide-gray-100 dark:divide-dark-700">
         <li v-for="row in rows" :key="row.group_id" class="py-3" :data-test="`session-merge-group-${row.group_id}`">
@@ -164,6 +167,7 @@ const modes: AnthropicSessionMergeMode[] = ['off', 'observe', 'apply']
 const rows = ref<Row[] | null>(null)
 const stats = ref<AnthropicSessionMergeStats | null>(null)
 const savedConfigID = ref('')
+const statsError = ref('')
 // config_id of the setting the rows were loaded from; sent with a save so a
 // stale view cannot overwrite a newer change (such as a rollback).
 const loadedConfigID = ref('')
@@ -261,18 +265,30 @@ function statItems(w: AnthropicSessionMergeWindowStats): { key: string; value: s
   ]
 }
 
+async function loadStats() {
+  statsError.value = ''
+  try {
+    stats.value = await adminAPI.anthropicFailover.getSessionMergeStats()
+  } catch (err) {
+    stats.value = null
+    statsError.value = errorText(err)
+  }
+}
+
 async function load() {
   loading.value = true
   loadError.value = ''
   try {
-    const [config, groups, current] = await Promise.all([
+    // Statistics load on their own: a failing stats call must not keep the
+    // admin from editing, and above all from rolling a group back.
+    const statsLoad = loadStats()
+    const [config, groups] = await Promise.all([
       adminAPI.anthropicFailover.getSessionMerge(),
-      adminAPI.groups.getAll('anthropic'),
-      adminAPI.anthropicFailover.getSessionMergeStats()
+      adminAPI.groups.getAll('anthropic')
     ])
     rows.value = toRows(config, groups)
     loadedConfigID.value = config.config_id || ''
-    stats.value = current
+    await statsLoad
   } catch (err) {
     loadError.value = errorText(err)
     appStore.showError(loadError.value)
@@ -321,11 +337,7 @@ async function save() {
     appStore.showSuccess(t('admin.anthropicFailover.saved'))
     // Instance, effective config id and in-flight count always come from one
     // stats response; the saved id is shown apart as the target.
-    try {
-      stats.value = await adminAPI.anthropicFailover.getSessionMergeStats()
-    } catch {
-      stats.value = null
-    }
+    await loadStats()
   } catch (err) {
     appStore.showError(errorText(err))
   } finally {

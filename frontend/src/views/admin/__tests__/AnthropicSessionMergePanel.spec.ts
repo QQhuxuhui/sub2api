@@ -154,11 +154,23 @@ describe('AnthropicSessionMergePanel', () => {
     expect(wrapper.find('[data-test="session-merge-mode-50-apply"]').attributes('aria-checked')).toBe('true')
   })
 
-  it('reports a load failure', async () => {
-    getSessionMergeStats.mockRejectedValue(new Error('boom'))
+  it('reports a config load failure', async () => {
+    getSessionMerge.mockRejectedValue(new Error('boom'))
     const wrapper = mountPanel()
     await flushPromises()
     expect(showError).toHaveBeenCalledWith('boom')
     expect(wrapper.text()).toContain('boom')
+  })
+
+  it('still allows a rollback when only the stats call fails', async () => {
+    getSessionMerge.mockResolvedValue({ groups: [{ ...rule50, mode: 'apply' }], config_id: 'abc123' })
+    getSessionMergeStats.mockRejectedValue(new Error('stats down'))
+    const wrapper = mountPanel()
+    await flushPromises()
+    expect(wrapper.find('[data-test="session-merge-stats-error"]').text()).toContain('stats down')
+    await wrapper.find('[data-test="session-merge-mode-50-observe"]').trigger('click')
+    await wrapper.find('[data-test="session-merge-save"]').trigger('click')
+    await flushPromises()
+    expect(updateSessionMerge).toHaveBeenCalledWith({ groups: [{ ...rule50, mode: 'observe' }] }, 'abc123')
   })
 })

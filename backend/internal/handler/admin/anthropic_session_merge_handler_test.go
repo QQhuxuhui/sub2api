@@ -69,7 +69,19 @@ func TestAnthropicSessionMergeHandler(t *testing.T) {
 	}
 	require.Contains(t, repo.data[service.SettingKeyAnthropicSessionMergePolicy], `"mode":"observe"`, "rules kept")
 
-	// A save based on a stale view is a conflict.
+	// A repeated field would keep only its last value and drop the filter.
+	for _, bad := range []string{
+		`{"groups":[{"group_id":50,"mode":"apply","api_key_ids":[478],"api_key_ids":[]}]}`,
+		`{"groups":[{"group_id":50,"mode":"apply","api_key_ids":[478],"Api_Key_Ids":[]}]}`,
+		`{"groups":[],"groups":[]}`,
+	} {
+		rec = do(http.MethodPut, cfgPath, bad)
+		require.Equal(t, http.StatusBadRequest, rec.Code, bad)
+		require.Contains(t, rec.Body.String(), "duplicate field")
+	}
+	require.Contains(t, repo.data[service.SettingKeyAnthropicSessionMergePolicy], `"api_key_ids":[478]`, "filter kept")
+
+		// A save based on a stale view is a conflict.
 	rec = do(http.MethodPut, cfgPath, `{"groups":[],"expected_config_id":"000000000000"}`)
 	require.Equal(t, http.StatusConflict, rec.Code)
 	require.Contains(t, rec.Body.String(), "ANTHROPIC_SESSION_MERGE_CONFIG_CONFLICT")
@@ -84,4 +96,25 @@ func TestAnthropicSessionMergeHandler(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &stats))
 	require.Equal(t, saved.Data.ConfigID, stats.Data.ConfigID)
 	require.NotNil(t, stats.Data.Groups)
+}
+
+func TestSessionMergeRejectDuplicateKeys(t *testing.T) {
+	ok := []string{
+		`{"groups":[{"group_id":1,"api_key_ids":[1,2]},{"group_id":2,"api_key_ids":[]}]}`,
+		`{"a":{"x":1},"b":{"x":2}}`,
+		`{"a":["x","x"],"b":"a"}`,
+		`{"a":{"b":{"c":1}},"c":1}`,
+	}
+	for _, s := range ok {
+		require.NoError(t, sessionMergeRejectDuplicateKeys([]byte(s)), s)
+	}
+	bad := []string{
+		`{"a":1,"a":2}`,
+		`{"a":1,"A":2}`,
+		`{"g":[{"x":1,"y":{"z":1},"x":2}]}`,
+		`{"g":{"k":[1],"k":[]}}`,
+	}
+	for _, s := range bad {
+		require.Error(t, sessionMergeRejectDuplicateKeys([]byte(s)), s)
+	}
 }
