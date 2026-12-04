@@ -72,6 +72,7 @@ export default {
       title: '无会话请求归并',
       hint: '没带会话的请求（无 metadata.user_id、空值或纯 hex）改写为少量稳定的 Claude Code 会话，减少上游号商的会话占用。带会话、claude-cli、会话头的请求不动。仅 API Key 账号、非透传、/v1/messages；注入后失败的请求后续一律发原文。',
       instanceHint: '统计按进程计：实例 · 配置标识',
+      pendingHint: '已保存的新配置标识；该实例尚未加载，约 30 秒内生效',
       inflight: '在途',
       modes: { off: '关', observe: '观察', apply: '生效' },
       mode: '模式',

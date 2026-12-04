@@ -572,3 +572,92 @@ func TestAnthropicSessionMergeStatsWindows(t *testing.T) {
 	require.Equal(t, int64(1), st.LateFinalOK)
 	require.Equal(t, int64(3), st.InflightApply, "three later requests have not finished")
 }
+
+// A config switch from apply to observe that lands while ScopeFor is between
+// reading the snapshot and registering the scope must not let the request
+// start injecting unseen: it is re-decided under the new snapshot.
+func TestAnthropicSessionMergeRollbackDuringScopeFor(t *testing.T) {
+	svc, _ := sessionMergeServiceForTest(t, AnthropicSessionMergeGroupRule{GroupID: 50, Mode: "apply"})
+	body := `{"model":"m","messages":[{"role":"user","content":"hi"}]}`
+	c := sessionMergeGin(t, body, nil)
+	req := svc.Capture(c, []byte(body), len(body), time.Now())
+	ctx := WithAnthropicSessionMergeRequest(context.Background(), req)
+	var savedID string
+	resolve := func(context.Context, *int64) *int64 {
+		saved, err := svc.UpdateConfig(context.Background(), AnthropicSessionMergeConfig{Groups: []AnthropicSessionMergeGroupRule{{GroupID: 50, Mode: "observe"}}})
+		require.NoError(t, err)
+		savedID = saved.ConfigID
+		return groupID(50)
+	}
+	scope := svc.ScopeFor(ctx, groupID(50), 2, 478, resolve)
+	require.NotNil(t, scope)
+	require.Equal(t, AnthropicSessionMergeModeObserve, scope.Mode, "decided under the new snapshot")
+	body2 := applyAnthropicSessionMerge(WithAnthropicSessionMergeScope(ctx, scope), apiKeyAccountNoPassthrough(), []byte(body))
+	require.Equal(t, body, string(body2))
+	st := svc.Stats(context.Background())
+	require.Equal(t, savedID, st.ConfigID)
+	require.Equal(t, int64(0), st.InflightApply)
+}
+
+// A request that arrived in the previous window but is decided after the
+// current window opened is still counted in its own window.
+func TestAnthropicSessionMergeLateDecisionKeepsPreviousWindow(t *testing.T) {
+	svc, _ := sessionMergeServiceForTest(t, AnthropicSessionMergeGroupRule{GroupID: 50, Mode: "apply"})
+	start := time.Date(2026, 12, 4, 9, 59, 0, 0, time.UTC)
+	body := `{"model":"m","messages":[{"role":"user","content":"hi"}]}`
+
+	old := sessionMergeGin(t, body, nil)
+	oldReq := svc.Capture(old, []byte(body), len(body), start)
+	fresh := sessionMergeGin(t, body, nil)
+	freshReq := svc.Capture(fresh, []byte(body), len(body), start.Add(time.Minute))
+	require.NotNil(t, svc.ScopeFor(WithAnthropicSessionMergeRequest(context.Background(), freshReq), groupID(50), 2, 478, nil))
+
+	octx := WithAnthropicSessionMergeRequest(context.Background(), oldReq)
+	scope := svc.ScopeFor(octx, groupID(50), 2, 478, nil)
+	require.NotNil(t, scope)
+	octx = WithAnthropicSessionMergeScope(octx, scope)
+	applyAnthropicSessionMerge(octx, apiKeyAccountNoPassthrough(), []byte(body))
+	res := &ForwardResult{}
+	var err error
+	anthropicSessionMergeForwardDone(anthropicSessionMergeForwardBegin(octx), &res, &err)
+	old.Writer.WriteHeader(http.StatusOK)
+	svc.Finish(old, oldReq)
+
+	st := svc.Stats(context.Background())
+	require.Len(t, st.Groups[0].Windows, 2)
+	prev := st.Groups[0].Windows[1]
+	require.Equal(t, start.Truncate(30*time.Minute), prev.WindowStart)
+	require.Equal(t, int64(1), prev.Eligible)
+	require.Equal(t, int64(1), prev.Outbound)
+	require.Equal(t, int64(1), prev.Applied)
+	require.Equal(t, int64(1), prev.Finished)
+	require.Equal(t, int64(1), prev.FinalOK)
+	require.Equal(t, int64(0), st.LateFinished)
+}
+
+// After an injected failure the request may succeed through a fallback group
+// with the feature off; that success still counts for the first group.
+func TestAnthropicSessionMergeSuccessInOffFallbackGroupCounts(t *testing.T) {
+	body := `{"model":"claude-opus-5-5","metadata":{"user_id":"7ae61ce6eb600356"},"messages":[{"role":"user","content":"hello"}]}`
+	up := &cacheFillUpstream{responses: []func() *http.Response{
+		cacheFillJSON(http.StatusServiceUnavailable, `{"type":"error","error":{"type":"overloaded_error","message":"busy"}}`),
+	}}
+	run := newSessionMergeForwardRun(t, "apply", body, nil, up)
+	_, err := run.forward(nil)
+	require.Error(t, err)
+
+	// Fallback group off: the handler writes a nil scope.
+	run.ctx = WithAnthropicSessionMergeScope(run.ctx, nil)
+	up.responses = []func() *http.Response{cacheFillJSON(200, cacheFillOK)}
+	second := apiKeyAccountNoPassthrough()
+	second.ID++
+	_, err = run.forward(second)
+	require.NoError(t, err)
+	require.Equal(t, "7ae61ce6eb600356", gjson.Get(up.bodies[len(up.bodies)-1], "metadata.user_id").String())
+
+	run.c.Writer.WriteHeader(http.StatusOK)
+	run.svc.Finish(run.c, anthropicSessionMergeRequestFromContext(run.ctx))
+	w := run.svc.Stats(context.Background()).Groups[0].Windows[0]
+	require.Equal(t, int64(1), w.Finished)
+	require.Equal(t, int64(1), w.FinalOK)
+}

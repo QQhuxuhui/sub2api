@@ -469,6 +469,11 @@ func (s *anthropicSessionMergeStats) windowLocked(groupID int64, windowMinutes, 
 		return g.prev
 	case !create:
 		return nil
+	case g.cur != nil && g.prev == nil && index == g.cur.index-1:
+		// A request that arrived in the previous window but was decided
+		// after the current window opened (it waited for a slot).
+		g.prev = newAnthropicSessionMergeWindow(index, windowMinutes, buckets)
+		return g.prev
 	case g.cur == nil || index > g.cur.index:
 		if g.cur != nil && index == g.cur.index+1 {
 			g.prev = g.cur
@@ -549,7 +554,12 @@ func (s *anthropicSessionMergeStats) finish(scope *AnthropicSessionMergeScope, o
 // Stats returns this instance's counters.
 func (s *AnthropicSessionMergeService) Stats(ctx context.Context) AnthropicSessionMergeStatsView {
 	view := AnthropicSessionMergeStatsView{Instance: s.instance, Groups: []AnthropicSessionMergeGroupStats{}}
-	snapshot := s.currentSnapshot(ctx)
+	s.currentSnapshot(ctx) // may trigger a reload; must run before publishMu is held
+	// The config id and the in-flight count are read under the lock that
+	// publishes snapshots and registers apply scopes, so they agree.
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
+	snapshot := s.snapshot.Load()
 	modes := map[int64]string{}
 	if snapshot != nil {
 		view.ConfigID = snapshot.configID

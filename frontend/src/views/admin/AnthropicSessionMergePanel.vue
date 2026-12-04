@@ -16,6 +16,12 @@
             :title="t('admin.anthropicFailover.sessionMerge.instanceHint')"
             data-test="session-merge-instance"
           >{{ stats.instance }} · {{ stats.config_id }}<template v-if="stats.inflight_apply > 0"> · {{ t('admin.anthropicFailover.sessionMerge.inflight') }} {{ stats.inflight_apply }}</template></span>
+          <span
+            v-if="savedConfigID && stats && savedConfigID !== stats.config_id"
+            class="badge badge-warning font-mono"
+            :title="t('admin.anthropicFailover.sessionMerge.pendingHint')"
+            data-test="session-merge-pending"
+          >→ {{ savedConfigID }}</span>
           <button type="button" class="btn btn-primary" data-test="session-merge-save" :disabled="saving" @click="save">{{ t('common.save') }}</button>
           <button type="button" class="btn btn-secondary" :disabled="loading" :title="t('common.refresh')" :aria-label="t('common.refresh')" @click="load">
             <Icon name="refresh" size="sm" />
@@ -157,6 +163,7 @@ const appStore = useAppStore()
 const modes: AnthropicSessionMergeMode[] = ['off', 'observe', 'apply']
 const rows = ref<Row[] | null>(null)
 const stats = ref<AnthropicSessionMergeStats | null>(null)
+const savedConfigID = ref('')
 const loading = ref(true)
 const saving = ref(false)
 const loadError = ref('')
@@ -201,9 +208,12 @@ function parseIDs(text: string): number[] | null {
   return ids
 }
 
-// One prefix per line. A blank line between prefixes is an error: an empty
-// prefix would match every User-Agent.
+// One prefix per line. Only a truly empty box means "every UA": a box holding
+// only whitespace, or a blank line between prefixes, is an error, because an
+// empty prefix would match every User-Agent.
 function parsePrefixes(text: string): string[] | null {
+  if (text === '') return []
+  if (text.trim() === '') return null
   const lines = text.split('\n')
   while (lines.length > 0 && lines[lines.length - 1].trim() === '') lines.pop()
   while (lines.length > 0 && lines[0].trim() === '') lines.shift()
@@ -292,8 +302,15 @@ async function save() {
     const saved = await adminAPI.anthropicFailover.updateSessionMerge({ groups })
     const names = rows.value.map((row) => ({ id: row.group_id, name: row.name }))
     rows.value = toRows(saved, names)
-    if (stats.value && saved.config_id) stats.value = { ...stats.value, config_id: saved.config_id }
+    savedConfigID.value = saved.config_id || ''
     appStore.showSuccess(t('admin.anthropicFailover.saved'))
+    // Instance, effective config id and in-flight count always come from one
+    // stats response; the saved id is shown apart as the target.
+    try {
+      stats.value = await adminAPI.anthropicFailover.getSessionMergeStats()
+    } catch {
+      stats.value = null
+    }
   } catch (err) {
     appStore.showError(errorText(err))
   } finally {

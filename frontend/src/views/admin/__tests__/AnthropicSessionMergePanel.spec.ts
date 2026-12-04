@@ -92,7 +92,21 @@ describe('AnthropicSessionMergePanel', () => {
       groups: [{ ...rule50, mode: 'apply', ua_prefixes: ['ReactorNetty/', 'OkHttp/'], buckets: 8 }]
     })
     expect(showSuccess).toHaveBeenCalled()
-    expect(wrapper.find('[data-test="session-merge-instance"]').text()).toContain('def456')
+    expect(getSessionMergeStats).toHaveBeenCalledTimes(2)
+    // The instance line comes from stats only; the saved id is shown apart until loaded.
+    expect(wrapper.find('[data-test="session-merge-instance"]').text()).toContain('abc123')
+    expect(wrapper.find('[data-test="session-merge-pending"]').text()).toContain('def456')
+  })
+
+  it('refuses a UA box holding only whitespace', async () => {
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.find('[data-test="session-merge-filters-50"]').trigger('click')
+    await wrapper.find('[data-test="session-merge-ua-50"]').setValue('   ')
+    await wrapper.find('[data-test="session-merge-save"]').trigger('click')
+    await flushPromises()
+    expect(updateSessionMerge).not.toHaveBeenCalled()
+    expect(showError).toHaveBeenCalledWith('admin.anthropicFailover.sessionMerge.invalidPrefixes')
   })
 
   it('refuses a blank line between UA prefixes', async () => {

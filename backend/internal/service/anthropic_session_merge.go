@@ -176,18 +176,60 @@ func (s *AnthropicSessionMergeService) ScopeFor(ctx context.Context, groupID *in
 			return nil
 		}
 	}
-	matcher, ok := snapshot.groups[*groupID]
+	req := anthropicSessionMergeRequestFromContext(ctx)
+	var scope *AnthropicSessionMergeScope
+	for attempt := 0; ; attempt++ {
+		scope = s.decide(snapshot, *groupID, userID, apiKeyID, req)
+		if scope == nil {
+			return nil
+		}
+		if scope.decision != anthropicSessionMergeCandidate || scope.Mode != AnthropicSessionMergeModeApply {
+			break
+		}
+		// An apply scope is registered as in flight under the lock that
+		// publishes snapshots, and only if the snapshot it was decided on is
+		// still current: once stats show a new config id with nothing in
+		// flight, no request can still start injecting under the old one.
+		s.publishMu.Lock()
+		current := s.snapshot.Load()
+		if current == snapshot || attempt >= 2 {
+			req.mu.Lock()
+			if !req.inflightCounted {
+				req.inflightCounted = true
+				s.stats.addInflight(1)
+			}
+			req.mu.Unlock()
+			s.publishMu.Unlock()
+			break
+		}
+		s.publishMu.Unlock()
+		snapshot = current
+		if snapshot == nil || !snapshot.anyEnabled {
+			return nil
+		}
+	}
+	s.stats.recordDecision(scope, scope.decision)
+	scope.log(ctx, userID)
+	if scope.decision != anthropicSessionMergeCandidate {
+		return nil
+	}
+	return scope
+}
+
+// decide builds the scope for one snapshot without touching any counter. Nil
+// when the group does not have the feature on for this subject.
+func (s *AnthropicSessionMergeService) decide(snapshot *anthropicSessionMergeSnapshot, groupID, userID, apiKeyID int64, req *AnthropicSessionMergeRequest) *AnthropicSessionMergeScope {
+	matcher, ok := snapshot.groups[groupID]
 	if !ok || matcher.rule.Mode == AnthropicSessionMergeModeOff || !matcher.matchesSubject(userID, apiKeyID) {
 		return nil
 	}
-	req := anthropicSessionMergeRequestFromContext(ctx)
 	arrival := s.now()
 	if req != nil {
 		arrival = req.arrival
 	}
 	rule := matcher.rule
 	scope := &AnthropicSessionMergeScope{
-		GroupID:       *groupID,
+		GroupID:       groupID,
 		APIKeyID:      apiKeyID,
 		Mode:          rule.Mode,
 		req:           req,
@@ -208,19 +250,6 @@ func (s *AnthropicSessionMergeService) ScopeFor(ctx context.Context, groupID *in
 	}
 	if scope.decision == anthropicSessionMergeCandidate {
 		scope.compute()
-	}
-	s.stats.recordDecision(scope, scope.decision)
-	if scope.decision == anthropicSessionMergeCandidate && scope.Mode == AnthropicSessionMergeModeApply {
-		req.mu.Lock()
-		if !req.inflightCounted {
-			req.inflightCounted = true
-			s.stats.addInflight(1)
-		}
-		req.mu.Unlock()
-	}
-	scope.log(ctx, userID)
-	if scope.decision != anthropicSessionMergeCandidate {
-		return nil
 	}
 	return scope
 }
@@ -502,10 +531,15 @@ func (r *AnthropicSessionMergeRequest) isDisabled() bool {
 	return r.disabled
 }
 
-// anthropicSessionMergeForwardBegin marks the start of one Forward call.
+// anthropicSessionMergeForwardBegin marks the start of one Forward call. A
+// request whose current group has no scope (for example a fallback group with
+// the feature off) still records its outcome on the request state.
 func anthropicSessionMergeForwardBegin(ctx context.Context) *AnthropicSessionMergeScope {
 	scope := anthropicSessionMergeScopeFromContext(ctx)
 	if scope == nil || scope.req == nil {
+		if req := anthropicSessionMergeRequestFromContext(ctx); req != nil {
+			return &AnthropicSessionMergeScope{req: req}
+		}
 		return nil
 	}
 	scope.mu.Lock()
