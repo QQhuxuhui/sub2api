@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -85,14 +84,29 @@ func (h *AnthropicFailoverHandler) SessionMergeStats(c *gin.Context) {
 // filter lists fit well within it).
 const sessionMergeMaxConfigBody = 4 << 20
 
-// sessionMergeRejectDuplicateKeys reports the first object member name that
-// appears twice in the same object, compared case-insensitively.
+var (
+	sessionMergeTopKeys = map[string]struct{}{"groups": {}, "expected_config_id": {}}
+	// Must list every json tag of service.AnthropicSessionMergeGroupRule
+	// (TestSessionMergeRuleKeysMatchStruct keeps them in step).
+	sessionMergeRuleKeys = map[string]struct{}{
+		"group_id": {}, "mode": {}, "user_ids": {}, "api_key_ids": {},
+		"ua_prefixes": {}, "window_minutes": {}, "buckets": {},
+	}
+)
+
+// sessionMergeRejectDuplicateKeys checks the config PUT body before it is
+// decoded: every member name must be exactly one of the documented field
+// names (no case or Unicode folding, which encoding/json would apply when
+// binding), and appear at most once per object. Otherwise a second spelling
+// of api_key_ids could bind to the same field and replace the key filter.
 func sessionMergeRejectDuplicateKeys(raw []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	type frame struct {
 		object  bool
+		allowed map[string]struct{}
 		keys    map[string]struct{}
 		wantKey bool
+		lastKey string
 	}
 	var stack []*frame
 	for {
@@ -111,10 +125,19 @@ func sessionMergeRejectDuplicateKeys(raw []byte) error {
 		case json.Delim:
 			switch v {
 			case '{':
+				var allowed map[string]struct{}
+				switch {
+				case top == nil:
+					allowed = sessionMergeTopKeys
+				case !top.object && len(stack) == 2 && stack[0].lastKey == "groups":
+					allowed = sessionMergeRuleKeys
+				default:
+					return errors.New("unexpected nested object")
+				}
 				if top != nil && top.object {
 					top.wantKey = true
 				}
-				stack = append(stack, &frame{object: true, keys: map[string]struct{}{}, wantKey: true})
+				stack = append(stack, &frame{object: true, allowed: allowed, keys: map[string]struct{}{}, wantKey: true})
 			case '[':
 				if top != nil && top.object {
 					top.wantKey = true
@@ -125,11 +148,14 @@ func sessionMergeRejectDuplicateKeys(raw []byte) error {
 			}
 		case string:
 			if top != nil && top.object && top.wantKey {
-				folded := strings.ToLower(v)
-				if _, dup := top.keys[folded]; dup {
+				if _, ok := top.allowed[v]; !ok {
+					return fmt.Errorf("unknown field %q", v)
+				}
+				if _, dup := top.keys[v]; dup {
 					return fmt.Errorf("duplicate field %q", v)
 				}
-				top.keys[folded] = struct{}{}
+				top.keys[v] = struct{}{}
+				top.lastKey = v
 				top.wantKey = false
 				continue
 			}

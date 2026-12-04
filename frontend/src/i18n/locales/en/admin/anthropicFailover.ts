@@ -74,6 +74,7 @@ export default {
       instanceHint: 'Counters are per process: instance · config id',
       pendingHint: 'Saved config id; this instance has not loaded it yet (about 30 s)',
       statsUnavailable: 'Statistics unavailable',
+      groupsUnavailable: 'Group list unavailable; only configured groups are shown',
       inflight: 'In flight',
       modes: { off: 'Off', observe: 'Observe', apply: 'Apply' },
       mode: 'Mode',

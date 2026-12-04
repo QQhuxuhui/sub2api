@@ -162,6 +162,18 @@ describe('AnthropicSessionMergePanel', () => {
     expect(wrapper.text()).toContain('boom')
   })
 
+  it('still allows a rollback when the group list fails', async () => {
+    getSessionMerge.mockResolvedValue({ groups: [{ ...rule50, mode: 'apply' }], config_id: 'abc123' })
+    getAll.mockRejectedValue(new Error('groups down'))
+    const wrapper = mountPanel()
+    await flushPromises()
+    expect(wrapper.find('[data-test="session-merge-groups-error"]').text()).toContain('groups down')
+    await wrapper.find('[data-test="session-merge-mode-50-observe"]').trigger('click')
+    await wrapper.find('[data-test="session-merge-save"]').trigger('click')
+    await flushPromises()
+    expect(updateSessionMerge).toHaveBeenCalledWith({ groups: [{ ...rule50, mode: 'observe' }] }, 'abc123')
+  })
+
   it('still allows a rollback when only the stats call fails', async () => {
     getSessionMerge.mockResolvedValue({ groups: [{ ...rule50, mode: 'apply' }], config_id: 'abc123' })
     getSessionMergeStats.mockRejectedValue(new Error('stats down'))

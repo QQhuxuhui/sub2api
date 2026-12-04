@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -73,11 +74,11 @@ func TestAnthropicSessionMergeHandler(t *testing.T) {
 	for _, bad := range []string{
 		`{"groups":[{"group_id":50,"mode":"apply","api_key_ids":[478],"api_key_ids":[]}]}`,
 		`{"groups":[{"group_id":50,"mode":"apply","api_key_ids":[478],"Api_Key_Ids":[]}]}`,
+		"{\"groups\":[{\"group_id\":50,\"mode\":\"apply\",\"api_key_ids\":[478],\"api_key_id\u017f\":[]}]}",
 		`{"groups":[],"groups":[]}`,
 	} {
 		rec = do(http.MethodPut, cfgPath, bad)
 		require.Equal(t, http.StatusBadRequest, rec.Code, bad)
-		require.Contains(t, rec.Body.String(), "duplicate field")
 	}
 	require.Contains(t, repo.data[service.SettingKeyAnthropicSessionMergePolicy], `"api_key_ids":[478]`, "filter kept")
 
@@ -100,21 +101,34 @@ func TestAnthropicSessionMergeHandler(t *testing.T) {
 
 func TestSessionMergeRejectDuplicateKeys(t *testing.T) {
 	ok := []string{
-		`{"groups":[{"group_id":1,"api_key_ids":[1,2]},{"group_id":2,"api_key_ids":[]}]}`,
-		`{"a":{"x":1},"b":{"x":2}}`,
-		`{"a":["x","x"],"b":"a"}`,
-		`{"a":{"b":{"c":1}},"c":1}`,
+		`{"groups":[{"group_id":1,"api_key_ids":[1,2]},{"group_id":2,"api_key_ids":[]}],"expected_config_id":"x"}`,
+		`{"groups":[{"group_id":1,"mode":"apply","user_ids":[],"ua_prefixes":["a","a"],"window_minutes":30,"buckets":4}]}`,
+		`{"groups":[]}`,
 	}
 	for _, s := range ok {
 		require.NoError(t, sessionMergeRejectDuplicateKeys([]byte(s)), s)
 	}
 	bad := []string{
-		`{"a":1,"a":2}`,
-		`{"a":1,"A":2}`,
-		`{"g":[{"x":1,"y":{"z":1},"x":2}]}`,
-		`{"g":{"k":[1],"k":[]}}`,
+		`{"groups":[],"groups":[]}`,
+		`{"groups":[{"group_id":1,"api_key_ids":[478],"api_key_ids":[]}]}`,
+		`{"groups":[{"group_id":1,"api_key_ids":[478],"Api_Key_Ids":[]}]}`,
+		`{"groups":[{"group_id":1,"api_key_ids":[478],"api_key_id\u017f":[]}]}`,
+		"{\"groups\":[{\"group_id\":1,\"api_key_ids\":[478],\"api_key_id\u017f\":[]}]}",
+		`{"Groups":[]}`,
+		`{"groups":[{"group_id":1,"mode":{"x":1}}]}`,
+		`{"extra":{}}`,
 	}
 	for _, s := range bad {
 		require.Error(t, sessionMergeRejectDuplicateKeys([]byte(s)), s)
 	}
+}
+
+func TestSessionMergeRuleKeysMatchStruct(t *testing.T) {
+	typ := reflect.TypeOf(service.AnthropicSessionMergeGroupRule{})
+	tags := map[string]struct{}{}
+	for i := 0; i < typ.NumField(); i++ {
+		tag := strings.Split(typ.Field(i).Tag.Get("json"), ",")[0]
+		tags[tag] = struct{}{}
+	}
+	require.Equal(t, tags, sessionMergeRuleKeys)
 }

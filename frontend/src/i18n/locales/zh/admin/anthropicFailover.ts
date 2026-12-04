@@ -74,6 +74,7 @@ export default {
       instanceHint: '统计按进程计：实例 · 配置标识',
       pendingHint: '已保存的新配置标识；该实例尚未加载，约 30 秒内生效',
       statsUnavailable: '统计暂不可用',
+      groupsUnavailable: '分组列表暂不可用，仅显示已配置的分组',
       inflight: '在途',
       modes: { off: '关', observe: '观察', apply: '生效' },
       mode: '模式',

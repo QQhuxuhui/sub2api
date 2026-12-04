@@ -29,6 +29,9 @@
         </div>
       </div>
 
+      <p v-if="groupsError" class="text-xs text-amber-600 dark:text-amber-400" data-test="session-merge-groups-error">
+        {{ t('admin.anthropicFailover.sessionMerge.groupsUnavailable') }}: {{ groupsError }}
+      </p>
       <p v-if="statsError" class="text-xs text-amber-600 dark:text-amber-400" data-test="session-merge-stats-error">
         {{ t('admin.anthropicFailover.sessionMerge.statsUnavailable') }}: {{ statsError }}
       </p>
@@ -168,6 +171,7 @@ const rows = ref<Row[] | null>(null)
 const stats = ref<AnthropicSessionMergeStats | null>(null)
 const savedConfigID = ref('')
 const statsError = ref('')
+const groupsError = ref('')
 // config_id of the setting the rows were loaded from; sent with a save so a
 // stale view cannot overwrite a newer change (such as a rollback).
 const loadedConfigID = ref('')
@@ -282,10 +286,18 @@ async function load() {
     // Statistics load on their own: a failing stats call must not keep the
     // admin from editing, and above all from rolling a group back.
     const statsLoad = loadStats()
-    const [config, groups] = await Promise.all([
-      adminAPI.anthropicFailover.getSessionMerge(),
-      adminAPI.groups.getAll('anthropic')
-    ])
+    // The group list only supplies names and groups without a rule: when it
+    // fails, saved rules still show (by group ID) and can be rolled back.
+    const groupsLoad = adminAPI.groups.getAll('anthropic').then(
+      (list) => list,
+      (err) => {
+        groupsError.value = errorText(err)
+        return [] as { id: number; name: string }[]
+      }
+    )
+    groupsError.value = ''
+    const config = await adminAPI.anthropicFailover.getSessionMerge()
+    const groups = await groupsLoad
     rows.value = toRows(config, groups)
     loadedConfigID.value = config.config_id || ''
     await statsLoad
