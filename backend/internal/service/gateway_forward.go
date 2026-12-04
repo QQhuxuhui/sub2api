@@ -173,6 +173,8 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 // Forward 转发请求到Claude API
 func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, parsed *ParsedRequest) (result *ForwardResult, err error) {
 	startTime := time.Now()
+	// 无会话请求归并：注入过的尝试失败后，本请求后续换号一律发原文（见 anthropic_session_merge.go）
+	defer anthropicSessionMergeForwardDone(anthropicSessionMergeForwardBegin(ctx), &result, &err)
 	if parsed == nil {
 		return nil, fmt.Errorf("parse request: empty request")
 	}

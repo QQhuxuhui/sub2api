@@ -46,7 +46,7 @@ func TestAnthropicFailoverHandler(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	repo := &anthropicFailoverSettingRepo{data: map[string]string{}}
 	policy := service.NewAnthropicFailoverPolicyService(repo, nil)
-	h := NewAnthropicFailoverHandler(policy, nil)
+	h := NewAnthropicFailoverHandler(policy, nil, nil)
 	router := gin.New()
 	router.GET("/admin/anthropic-failover", h.Overview)
 	router.PUT("/admin/anthropic-failover", h.UpdateConfig)

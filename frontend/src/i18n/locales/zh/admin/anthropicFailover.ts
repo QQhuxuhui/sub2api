@@ -9,7 +9,8 @@ export default {
       aria: '平台',
       anthropic: 'Anthropic',
       openai: 'OpenAI',
-      cacheFill: '缓存兜底'
+      cacheFill: '缓存兜底',
+      sessionMerge: '会话归并'
     },
     groups: {
       title: '启用分组',
@@ -66,6 +67,35 @@ export default {
       idsPlaceholder: '留空不限，逗号或换行分隔',
       invalidIds: '名单只能填正整数 ID',
       empty: '没有 Anthropic 分组'
+    },
+    sessionMerge: {
+      title: '无会话请求归并',
+      hint: '没带会话的请求（无 metadata.user_id、空值或纯 hex）改写为少量稳定的 Claude Code 会话，减少上游号商的会话占用。带会话、claude-cli、会话头的请求不动。仅 API Key 账号、非透传、/v1/messages；注入后失败的请求后续一律发原文。',
+      instanceHint: '统计按进程计：实例 · 配置标识',
+      inflight: '在途',
+      modes: { off: '关', observe: '观察', apply: '生效' },
+      mode: '模式',
+      filters: '范围',
+      userIds: '用户 ID',
+      apiKeyIds: '令牌 ID',
+      uaPrefixes: 'UA 前缀',
+      idsPlaceholder: '留空不限，逗号或换行分隔',
+      uaPlaceholder: '每行一个，如 ReactorNetty/；留空不限',
+      windowMinutes: '窗口(分钟)',
+      buckets: '桶数',
+      invalidIds: '名单只能填正整数 ID',
+      invalidPrefixes: 'UA 前缀不能有空行',
+      empty: '没有 Anthropic 分组',
+      stats: {
+        eligible: '候选',
+        skipped: '跳过',
+        outbound: '出站',
+        applied: '已改写',
+        seeds: '来源数',
+        sessions: '会话数',
+        failRate: '注入失败率',
+        okRate: '成功率(在途)'
+      }
     },
     recent: {
       title: '最近事件',

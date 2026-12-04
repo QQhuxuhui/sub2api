@@ -92,6 +92,75 @@ export async function updateCacheFill(config: AnthropicCacheFillConfig): Promise
   return data
 }
 
-export const anthropicFailoverAPI = { getOverview, updateConfig, getCacheFill, updateCacheFill }
+export type AnthropicSessionMergeMode = 'off' | 'observe' | 'apply'
+
+/** One group's session merge setting. Empty ID and prefix lists do not restrict. */
+export interface AnthropicSessionMergeGroupRule {
+  group_id: number
+  mode: AnthropicSessionMergeMode
+  user_ids: number[]
+  api_key_ids: number[]
+  ua_prefixes: string[]
+  window_minutes: number
+  buckets: number
+}
+
+export interface AnthropicSessionMergeConfig {
+  groups: AnthropicSessionMergeGroupRule[]
+  /** Identifier of the normalized setting; returned by the backend only. */
+  config_id?: string
+}
+
+export interface AnthropicSessionMergeWindowStats {
+  window_start: string
+  window_end: string
+  eligible: number
+  skipped: Record<string, number>
+  outbound: number
+  applied: number
+  finished: number
+  final_ok: number
+  disabled_after_failure: number
+  distinct_seeds: number
+  distinct_sessions: number
+  seeds_truncated: boolean
+  sessions_truncated: boolean
+  buckets: number[]
+}
+
+export interface AnthropicSessionMergeStats {
+  instance: string
+  config_id: string
+  inflight_apply: number
+  late_finished: number
+  late_final_ok: number
+  groups: { group_id: number; mode: string; window_minutes: number; buckets: number; windows: AnthropicSessionMergeWindowStats[] }[]
+}
+
+export async function getSessionMerge(): Promise<AnthropicSessionMergeConfig> {
+  const { data } = await apiClient.get<AnthropicSessionMergeConfig>('/admin/anthropic-failover/session-merge')
+  return data
+}
+
+export async function updateSessionMerge(config: AnthropicSessionMergeConfig): Promise<AnthropicSessionMergeConfig> {
+  const { data } = await apiClient.put<AnthropicSessionMergeConfig>('/admin/anthropic-failover/session-merge', config)
+  return data
+}
+
+/** Counters of the instance that served the call (per process). */
+export async function getSessionMergeStats(): Promise<AnthropicSessionMergeStats> {
+  const { data } = await apiClient.get<AnthropicSessionMergeStats>('/admin/anthropic-failover/session-merge/stats')
+  return data
+}
+
+export const anthropicFailoverAPI = {
+  getOverview,
+  updateConfig,
+  getCacheFill,
+  updateCacheFill,
+  getSessionMerge,
+  updateSessionMerge,
+  getSessionMergeStats
+}
 
 export default anthropicFailoverAPI

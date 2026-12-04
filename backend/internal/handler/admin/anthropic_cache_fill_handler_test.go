@@ -20,7 +20,7 @@ func TestAnthropicCacheFillHandler(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	repo := &anthropicFailoverSettingRepo{data: map[string]string{}}
 	fill := service.NewAnthropicCacheFillService(repo)
-	h := NewAnthropicFailoverHandler(nil, fill)
+	h := NewAnthropicFailoverHandler(nil, fill, nil)
 	router := gin.New()
 	router.GET("/admin/anthropic-failover/cache-fill", h.CacheFillConfig)
 	router.PUT("/admin/anthropic-failover/cache-fill", h.UpdateCacheFillConfig)

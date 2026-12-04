@@ -1,0 +1,67 @@
+//go:build unit
+
+package admin
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+
+	"github.com/Wei-Shaw/sub2api/internal/service"
+)
+
+func TestAnthropicSessionMergeHandler(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	repo := &anthropicFailoverSettingRepo{data: map[string]string{}}
+	merge := service.NewAnthropicSessionMergeService(repo)
+	h := NewAnthropicFailoverHandler(nil, nil, merge)
+	router := gin.New()
+	router.GET("/admin/anthropic-failover/session-merge", h.SessionMergeConfig)
+	router.PUT("/admin/anthropic-failover/session-merge", h.UpdateSessionMergeConfig)
+	router.GET("/admin/anthropic-failover/session-merge/stats", h.SessionMergeStats)
+
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+	const cfgPath = "/admin/anthropic-failover/session-merge"
+
+	rec := do(http.MethodGet, cfgPath, "")
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Body.String(), `"groups":[]`)
+	require.Contains(t, rec.Body.String(), `"config_id":"`)
+
+	require.Equal(t, http.StatusBadRequest, do(http.MethodPut, cfgPath, `{`).Code)
+	rec = do(http.MethodPut, cfgPath, `{"groups":[{"group_id":50,"mode":"apply","ua_prefixes":["ReactorNetty/",""]}]}`)
+	require.Equal(t, http.StatusBadRequest, rec.Code, "an empty prefix would match every UA")
+	require.Contains(t, rec.Body.String(), "ANTHROPIC_SESSION_MERGE_CONFIG_INVALID")
+	require.Empty(t, repo.data[service.SettingKeyAnthropicSessionMergePolicy], "nothing saved")
+
+	rec = do(http.MethodPut, cfgPath, `{"groups":[{"group_id":50,"mode":"observe","api_key_ids":[478],"ua_prefixes":["ReactorNetty/"]}]}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var saved struct {
+		Data service.AnthropicSessionMergeConfigView `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &saved))
+	require.Equal(t, 30, saved.Data.Groups[0].WindowMinutes)
+	require.Equal(t, 4, saved.Data.Groups[0].Buckets)
+	require.NotEmpty(t, saved.Data.ConfigID)
+	require.Contains(t, repo.data[service.SettingKeyAnthropicSessionMergePolicy], `"mode":"observe"`)
+
+	rec = do(http.MethodGet, cfgPath+"/stats", "")
+	require.Equal(t, http.StatusOK, rec.Code)
+	var stats struct {
+		Data service.AnthropicSessionMergeStatsView `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &stats))
+	require.Equal(t, saved.Data.ConfigID, stats.Data.ConfigID)
+	require.NotNil(t, stats.Data.Groups)
+}

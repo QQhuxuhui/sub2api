@@ -65,6 +65,8 @@ type GatewayHandler struct {
 
 	// anthropicCacheFillService 提供分组的缓存断点兜底开关；为 nil 时等同全部分组关闭。
 	anthropicCacheFillService *service.AnthropicCacheFillService
+	// anthropicSessionMergeService 提供分组的无会话请求归并开关；为 nil 时等同全部分组关闭。
+	anthropicSessionMergeService *service.AnthropicSessionMergeService
 }
 
 // NewGatewayHandler creates a new GatewayHandler
@@ -174,6 +176,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return
 	}
+	// 无会话请求归并：在改写正文与任何等待之前冻结判定材料（见 anthropic_session_merge.go）
+	sessionMergeReq := h.anthropicSessionMergeService.Capture(c, parsedReq.Body.Bytes(), len(body), time.Now())
+	c.Request = c.Request.WithContext(service.WithAnthropicSessionMergeRequest(c.Request.Context(), sessionMergeReq))
+	defer h.anthropicSessionMergeService.Finish(c, sessionMergeReq)
 	body = parsedReq.Body.Bytes()
 	reqModel := parsedReq.Model
 	reqStream := parsedReq.Stream
@@ -680,6 +686,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			h.anthropicFailoverPolicyService.PolicyForGroup(c.Request.Context(), currentAPIKey.GroupID)))
 		c.Request = c.Request.WithContext(service.WithAnthropicCacheFillScope(c.Request.Context(),
 			h.anthropicCacheFillService.ScopeFor(c.Request.Context(), currentAPIKey.GroupID, subject.UserID, apiKey.ID, body, h.gatewayService.ResolveAnthropicCacheFillGroupID)))
+		c.Request = c.Request.WithContext(service.WithAnthropicSessionMergeScope(c.Request.Context(),
+			h.anthropicSessionMergeService.ScopeFor(c.Request.Context(), currentAPIKey.GroupID, subject.UserID, apiKey.ID, h.gatewayService.ResolveAnthropicCacheFillGroupID)))
 
 		for {
 			attemptParsedReq, err := parsedReq.CloneForBody(body)
@@ -962,7 +970,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				userAgent := c.GetHeader("User-Agent")
 				clientIP := ip.GetClientIP(c)
 				// Forward 内部可能继续改写 body，usage 去重指纹必须使用最终上游接受的当前 body。
-				requestPayloadHash := service.HashUsageRequestPayload(attemptParsedReq.Body.Bytes())
+				requestPayloadHash := service.AnthropicSessionMergeBillingHash(c.Request.Context(), attemptParsedReq.Body.Bytes())
 				inboundEndpoint := GetInboundEndpoint(c)
 				upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
 

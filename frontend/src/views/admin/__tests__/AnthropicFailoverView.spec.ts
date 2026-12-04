@@ -133,13 +133,26 @@ describe('AnthropicFailoverView', () => {
 
   it('shows the cache fill panel on its own tab without loading the rule table', async () => {
     const wrapper = mount(AnthropicFailoverView, {
-      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Icon: true, AnthropicCacheFillPanel: { template: '<div data-test="cache-fill-stub" />' } } }
+      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Icon: true, AnthropicCacheFillPanel: { template: '<div data-test="cache-fill-stub" />' }, AnthropicSessionMergePanel: { template: '<div data-test="session-merge-stub" />' } } }
     })
     await flushPromises()
     getOverview.mockClear()
     await wrapper.find('[data-test="failover-platform-cacheFill"]').trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-test="cache-fill-stub"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="failover-save"]').exists()).toBe(false)
+    expect(getOverview).not.toHaveBeenCalled()
+  })
+
+  it('shows the session merge panel on its own tab without loading the rule table', async () => {
+    const wrapper = mount(AnthropicFailoverView, {
+      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Icon: true, AnthropicCacheFillPanel: true, AnthropicSessionMergePanel: { template: '<div data-test="session-merge-stub" />' } } }
+    })
+    await flushPromises()
+    getOverview.mockClear()
+    await wrapper.find('[data-test="failover-platform-sessionMerge"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-test="session-merge-stub"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="failover-save"]').exists()).toBe(false)
     expect(getOverview).not.toHaveBeenCalled()
   })

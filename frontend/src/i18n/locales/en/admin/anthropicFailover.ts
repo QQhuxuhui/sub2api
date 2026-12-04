@@ -9,7 +9,8 @@ export default {
       aria: 'Platform',
       anthropic: 'Anthropic',
       openai: 'OpenAI',
-      cacheFill: 'Cache fill'
+      cacheFill: 'Cache fill',
+      sessionMerge: 'Session merge'
     },
     groups: {
       title: 'Enabled groups',
@@ -66,6 +67,35 @@ export default {
       idsPlaceholder: 'Empty for all; comma or newline separated',
       invalidIds: 'Filters take positive integer IDs only',
       empty: 'No Anthropic groups'
+    },
+    sessionMerge: {
+      title: 'Session-less request merge',
+      hint: 'Requests without a session (no metadata.user_id, a blank one or bare hex) are sent with a few stable Claude Code sessions so the upstream holds fewer session slots. Requests with a session, claude-cli or a session header are untouched. API Key accounts, no passthrough, /v1/messages only; after a failed injected attempt the request sends the original.',
+      instanceHint: 'Counters are per process: instance · config id',
+      inflight: 'In flight',
+      modes: { off: 'Off', observe: 'Observe', apply: 'Apply' },
+      mode: 'Mode',
+      filters: 'Scope',
+      userIds: 'User IDs',
+      apiKeyIds: 'API key IDs',
+      uaPrefixes: 'UA prefixes',
+      idsPlaceholder: 'Empty for all; comma or newline separated',
+      uaPlaceholder: 'One per line, e.g. ReactorNetty/; empty for all',
+      windowMinutes: 'Window (min)',
+      buckets: 'Buckets',
+      invalidIds: 'Filters take positive integer IDs only',
+      invalidPrefixes: 'UA prefixes cannot contain blank lines',
+      empty: 'No Anthropic groups',
+      stats: {
+        eligible: 'Eligible',
+        skipped: 'Skipped',
+        outbound: 'Outbound',
+        applied: 'Rewritten',
+        seeds: 'Sources',
+        sessions: 'Sessions',
+        failRate: 'Injection failures',
+        okRate: 'Success (in flight)'
+      }
     },
     recent: {
       title: 'Recent events',

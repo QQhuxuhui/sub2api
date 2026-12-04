@@ -17,6 +17,7 @@
         </button>
       </div>
       <AnthropicCacheFillPanel v-if="platform === 'cacheFill'" />
+      <AnthropicSessionMergePanel v-else-if="platform === 'sessionMerge'" />
       <div v-else-if="!form" class="card p-6 text-sm text-gray-500">{{ loading ? t('common.loading') : loadError }}</div>
       <template v-else>
         <!-- 启用分组 + 上限 -->
@@ -206,6 +207,7 @@ import { useI18n } from 'vue-i18n'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import Icon from '@/components/icons/Icon.vue'
 import AnthropicCacheFillPanel from './AnthropicCacheFillPanel.vue'
+import AnthropicSessionMergePanel from './AnthropicSessionMergePanel.vue'
 import { adminAPI } from '@/api/admin'
 import {
   ANTHROPIC_FAILOVER_STREAM_REASON,
@@ -218,7 +220,7 @@ import {
 import type { OpenAIFailoverConfig, OpenAIFailoverOverview } from '@/api/admin/openaiFailover'
 import { useAppStore } from '@/stores/app'
 
-type Platform = 'anthropic' | 'openai' | 'cacheFill'
+type Platform = 'anthropic' | 'openai' | 'cacheFill' | 'sessionMerge'
 
 interface RuleRow {
   key: number
@@ -239,7 +241,7 @@ interface FormState extends Omit<AnthropicFailoverConfig, 'rules'> {
 const { t } = useI18n()
 const appStore = useAppStore()
 
-const platforms: Platform[] = ['anthropic', 'openai', 'cacheFill']
+const platforms: Platform[] = ['anthropic', 'openai', 'cacheFill', 'sessionMerge']
 const platform = ref<Platform>('anthropic')
 const loading = ref(true)
 const loadError = ref('')
@@ -334,8 +336,8 @@ function selectPlatform(target: Platform) {
   recent.value = []
   groups.value = []
   streamRetryDraft.value = ''
-  // The cache fill panel loads its own data.
-  if (target === 'cacheFill') return
+  // The cache fill and session merge panels load their own data.
+  if (target === 'cacheFill' || target === 'sessionMerge') return
   load()
 }
 
