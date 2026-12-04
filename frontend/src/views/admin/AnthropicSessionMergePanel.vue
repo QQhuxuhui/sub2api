@@ -200,9 +200,13 @@ function toRows(config: AnthropicSessionMergeConfig, groups: { id: number; name:
   })
 }
 
-// Returns null when the text holds anything but positive integers.
+// Returns null when the text holds anything but positive integers. Only a
+// blank box means "no restriction": separators alone (",，") are an error,
+// since saving them as an empty list would widen the scope.
 function parseIDs(text: string): number[] | null {
+  if (text.trim() === '') return []
   const parts = text.split(/[\s,，]+/).filter(Boolean)
+  if (parts.length === 0) return null
   const ids: number[] = []
   for (const part of parts) {
     if (!/^\d+$/.test(part) || Number(part) <= 0) return null

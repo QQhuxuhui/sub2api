@@ -121,6 +121,17 @@ describe('AnthropicSessionMergePanel', () => {
     expect(showError).toHaveBeenCalledWith('admin.anthropicFailover.sessionMerge.invalidPrefixes')
   })
 
+  it('refuses a key list holding only separators', async () => {
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.find('[data-test="session-merge-filters-50"]').trigger('click')
+    await wrapper.find('[data-test="session-merge-keys-50"]').setValue('，,')
+    await wrapper.find('[data-test="session-merge-save"]').trigger('click')
+    await flushPromises()
+    expect(updateSessionMerge).not.toHaveBeenCalled()
+    expect(showError).toHaveBeenCalledWith('admin.anthropicFailover.sessionMerge.invalidIds')
+  })
+
   it('refuses IDs that are not positive integers', async () => {
     const wrapper = mountPanel()
     await flushPromises()

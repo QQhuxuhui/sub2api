@@ -63,6 +63,12 @@ func TestAnthropicSessionMergeHandler(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, rec.Code)
 	require.Contains(t, repo.data[service.SettingKeyAnthropicSessionMergePolicy], `"mode":"observe"`, "nothing changed")
 
+	// groups is required: missing or null would clear every rule.
+	for _, bad := range []string{`{}`, `null`, `{"groups":null}`, `{"expected_config_id":"` + saved.Data.ConfigID + `"}`} {
+		require.Equal(t, http.StatusBadRequest, do(http.MethodPut, cfgPath, bad).Code, bad)
+	}
+	require.Contains(t, repo.data[service.SettingKeyAnthropicSessionMergePolicy], `"mode":"observe"`, "rules kept")
+
 	// A save based on a stale view is a conflict.
 	rec = do(http.MethodPut, cfgPath, `{"groups":[],"expected_config_id":"000000000000"}`)
 	require.Equal(t, http.StatusConflict, rec.Code)

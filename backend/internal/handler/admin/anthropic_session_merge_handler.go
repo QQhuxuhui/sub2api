@@ -25,8 +25,8 @@ func (h *AnthropicFailoverHandler) UpdateSessionMergeConfig(c *gin.Context) {
 	// api_key_ids) would otherwise be dropped and leave the filter empty,
 	// which means "no restriction" and widens the rollout.
 	var body struct {
-		Groups           []service.AnthropicSessionMergeGroupRule `json:"groups"`
-		ExpectedConfigID string                                   `json:"expected_config_id"`
+		Groups           *[]service.AnthropicSessionMergeGroupRule `json:"groups"`
+		ExpectedConfigID string                                    `json:"expected_config_id"`
 	}
 	dec := json.NewDecoder(c.Request.Body)
 	dec.DisallowUnknownFields()
@@ -38,7 +38,13 @@ func (h *AnthropicFailoverHandler) UpdateSessionMergeConfig(c *gin.Context) {
 		response.BadRequest(c, "Invalid request: trailing data")
 		return
 	}
-	cfg := service.AnthropicSessionMergeConfig{Groups: body.Groups}
+	// groups is required: a missing or null list would clear every rule.
+	// {"groups":[]} stays the explicit way to clear.
+	if body.Groups == nil {
+		response.BadRequest(c, "Invalid request: groups is required")
+		return
+	}
+	cfg := service.AnthropicSessionMergeConfig{Groups: *body.Groups}
 	saved, err := h.sessionMergeService.UpdateConfig(c.Request.Context(), cfg, body.ExpectedConfigID)
 	if err != nil {
 		response.ErrorFrom(c, err)

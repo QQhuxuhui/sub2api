@@ -233,12 +233,15 @@ type AnthropicSessionMergeService struct {
 // NewAnthropicSessionMergeService builds the service.
 func NewAnthropicSessionMergeService(settings SettingRepository) *AnthropicSessionMergeService {
 	host, _ := os.Hostname()
-	return &AnthropicSessionMergeService{
+	svc := &AnthropicSessionMergeService{
 		settings: settings,
 		stats:    newAnthropicSessionMergeStats(),
 		now:      time.Now,
 		instance: host,
 	}
+	// Statistics follow the service clock (replaceable in tests).
+	svc.stats.clock = func() time.Time { return svc.now() }
+	return svc
 }
 
 func (s *AnthropicSessionMergeService) currentSnapshot(ctx context.Context) *anthropicSessionMergeSnapshot {
@@ -447,6 +450,7 @@ type anthropicSessionMergeGroupWindows struct {
 }
 
 type anthropicSessionMergeStats struct {
+	clock        func() time.Time
 	mu           sync.Mutex
 	groups       map[int64]*anthropicSessionMergeGroupWindows
 	inflight     int64
@@ -455,7 +459,7 @@ type anthropicSessionMergeStats struct {
 }
 
 func newAnthropicSessionMergeStats() *anthropicSessionMergeStats {
-	return &anthropicSessionMergeStats{groups: make(map[int64]*anthropicSessionMergeGroupWindows)}
+	return &anthropicSessionMergeStats{clock: time.Now, groups: make(map[int64]*anthropicSessionMergeGroupWindows)}
 }
 
 func newAnthropicSessionMergeWindow(index int64, windowMinutes, buckets int) *AnthropicSessionMergeWindowStats {
@@ -497,9 +501,12 @@ func (s *anthropicSessionMergeStats) windowLocked(groupID int64, windowMinutes, 
 		g.prev = newAnthropicSessionMergeWindow(index, windowMinutes, buckets)
 		return g.prev
 	case g.cur == nil || index > g.cur.index:
-		if g.cur != nil && index == g.cur.index+1 {
+		switch {
+		case g.cur != nil && index == g.cur.index+1:
 			g.prev = g.cur
-		} else {
+		case g.cur == nil && g.prev != nil && g.prev.index == index-1:
+			// Stats already moved the old current window to prev: keep it.
+		default:
 			g.prev = nil
 		}
 		g.cur = newAnthropicSessionMergeWindow(index, windowMinutes, buckets)
@@ -542,6 +549,7 @@ func (s *anthropicSessionMergeStats) recordDecision(scope *AnthropicSessionMerge
 func (s *anthropicSessionMergeStats) incr(scope *AnthropicSessionMergeScope, field func(*AnthropicSessionMergeWindowStats)) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.pruneLocked(s.clock())
 	w := s.windowLocked(scope.GroupID, scope.windowMinutes, scope.buckets, scope.windowIndex, false)
 	if w == nil {
 		return false
@@ -580,6 +588,8 @@ func (s *anthropicSessionMergeStats) addInflight(delta int64) {
 func (s *anthropicSessionMergeStats) finish(scope *AnthropicSessionMergeScope, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// A window past retention counts as late even if nothing has pruned it yet.
+	s.pruneLocked(s.clock())
 	w := s.windowLocked(scope.GroupID, scope.windowMinutes, scope.buckets, scope.windowIndex, false)
 	if w == nil {
 		s.lateFinished++
@@ -612,7 +622,7 @@ func (s *AnthropicSessionMergeService) Stats(ctx context.Context) AnthropicSessi
 	}
 	s.stats.mu.Lock()
 	defer s.stats.mu.Unlock()
-	s.stats.pruneLocked(s.now())
+	s.stats.pruneLocked(s.stats.clock())
 	view.InflightApply = s.stats.inflight
 	view.LateFinished = s.stats.lateFinished
 	view.LateFinalOK = s.stats.lateFinalOK

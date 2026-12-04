@@ -768,3 +768,57 @@ func TestAnthropicSessionMergeStatsPruneIdleWindows(t *testing.T) {
 	now = now.Add(2 * time.Hour) // idle: nothing retained
 	require.Empty(t, svc.Stats(context.Background()).Groups)
 }
+
+// Stats read just after a window boundary moves the old window to prev; the
+// first request of the new window must keep it.
+func TestAnthropicSessionMergeStatsReadAtBoundaryKeepsPrevious(t *testing.T) {
+	svc, _ := sessionMergeServiceForTest(t, AnthropicSessionMergeGroupRule{GroupID: 50, Mode: "apply"})
+	now := time.Date(2026, 12, 4, 9, 29, 0, 0, time.UTC)
+	svc.now = func() time.Time { return now }
+	body := `{"model":"m","messages":[{"role":"user","content":"hi"}]}`
+	oldScope, octx := sessionMergeScope(t, svc, sessionMergeGin(t, body, nil), body, 50, 2, 478)
+	applyAnthropicSessionMerge(octx, apiKeyAccountNoPassthrough(), []byte(body))
+
+	now = now.Add(time.Minute) // 09:30
+	_ = svc.Stats(context.Background())
+	sessionMergeScope(t, svc, sessionMergeGin(t, body, nil), body, 50, 2, 478)
+
+	res := &ForwardResult{}
+	var err error
+	anthropicSessionMergeForwardDone(oldScope, &res, &err)
+	c := sessionMergeGin(t, body, nil)
+	c.Writer.WriteHeader(http.StatusOK)
+	svc.Finish(c, oldScope.req)
+
+	st := svc.Stats(context.Background())
+	require.Len(t, st.Groups[0].Windows, 2)
+	prev := st.Groups[0].Windows[1]
+	require.Equal(t, int64(1), prev.Eligible)
+	require.Equal(t, int64(1), prev.Applied)
+	require.Equal(t, int64(1), prev.Finished)
+	require.Equal(t, int64(1), prev.FinalOK)
+	require.Equal(t, int64(0), st.LateFinished)
+}
+
+// After a rollback with no new traffic and no stats polling, a request that
+// finishes past its window's retention counts as late.
+func TestAnthropicSessionMergeLateFinishWithoutTraffic(t *testing.T) {
+	svc, _ := sessionMergeServiceForTest(t, AnthropicSessionMergeGroupRule{GroupID: 50, Mode: "apply", WindowMinutes: 5})
+	now := time.Date(2026, 12, 4, 9, 4, 0, 0, time.UTC)
+	svc.now = func() time.Time { return now }
+	body := `{"model":"m","messages":[{"role":"user","content":"hi"}]}`
+	scope, ctx := sessionMergeScope(t, svc, sessionMergeGin(t, body, nil), body, 50, 2, 478)
+	applyAnthropicSessionMerge(ctx, apiKeyAccountNoPassthrough(), []byte(body))
+
+	now = time.Date(2026, 12, 4, 9, 11, 0, 0, time.UTC)
+	res := &ForwardResult{}
+	var err error
+	anthropicSessionMergeForwardDone(scope, &res, &err)
+	c := sessionMergeGin(t, body, nil)
+	c.Writer.WriteHeader(http.StatusOK)
+	svc.Finish(c, scope.req)
+
+	st := svc.Stats(context.Background())
+	require.Equal(t, int64(1), st.LateFinished)
+	require.Equal(t, int64(1), st.LateFinalOK)
+}
