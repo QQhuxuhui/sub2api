@@ -164,6 +164,9 @@ const modes: AnthropicSessionMergeMode[] = ['off', 'observe', 'apply']
 const rows = ref<Row[] | null>(null)
 const stats = ref<AnthropicSessionMergeStats | null>(null)
 const savedConfigID = ref('')
+// config_id of the setting the rows were loaded from; sent with a save so a
+// stale view cannot overwrite a newer change (such as a rollback).
+const loadedConfigID = ref('')
 const loading = ref(true)
 const saving = ref(false)
 const loadError = ref('')
@@ -234,9 +237,15 @@ function percent(part: number, whole: number): string {
   return whole > 0 ? `${Math.round((part / whole) * 100)}%` : '—'
 }
 
+function clock(iso: string): string {
+  const d = new Date(iso)
+  return Number.isNaN(d.getTime()) ? '—' : d.toTimeString().slice(0, 5)
+}
+
 function statItems(w: AnthropicSessionMergeWindowStats): { key: string; value: string }[] {
   const skipped = Object.values(w.skipped || {}).reduce((sum, n) => sum + n, 0)
   return [
+    { key: 'window', value: `${clock(w.window_start)}–${clock(w.window_end)}` },
     { key: 'eligible', value: String(w.eligible) },
     { key: 'skipped', value: String(skipped) },
     { key: 'outbound', value: String(w.outbound) },
@@ -258,6 +267,7 @@ async function load() {
       adminAPI.anthropicFailover.getSessionMergeStats()
     ])
     rows.value = toRows(config, groups)
+    loadedConfigID.value = config.config_id || ''
     stats.value = current
   } catch (err) {
     loadError.value = errorText(err)
@@ -299,7 +309,8 @@ async function save() {
   }
   saving.value = true
   try {
-    const saved = await adminAPI.anthropicFailover.updateSessionMerge({ groups })
+    const saved = await adminAPI.anthropicFailover.updateSessionMerge({ groups }, loadedConfigID.value)
+    loadedConfigID.value = saved.config_id || ''
     const names = rows.value.map((row) => ({ id: row.group_id, name: row.name }))
     rows.value = toRows(saved, names)
     savedConfigID.value = saved.config_id || ''

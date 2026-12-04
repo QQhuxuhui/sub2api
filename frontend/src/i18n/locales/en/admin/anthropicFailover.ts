@@ -88,6 +88,7 @@ export default {
       invalidPrefixes: 'UA prefixes cannot contain blank lines',
       empty: 'No Anthropic groups',
       stats: {
+        window: 'Window',
         eligible: 'Eligible',
         skipped: 'Skipped',
         outbound: 'Outbound',

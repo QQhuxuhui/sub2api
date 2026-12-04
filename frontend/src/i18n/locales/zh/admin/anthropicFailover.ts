@@ -88,6 +88,7 @@ export default {
       invalidPrefixes: 'UA 前缀不能有空行',
       empty: '没有 Anthropic 分组',
       stats: {
+        window: '窗口',
         eligible: '候选',
         skipped: '跳过',
         outbound: '出站',

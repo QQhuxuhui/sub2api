@@ -57,7 +57,7 @@ func TestAnthropicSessionMergeEmptyPrefixKeepsOldConfig(t *testing.T) {
 	before := repo.data[SettingKeyAnthropicSessionMergePolicy]
 	_, err := svc.UpdateConfig(context.Background(), AnthropicSessionMergeConfig{Groups: []AnthropicSessionMergeGroupRule{
 		{GroupID: 50, Mode: "apply", UAPrefixes: []string{"ReactorNetty/", ""}},
-	}})
+	}}, "")
 	require.Error(t, err)
 	require.Equal(t, before, repo.data[SettingKeyAnthropicSessionMergePolicy])
 	view, err := svc.Config(context.Background())
@@ -69,7 +69,7 @@ func TestAnthropicSessionMergeConfigID(t *testing.T) {
 	a, _ := sessionMergeServiceForTest(t, AnthropicSessionMergeGroupRule{GroupID: 50, Mode: "observe"})
 	repoB := newFailoverSettingRepo()
 	b := NewAnthropicSessionMergeService(repoB)
-	saved, err := a.UpdateConfig(context.Background(), AnthropicSessionMergeConfig{Groups: []AnthropicSessionMergeGroupRule{{GroupID: 50, Mode: "apply"}}})
+	saved, err := a.UpdateConfig(context.Background(), AnthropicSessionMergeConfig{Groups: []AnthropicSessionMergeGroupRule{{GroupID: 50, Mode: "apply"}}}, "")
 	require.NoError(t, err)
 	repoB.data[SettingKeyAnthropicSessionMergePolicy] = repoAValue(t, a)
 	require.Equal(t, saved.ConfigID, a.Stats(context.Background()).ConfigID)
@@ -89,7 +89,7 @@ func sessionMergeServiceForTest(t *testing.T, rules ...AnthropicSessionMergeGrou
 	repo := newFailoverSettingRepo()
 	svc := NewAnthropicSessionMergeService(repo)
 	if len(rules) > 0 {
-		_, err := svc.UpdateConfig(context.Background(), AnthropicSessionMergeConfig{Groups: rules})
+		_, err := svc.UpdateConfig(context.Background(), AnthropicSessionMergeConfig{Groups: rules}, "")
 		require.NoError(t, err)
 	}
 	return svc, repo
@@ -221,7 +221,7 @@ func TestAnthropicSessionMergeInactiveAtEntryStaysSkipped(t *testing.T) {
 	c := sessionMergeGin(t, body, nil)
 	req := svc.Capture(c, []byte(body), len(body), time.Now())
 	require.Nil(t, req, "nothing on: nothing captured")
-	_, err := svc.UpdateConfig(context.Background(), AnthropicSessionMergeConfig{Groups: []AnthropicSessionMergeGroupRule{{GroupID: 50, Mode: "apply"}}})
+	_, err := svc.UpdateConfig(context.Background(), AnthropicSessionMergeConfig{Groups: []AnthropicSessionMergeGroupRule{{GroupID: 50, Mode: "apply"}}}, "")
 	require.NoError(t, err)
 	ctx := WithAnthropicSessionMergeRequest(context.Background(), req)
 	require.Nil(t, svc.ScopeFor(ctx, groupID(50), 2, 478, nil))
@@ -584,7 +584,7 @@ func TestAnthropicSessionMergeRollbackDuringScopeFor(t *testing.T) {
 	ctx := WithAnthropicSessionMergeRequest(context.Background(), req)
 	var savedID string
 	resolve := func(context.Context, *int64) *int64 {
-		saved, err := svc.UpdateConfig(context.Background(), AnthropicSessionMergeConfig{Groups: []AnthropicSessionMergeGroupRule{{GroupID: 50, Mode: "observe"}}})
+		saved, err := svc.UpdateConfig(context.Background(), AnthropicSessionMergeConfig{Groups: []AnthropicSessionMergeGroupRule{{GroupID: 50, Mode: "observe"}}}, "")
 		require.NoError(t, err)
 		savedID = saved.ConfigID
 		return groupID(50)
@@ -660,4 +660,111 @@ func TestAnthropicSessionMergeSuccessInOffFallbackGroupCounts(t *testing.T) {
 	w := run.svc.Stats(context.Background()).Groups[0].Windows[0]
 	require.Equal(t, int64(1), w.Finished)
 	require.Equal(t, int64(1), w.FinalOK)
+}
+
+func TestAnthropicSessionMergeSaveRefusesStaleView(t *testing.T) {
+	svc, repo := sessionMergeServiceForTest(t, AnthropicSessionMergeGroupRule{GroupID: 50, Mode: "apply"})
+	ctx := context.Background()
+	loaded, err := svc.Config(ctx)
+	require.NoError(t, err)
+	// Tab A rolls group 50 back to observe.
+	rolledBack, err := svc.UpdateConfig(ctx, AnthropicSessionMergeConfig{Groups: []AnthropicSessionMergeGroupRule{{GroupID: 50, Mode: "observe"}}}, loaded.ConfigID)
+	require.NoError(t, err)
+	// Tab B, loaded before, edits another group and saves its stale rows.
+	_, err = svc.UpdateConfig(ctx, AnthropicSessionMergeConfig{Groups: []AnthropicSessionMergeGroupRule{{GroupID: 50, Mode: "apply"}, {GroupID: 51, Mode: "observe"}}}, loaded.ConfigID)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "ANTHROPIC_SESSION_MERGE_CONFIG_CONFLICT")
+	view, err := svc.Config(ctx)
+	require.NoError(t, err)
+	require.Equal(t, rolledBack.ConfigID, view.ConfigID)
+	require.Contains(t, repo.data[SettingKeyAnthropicSessionMergePolicy], `"mode":"observe"`)
+}
+
+// blockingSettingRepo holds Set until released.
+type blockingSettingRepo struct {
+	*failoverSettingRepo
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (r *blockingSettingRepo) Set(ctx context.Context, key, value string) error {
+	close(r.entered)
+	<-r.release
+	return r.failoverSettingRepo.Set(ctx, key, value)
+}
+
+func TestAnthropicSessionMergeSlowSaveDoesNotBlockRequests(t *testing.T) {
+	base := newFailoverSettingRepo()
+	svc := NewAnthropicSessionMergeService(base)
+	_, err := svc.UpdateConfig(context.Background(), AnthropicSessionMergeConfig{Groups: []AnthropicSessionMergeGroupRule{{GroupID: 50, Mode: "apply"}}}, "")
+	require.NoError(t, err)
+	repo := &blockingSettingRepo{failoverSettingRepo: base, entered: make(chan struct{}), release: make(chan struct{})}
+	svc.settings = repo
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = svc.UpdateConfig(context.Background(), AnthropicSessionMergeConfig{Groups: []AnthropicSessionMergeGroupRule{{GroupID: 50, Mode: "observe"}}}, "")
+	}()
+	<-repo.entered
+	body := `{"model":"m","messages":[{"role":"user","content":"hi"}]}`
+	scoped := make(chan *AnthropicSessionMergeScope, 1)
+	go func() {
+		sc, _ := sessionMergeScope(t, svc, sessionMergeGin(t, body, nil), body, 50, 2, 478)
+		scoped <- sc
+	}()
+	select {
+	case sc := <-scoped:
+		require.NotNil(t, sc)
+		require.Equal(t, AnthropicSessionMergeModeApply, sc.Mode, "current config still applies while the save waits")
+	case <-time.After(2 * time.Second):
+		t.Fatal("ScopeFor blocked behind a pending settings write")
+	}
+	close(repo.release)
+	<-done
+}
+
+// Three publishes while one request decides, the last switching to observe:
+// the request must not inject, and stats show nothing in flight.
+func TestAnthropicSessionMergeRepeatedPublishesNeverInjectStale(t *testing.T) {
+	svc, _ := sessionMergeServiceForTest(t, AnthropicSessionMergeGroupRule{GroupID: 50, Mode: "apply"})
+	body := `{"model":"m","messages":[{"role":"user","content":"hi"}]}`
+	c := sessionMergeGin(t, body, nil)
+	req := svc.Capture(c, []byte(body), len(body), time.Now())
+	ctx := WithAnthropicSessionMergeRequest(context.Background(), req)
+	n := 0
+	anthropicSessionMergeAfterDecideHook = func() {
+		n++
+		mode := "apply"
+		if n >= 3 {
+			mode = "observe"
+		}
+		_, err := svc.UpdateConfig(context.Background(), AnthropicSessionMergeConfig{Groups: []AnthropicSessionMergeGroupRule{{GroupID: 50, Mode: mode, Buckets: n}}}, "")
+		require.NoError(t, err)
+	}
+	t.Cleanup(func() { anthropicSessionMergeAfterDecideHook = nil })
+	scope := svc.ScopeFor(ctx, groupID(50), 2, 478, nil)
+	require.Equal(t, 3, n)
+	require.NotNil(t, scope)
+	require.Equal(t, AnthropicSessionMergeModeObserve, scope.Mode)
+	out := applyAnthropicSessionMerge(WithAnthropicSessionMergeScope(ctx, scope), apiKeyAccountNoPassthrough(), []byte(body))
+	require.Equal(t, body, string(out))
+	require.Equal(t, int64(0), svc.Stats(context.Background()).InflightApply)
+}
+
+func TestAnthropicSessionMergeStatsPruneIdleWindows(t *testing.T) {
+	svc, _ := sessionMergeServiceForTest(t, AnthropicSessionMergeGroupRule{GroupID: 50, Mode: "observe"})
+	now := time.Date(2026, 12, 4, 9, 10, 0, 0, time.UTC)
+	svc.now = func() time.Time { return now }
+	body := `{"model":"m","messages":[{"role":"user","content":"hi"}]}`
+	sessionMergeScope(t, svc, sessionMergeGin(t, body, nil), body, 50, 2, 478)
+	require.Len(t, svc.Stats(context.Background()).Groups, 1)
+
+	now = now.Add(30 * time.Minute) // 09:40: the 09:00 window is the previous one
+	st := svc.Stats(context.Background())
+	require.Len(t, st.Groups, 1)
+	require.Len(t, st.Groups[0].Windows, 1)
+	require.Equal(t, time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC), st.Groups[0].Windows[0].WindowStart)
+
+	now = now.Add(2 * time.Hour) // idle: nothing retained
+	require.Empty(t, svc.Stats(context.Background()).Groups)
 }

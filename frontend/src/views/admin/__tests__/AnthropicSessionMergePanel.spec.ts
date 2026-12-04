@@ -88,9 +88,10 @@ describe('AnthropicSessionMergePanel', () => {
     await wrapper.find('[data-test="session-merge-buckets-50"]').setValue('8')
     await wrapper.find('[data-test="session-merge-save"]').trigger('click')
     await flushPromises()
-    expect(updateSessionMerge).toHaveBeenCalledWith({
-      groups: [{ ...rule50, mode: 'apply', ua_prefixes: ['ReactorNetty/', 'OkHttp/'], buckets: 8 }]
-    })
+    expect(updateSessionMerge).toHaveBeenCalledWith(
+      { groups: [{ ...rule50, mode: 'apply', ua_prefixes: ['ReactorNetty/', 'OkHttp/'], buckets: 8 }] },
+      'abc123'
+    )
     expect(showSuccess).toHaveBeenCalled()
     expect(getSessionMergeStats).toHaveBeenCalledTimes(2)
     // The instance line comes from stats only; the saved id is shown apart until loaded.
@@ -129,6 +130,17 @@ describe('AnthropicSessionMergePanel', () => {
     await flushPromises()
     expect(updateSessionMerge).not.toHaveBeenCalled()
     expect(showError).toHaveBeenCalledWith('admin.anthropicFailover.sessionMerge.invalidIds')
+  })
+
+  it('keeps the edits when the save conflicts with a newer setting', async () => {
+    updateSessionMerge.mockRejectedValue({ response: { data: { message: 'the setting changed since it was loaded' } } })
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.find('[data-test="session-merge-mode-50-apply"]').trigger('click')
+    await wrapper.find('[data-test="session-merge-save"]').trigger('click')
+    await flushPromises()
+    expect(showError).toHaveBeenCalledWith('the setting changed since it was loaded')
+    expect(wrapper.find('[data-test="session-merge-mode-50-apply"]').attributes('aria-checked')).toBe('true')
   })
 
   it('reports a load failure', async () => {

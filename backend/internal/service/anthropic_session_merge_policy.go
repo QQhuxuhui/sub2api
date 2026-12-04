@@ -221,7 +221,8 @@ type AnthropicSessionMergeService struct {
 
 	snapshot  atomic.Pointer[anthropicSessionMergeSnapshot]
 	reloading atomic.Bool
-	publishMu sync.Mutex
+	writeMu   sync.Mutex // serializes UpdateConfig
+	publishMu sync.Mutex // guards snapshot publish and apply in-flight registration
 	version   uint64
 
 	stats    *anthropicSessionMergeStats
@@ -350,7 +351,16 @@ func (s *AnthropicSessionMergeService) Config(ctx context.Context) (AnthropicSes
 }
 
 // UpdateConfig validates, saves and applies the setting on this instance.
-func (s *AnthropicSessionMergeService) UpdateConfig(ctx context.Context, cfg AnthropicSessionMergeConfig) (AnthropicSessionMergeConfigView, error) {
+// expectedConfigID, when set, must equal the id of the stored setting: a save
+// based on a stale view (another tab, another admin) is refused with a
+// conflict instead of silently undoing a newer change such as a rollback.
+//
+// Saves are serialized by writeMu; publishMu only guards publishing the
+// in-memory snapshot, so a slow settings write never blocks requests.
+// The compare and the write are atomic within this process; the settings
+// repository offers no compare-and-set, so two instances saving at the same
+// moment are not detected (saves go through one admin at a time in practice).
+func (s *AnthropicSessionMergeService) UpdateConfig(ctx context.Context, cfg AnthropicSessionMergeConfig, expectedConfigID string) (AnthropicSessionMergeConfigView, error) {
 	cfg, err := NormalizeAnthropicSessionMergeConfig(cfg)
 	if err != nil {
 		return AnthropicSessionMergeConfigView{}, err
@@ -359,16 +369,28 @@ func (s *AnthropicSessionMergeService) UpdateConfig(ctx context.Context, cfg Ant
 	if err != nil {
 		return AnthropicSessionMergeConfigView{}, err
 	}
-	s.publishMu.Lock()
-	defer s.publishMu.Unlock()
 	if s.settings == nil {
 		return AnthropicSessionMergeConfigView{}, errors.New("settings repository unavailable")
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if expected := strings.TrimSpace(expectedConfigID); expected != "" {
+		stored, err := s.loadConfig(ctx)
+		if err != nil {
+			return AnthropicSessionMergeConfigView{}, err
+		}
+		if current := anthropicSessionMergeConfigID(stored); current != expected {
+			return AnthropicSessionMergeConfigView{}, infraerrors.Conflict("ANTHROPIC_SESSION_MERGE_CONFIG_CONFLICT",
+				fmt.Sprintf("the setting changed since it was loaded (now %s); reload and edit again", current))
+		}
 	}
 	if err := s.settings.Set(ctx, SettingKeyAnthropicSessionMergePolicy, string(raw)); err != nil {
 		return AnthropicSessionMergeConfigView{}, err
 	}
+	s.publishMu.Lock()
 	s.version++
 	s.storeLocked(cfg)
+	s.publishMu.Unlock()
 	return AnthropicSessionMergeConfigView{AnthropicSessionMergeConfig: cfg, ConfigID: anthropicSessionMergeConfigID(cfg)}, nil
 }
 
@@ -528,6 +550,27 @@ func (s *anthropicSessionMergeStats) incr(scope *AnthropicSessionMergeScope, fie
 	return true
 }
 
+// pruneLocked drops windows older than the previous one at now, also when no
+// request has come in since, and groups left with no window. Callers hold s.mu.
+func (s *anthropicSessionMergeStats) pruneLocked(now time.Time) {
+	for id, g := range s.groups {
+		nowIndex := now.Unix() / int64(g.windowMinutes*60)
+		if g.prev != nil && g.prev.index < nowIndex-1 {
+			g.prev = nil
+		}
+		if g.cur != nil && g.cur.index < nowIndex-1 {
+			g.cur = nil
+		}
+		if g.cur != nil && g.cur.index < nowIndex {
+			// cur is the previous window now.
+			g.prev, g.cur = g.cur, nil
+		}
+		if g.cur == nil && g.prev == nil {
+			delete(s.groups, id)
+		}
+	}
+}
+
 func (s *anthropicSessionMergeStats) addInflight(delta int64) {
 	s.mu.Lock()
 	s.inflight += delta
@@ -569,6 +612,7 @@ func (s *AnthropicSessionMergeService) Stats(ctx context.Context) AnthropicSessi
 	}
 	s.stats.mu.Lock()
 	defer s.stats.mu.Unlock()
+	s.stats.pruneLocked(s.now())
 	view.InflightApply = s.stats.inflight
 	view.LateFinished = s.stats.lateFinished
 	view.LateFinalOK = s.stats.lateFinalOK

@@ -56,6 +56,20 @@ func TestAnthropicSessionMergeHandler(t *testing.T) {
 	require.NotEmpty(t, saved.Data.ConfigID)
 	require.Contains(t, repo.data[service.SettingKeyAnthropicSessionMergePolicy], `"mode":"observe"`)
 
+	// A misspelled filter field is refused, not dropped (it would widen the scope).
+	rec = do(http.MethodPut, cfgPath, `{"groups":[{"group_id":50,"mode":"apply","api_key_id":[478]}]}`)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	rec = do(http.MethodPut, cfgPath, `{"groups":[],"extra":1}`)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Contains(t, repo.data[service.SettingKeyAnthropicSessionMergePolicy], `"mode":"observe"`, "nothing changed")
+
+	// A save based on a stale view is a conflict.
+	rec = do(http.MethodPut, cfgPath, `{"groups":[],"expected_config_id":"000000000000"}`)
+	require.Equal(t, http.StatusConflict, rec.Code)
+	require.Contains(t, rec.Body.String(), "ANTHROPIC_SESSION_MERGE_CONFIG_CONFLICT")
+	rec = do(http.MethodPut, cfgPath, `{"groups":[{"group_id":50,"mode":"observe","api_key_ids":[478],"ua_prefixes":["ReactorNetty/"]}],"expected_config_id":"`+saved.Data.ConfigID+`"}`)
+	require.Equal(t, http.StatusOK, rec.Code)
+
 	rec = do(http.MethodGet, cfgPath+"/stats", "")
 	require.Equal(t, http.StatusOK, rec.Code)
 	var stats struct {

@@ -46,6 +46,10 @@ const (
 	anthropicSessionMergeSessionIDLogPrefix = 8
 )
 
+// anthropicSessionMergeAfterDecideHook lets tests publish a setting between
+// a decision and its registration. Nil in production.
+var anthropicSessionMergeAfterDecideHook func()
+
 var anthropicSessionMergeHexUserID = regexp.MustCompile(`^[0-9a-fA-F]{8,128}$`)
 
 // AnthropicSessionMergeRequest is the per-request state frozen at entry and
@@ -186,13 +190,16 @@ func (s *AnthropicSessionMergeService) ScopeFor(ctx context.Context, groupID *in
 		if scope.decision != anthropicSessionMergeCandidate || scope.Mode != AnthropicSessionMergeModeApply {
 			break
 		}
+		if anthropicSessionMergeAfterDecideHook != nil {
+			anthropicSessionMergeAfterDecideHook()
+		}
 		// An apply scope is registered as in flight under the lock that
 		// publishes snapshots, and only if the snapshot it was decided on is
 		// still current: once stats show a new config id with nothing in
 		// flight, no request can still start injecting under the old one.
 		s.publishMu.Lock()
 		current := s.snapshot.Load()
-		if current == snapshot || attempt >= 2 {
+		if current == snapshot {
 			req.mu.Lock()
 			if !req.inflightCounted {
 				req.inflightCounted = true
@@ -206,6 +213,17 @@ func (s *AnthropicSessionMergeService) ScopeFor(ctx context.Context, groupID *in
 		snapshot = current
 		if snapshot == nil || !snapshot.anyEnabled {
 			return nil
+		}
+		if attempt >= 2 {
+			// The setting keeps changing under this request: do not inject.
+			scope = s.decide(snapshot, *groupID, userID, apiKeyID, req)
+			if scope == nil {
+				return nil
+			}
+			if scope.Mode == AnthropicSessionMergeModeApply {
+				scope.Mode = AnthropicSessionMergeModeObserve
+			}
+			break
 		}
 	}
 	s.stats.recordDecision(scope, scope.decision)

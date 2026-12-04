@@ -142,8 +142,18 @@ export async function getSessionMerge(): Promise<AnthropicSessionMergeConfig> {
   return data
 }
 
-export async function updateSessionMerge(config: AnthropicSessionMergeConfig): Promise<AnthropicSessionMergeConfig> {
-  const { data } = await apiClient.put<AnthropicSessionMergeConfig>('/admin/anthropic-failover/session-merge', config)
+/**
+ * Saves the setting. expectedConfigId is the config_id the edit started from;
+ * the backend refuses with 409 when the setting changed in between.
+ */
+export async function updateSessionMerge(
+  config: Pick<AnthropicSessionMergeConfig, 'groups'>,
+  expectedConfigId: string
+): Promise<AnthropicSessionMergeConfig> {
+  const { data } = await apiClient.put<AnthropicSessionMergeConfig>('/admin/anthropic-failover/session-merge', {
+    groups: config.groups,
+    expected_config_id: expectedConfigId
+  })
   return data
 }
 

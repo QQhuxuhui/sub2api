@@ -1,6 +1,8 @@
 package admin
 
 import (
+	"encoding/json"
+
 	"github.com/gin-gonic/gin"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
@@ -19,12 +21,25 @@ func (h *AnthropicFailoverHandler) SessionMergeConfig(c *gin.Context) {
 
 // UpdateSessionMergeConfig PUT /admin/anthropic-failover/session-merge
 func (h *AnthropicFailoverHandler) UpdateSessionMergeConfig(c *gin.Context) {
-	var cfg service.AnthropicSessionMergeConfig
-	if err := c.ShouldBindJSON(&cfg); err != nil {
+	// Strict decoding: a misspelled filter field (api_key_id for
+	// api_key_ids) would otherwise be dropped and leave the filter empty,
+	// which means "no restriction" and widens the rollout.
+	var body struct {
+		Groups           []service.AnthropicSessionMergeGroupRule `json:"groups"`
+		ExpectedConfigID string                                   `json:"expected_config_id"`
+	}
+	dec := json.NewDecoder(c.Request.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&body); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
-	saved, err := h.sessionMergeService.UpdateConfig(c.Request.Context(), cfg)
+	if dec.More() {
+		response.BadRequest(c, "Invalid request: trailing data")
+		return
+	}
+	cfg := service.AnthropicSessionMergeConfig{Groups: body.Groups}
+	saved, err := h.sessionMergeService.UpdateConfig(c.Request.Context(), cfg, body.ExpectedConfigID)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
