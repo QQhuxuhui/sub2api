@@ -431,6 +431,9 @@ describe('TeamView 概览 / 周期明细 切换', () => {
     expect(w.text()).toContain(teamMessages.loadFailed)
     expect(w.text()).not.toContain('$4.80')
     expect(w.text()).not.toContain('3 / 4 有消耗')
+    // summary 未提交时计数显示「—」，不能显示成 0 行 / 0 把令牌
+    expect(w.get('[data-testid="overview-grid"]').text()).not.toMatch(/(^|\D)0 把令牌/)
+    expect(w.get('[data-testid="overview-grid"]').text()).toContain('— 把令牌')
 
     getTeamSummary.mockResolvedValueOnce(rangeB)
     listTeamRows.mockResolvedValueOnce({ items: [rowHot], total: 1, page: 1, page_size: 20, pages: 1 })

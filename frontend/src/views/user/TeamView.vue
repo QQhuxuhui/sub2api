@@ -63,8 +63,8 @@
               {{ t('team.delta') }} {{ formatTeamDelta(summary?.delta_pct) }}
             </div>
             <div class="mt-0.5 text-xs text-gray-500 dark:text-dark-400">
-              {{ t('team.rows', { n: summary?.row_count ?? 0 }) }} ·
-              {{ t('team.keys', { n: summary?.key_count ?? 0 }) }}
+              {{ t('team.rows', { n: formatTeamCount(summary?.row_count) }) }} ·
+              {{ t('team.keys', { n: formatTeamCount(summary?.key_count) }) }}
             </div>
             <div
               v-if="summary && !summary.compare.comparable"
@@ -135,7 +135,7 @@
               {{ formatTeamCount(summary?.owned_key_count) }}
             </div>
             <div class="mt-0.5 text-xs tabular-nums text-gray-500 dark:text-dark-400">
-              {{ t('team.ownedFmt', { done: summary?.owned_key_count ?? 0, total: summary?.key_count ?? 0 }) }}
+              {{ t('team.ownedFmt', { done: formatTeamCount(summary?.owned_key_count), total: formatTeamCount(summary?.key_count) }) }}
             </div>
             <div
               v-if="summary && summary.owned_key_count === 0"

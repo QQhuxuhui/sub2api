@@ -399,7 +399,7 @@ async function load() {
     )
     if (my !== seq) return
     data.value = resp
-    onNewData(resp)
+    onNewData()
     status.value = 'ok'
   } catch (e) {
     if (my !== seq) return
@@ -410,14 +410,10 @@ async function load() {
 
 watch(() => [props.startDate, props.endDate, granularity.value], () => void load(), { immediate: true })
 
-function onNewData(resp: TeamBreakdownResponse) {
+function onNewData() {
   focus.value = null
-  // 模型筛选沿用到新区间：只保留新区间里存在的模型；交集为空或已覆盖全部则回到「全部模型」
-  if (selected.value) {
-    const avail = allModels(resp)
-    const keep = new Set(avail.filter((m) => selected.value!.has(m)))
-    selected.value = keep.size === 0 || keep.size === avail.length ? null : keep
-  }
+  // 模型筛选不在这里改写：selected 保存用户的原始勾选，换区间时只按交集生效（见 effectiveSelected），
+  // 这样切到只有部分模型的区间再切回来，原来的筛选原样恢复，合计与 CSV 不会悄悄扩大到全部模型。
 }
 
 const canExport = computed(() => status.value === 'ok' && data.value !== null)
@@ -425,7 +421,7 @@ const canExport = computed(() => status.value === 'ok' && data.value !== null)
 function exportCsv() {
   const resp = data.value
   if (!canExport.value || !resp) return
-  const csv = buildBreakdownCsv(resp, selected.value)
+  const csv = buildBreakdownCsv(resp, effectiveSelected.value)
   const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
@@ -437,11 +433,19 @@ function exportCsv() {
 
 // ---------- 模型筛选 ----------
 const availableModels = computed(() => (data.value ? allModels(data.value) : []))
-const filtering = computed(() => selected.value !== null)
-const isSelected = (m: string) => !selected.value || selected.value.has(m)
+// 当前区间里实际生效的筛选：用户勾选 ∩ 本区间出现的模型。交集为空时按「全部模型」显示，
+// 但用户的勾选仍保留在 selected 里，换回有这些模型的区间时恢复。
+const effectiveSelected = computed<Set<string> | null>(() => {
+  const s = selected.value
+  if (!s) return null
+  const keep = new Set(availableModels.value.filter((m) => s.has(m)))
+  return keep.size === 0 ? null : keep
+})
+const filtering = computed(() => effectiveSelected.value !== null)
+const isSelected = (m: string) => !effectiveSelected.value || effectiveSelected.value.has(m)
 
 const modelBtnText = computed(() => {
-  const s = selected.value
+  const s = effectiveSelected.value
   if (!s) return t('team.breakdown.allModels')
   if (s.size === 1) return [...s][0]
   return t('team.breakdown.nModels', { n: s.size })
@@ -450,7 +454,7 @@ const modelBtnText = computed(() => {
 function toggleModel(m: string, ev: Event) {
   const input = ev.target as HTMLInputElement
   const all = availableModels.value
-  const cur = new Set(selected.value ?? all)
+  const cur = new Set(effectiveSelected.value ?? all)
   if (input.checked) cur.add(m)
   else if (cur.size > 1) cur.delete(m)
   else {
@@ -458,7 +462,13 @@ function toggleModel(m: string, ev: Event) {
     input.checked = true
     return
   }
-  selected.value = cur.size === all.length ? null : cur
+  if (cur.size === all.length) {
+    selected.value = null
+  } else {
+    // 本区间以外、用户先前勾过的模型一并保留
+    const outside = [...(selected.value ?? [])].filter((x) => !all.includes(x))
+    selected.value = new Set([...cur, ...outside])
+  }
   focus.value = null
 }
 
@@ -477,7 +487,7 @@ onBeforeUnmount(() => {
 })
 
 // ---------- 视图数据 ----------
-const view = computed(() => (data.value ? filterByModels(data.value, selected.value) : null))
+const view = computed(() => (data.value ? filterByModels(data.value, effectiveSelected.value) : null))
 const width = computed(() => view.value?.periods.length ?? 0)
 const rankedKeys = computed(() => (view.value ? rankKeys(view.value.keys) : []))
 const modelRows = computed(() => (view.value ? pivotByModel(view.value.keys, width.value) : []))

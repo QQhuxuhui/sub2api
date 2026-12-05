@@ -62,6 +62,13 @@ const clickSeg = async (w: VueWrapper, group: string, v: string) => {
 const chartData = (w: VueWrapper) => JSON.parse(w.get('.chart-data').text())
 const headTexts = (w: VueWrapper) => w.findAll('[data-testid="bd-table"] thead th').map((x) => x.text())
 
+const readBlob = (b: Blob) =>
+  new Promise<string>((res) => {
+    const r = new FileReader()
+    r.onload = () => res(String(r.result))
+    r.readAsText(b)
+  })
+
 let clickSpy: ReturnType<typeof vi.spyOn>
 let downloads: { name: string; blob: Blob }[]
 
@@ -258,6 +265,34 @@ describe('维度、聚焦、展开、筛选', () => {
     expect(w.get('[data-testid="bd-grand"]').text()).toBe('$20.34')
   })
 
+  it('模型筛选跨区间保留原始勾选：切到只有所选模型的区间再切回，合计与 CSV 不扩大到全部模型', async () => {
+    const w = await mountPanel()
+    const btn = () => w.get('[data-testid="bd-model-btn"]')
+    await btn().trigger('click')
+    await w.get('input[data-model="gpt-6.1"]').setValue(false)
+    expect(w.get('[data-testid="bd-grand"]').text()).toBe('$15.00')
+
+    // 区间 B 只有 sonnet：交集等于本区间全部模型，但不能把勾选改写成「全部模型」
+    const onlySonnet = makeBreakdown()
+    onlySonnet.rows = onlySonnet.rows.map((r) => ({
+      ...r,
+      models: r.models.filter((m) => m.model === 'claude-sonnet-5-5'),
+    }))
+    getTeamPeriodBreakdown.mockResolvedValueOnce(onlySonnet)
+    await w.setProps({ startDate: '2026-10-01', endDate: '2026-10-07' })
+    await flushPromises()
+
+    getTeamPeriodBreakdown.mockResolvedValueOnce(makeBreakdown())
+    await w.setProps({ startDate: '2026-11-05', endDate: '2026-11-15' })
+    await flushPromises()
+    expect(btn().text()).toContain('claude-sonnet-5-5')
+    expect(w.get('[data-testid="bd-grand"]').text()).toBe('$15.00')
+
+    await w.get('[data-testid="bd-export"]').trigger('click')
+    const csv = await readBlob(downloads[downloads.length - 1].blob)
+    expect(csv).not.toContain('gpt-6.1')
+  })
+
   it('图表按维度堆叠：密钥维度取前 5 + 其他', async () => {
     const r = makeBreakdown()
     r.rows = Array.from({ length: 7 }, (_, i) => ({
@@ -321,13 +356,6 @@ describe('状态', () => {
 })
 
 describe('导出 CSV', () => {
-  const readBlob = (b: Blob) =>
-    new Promise<string>((res) => {
-      const r = new FileReader()
-      r.onload = () => res(String(r.result))
-      r.readAsText(b)
-    })
-
   it('A 成功→可用；切 B 加载中→禁用；B 失败→禁用；B 重试成功→可用且文件名取 B', async () => {
     const w = await mountPanel()
     const exp = () => w.get('[data-testid="bd-export"]')
