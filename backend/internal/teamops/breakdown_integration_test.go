@@ -173,3 +173,18 @@ func TestPeriodBreakdown_WeekBucketsMatchPeriodKeys(t *testing.T) {
 	require.Equal(t, int64(200), r.Cells["2026-08-10"].CostCents, "8-10 的日志在选区外")
 	require.Equal(t, int64(400), r.Cells["2026-08-17"].CostCents)
 }
+
+// 精确半分边界：1.005 美元在概览里经 float64 取整为 $1.00，明细总额必须同为 100 分。
+func TestPeriodBreakdown_HalfCentBoundaryMatchesSummary(t *testing.T) {
+	ctx := context.Background()
+	seedUser(t, ctx, 76)
+	seedKey(t, ctx, 7601, 76, "半分")
+	seedLogSpec(t, ctx, logSpec{userID: 76, keyID: 7601, at: inPeriod, model: "m", cost: 1.005})
+
+	want := summaryCents(t, ctx, 76, "2026-08-01", "2026-08-15", "UTC")
+	require.Equal(t, int64(100), want)
+	for _, gran := range []string{"day", "week", "month"} {
+		dto := breakdown(t, ctx, 76, "2026-08-01", "2026-08-15", "UTC", gran)
+		require.Equal(t, want, dto.GrandTotal.CostCents, gran)
+	}
+}

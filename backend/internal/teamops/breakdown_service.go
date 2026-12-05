@@ -131,9 +131,9 @@ func buildBreakdown(periods []BreakdownPeriod, raw []BreakdownRawRow) (*Breakdow
 	}
 
 	var (
-		keys  []*bdKey
-		byID  = map[int64]*bdKey{}
-		grand int64
+		keys      []*bdKey
+		byID      = map[int64]*bdKey{}
+		grandText string
 	)
 	for _, r := range raw {
 		k, ok := byID[r.KeyID]
@@ -146,10 +146,8 @@ func buildBreakdown(periods []BreakdownPeriod, raw []BreakdownRawRow) (*Breakdow
 			continue // 区间内无日志的令牌：只建行，不做周期键校验
 		}
 
+		grandText = r.GrandCost
 		var err error
-		if grand, err = parseCostUnits(r.GrandCost); err != nil {
-			return nil, err
-		}
 		if k.cost, err = parseCostUnits(r.KeyCost); err != nil {
 			return nil, err
 		}
@@ -180,8 +178,13 @@ func buildBreakdown(periods []BreakdownPeriod, raw []BreakdownRawRow) (*Breakdow
 
 	sort.SliceStable(keys, func(a, b int) bool { return keys[a].id < keys[b].id })
 
+	targetCents, err := summaryTargetCents(grandText)
+	if err != nil {
+		return nil, err
+	}
+
 	// 第一级：令牌。
-	keyCents := allocateNonZero(roundUnitsToCents(grand), len(keys), func(i int) int64 { return keys[i].cost })
+	keyCents := allocateNonZero(targetCents, len(keys), func(i int) int64 { return keys[i].cost })
 
 	dto := &BreakdownDTO{
 		Periods:      periods,
@@ -238,6 +241,27 @@ func buildBreakdown(periods []BreakdownPeriod, raw []BreakdownRawRow) (*Breakdow
 		dto.Rows = append(dto.Rows, row)
 	}
 	return dto, nil
+}
+
+// summaryTargetCents 用与 /summary 完全相同的路径把全表原始总额取整到分：
+// lib/pq 把 NUMERIC 文本经 strconv.ParseFloat 读成 float64，再由 roundCents 取 math.Round(x*100)。
+//
+// 不能用精确整数舍入：1.005 在 float64 下乘 100 是 100.49999999999999，概览显示 $1.00，
+// 精确舍入却得 101 分，对账（D2：明细总额 == 概览总额）就差 1 分。
+// 两边读的是同一批日志的 NUMERIC 精确和（只是分组方式不同，NUMERIC 加法与分组无关），
+// 所以同一路径取整必然得到同一个分值。目标之下的三级分配仍全部用精确整数。
+func summaryTargetCents(grandText string) (int64, error) {
+	if strings.TrimSpace(grandText) == "" {
+		return 0, nil
+	}
+	if _, err := parseCostUnits(grandText); err != nil {
+		return 0, err
+	}
+	f, err := strconv.ParseFloat(strings.TrimSpace(grandText), 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse grand cost %q: %w", grandText, err)
+	}
+	return int64(math.Round(roundCents(f) * 100)), nil
 }
 
 // allocateNonZero 只对原始费用非零的项调用 allocateCents，为零的项固定 0 分、不参与分配。

@@ -59,6 +59,29 @@ func TestRoundUnitsToCents_HalfAwayFromZero(t *testing.T) {
 	}
 }
 
+// 1.005 美元：概览 roundCents(1.005) = 1.00（float64 下 ×100 是 100.4999…），明细总额必须同为 100 分。
+func TestSummaryTargetCentsMatchesSummaryRounding(t *testing.T) {
+	t.Parallel()
+	for _, s := range []string{"1.0050000000", "0.0150000000", "2.675", "-1.005", "0.055", "0", "123.4550000000"} {
+		got, err := summaryTargetCents(s)
+		require.NoError(t, err, s)
+		f, _ := strconv.ParseFloat(s, 64)
+		require.Equal(t, int64(math.Round(roundCents(f)*100)), got, s)
+	}
+	got, _ := summaryTargetCents("1.0050000000")
+	require.Equal(t, int64(100), got)
+	_, err := summaryTargetCents("abc")
+	require.Error(t, err)
+}
+
+func TestBuildBreakdown_HalfCentBoundaryFollowsSummary(t *testing.T) {
+	t.Parallel()
+	dto, err := buildBreakdown(dayPeriods("2026-11-01"), rawRows(t, nil,
+		rawCell{key: 1, model: "m", bucket: "2026-11-01", cost: "1.005"}))
+	require.NoError(t, err)
+	assertBalanced(t, dto, 100)
+}
+
 func TestAllocateCents(t *testing.T) {
 	t.Parallel()
 
