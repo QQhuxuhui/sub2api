@@ -161,10 +161,14 @@
       </section>
 
       <!-- 周期明细：自带合计，不依赖 /summary -->
+      <!-- 首次进入时才挂载，之后切回概览只隐藏不卸载：粒度、维度、模型勾选等设置保留，
+           否则切去概览核对一下再回来，导出的 CSV 会悄悄变成全模型日报 -->
       <PeriodBreakdownPanel
-        v-if="mode === 'breakdown'"
+        v-if="breakdownMounted"
+        v-show="mode === 'breakdown'"
         v-model:start-date="startDate"
         v-model:end-date="endDate"
+        :active="mode === 'breakdown'"
       />
 
       <template v-if="mode === 'overview'">
@@ -559,6 +563,11 @@ async function reload() {
 // 切回概览时先清掉旧区间的数字（显示加载态）再整体 reload，失败时也不回显旧区间金额。
 type TeamMode = 'overview' | 'breakdown'
 const mode = ref<TeamMode>('overview')
+// 明细面板首次进入后保持挂载（见模板注释）
+const breakdownMounted = ref(false)
+watch(mode, (m) => {
+  if (m === 'breakdown') breakdownMounted.value = true
+})
 let overviewStale = false
 
 const modeOptions = computed(() => [

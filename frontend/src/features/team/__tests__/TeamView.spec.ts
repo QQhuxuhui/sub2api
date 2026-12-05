@@ -461,6 +461,20 @@ describe('TeamView 概览 / 周期明细 切换', () => {
     vi.useRealTimers()
   })
 
+  it('切到概览再返回：明细的粒度与模型勾选保留，日期未变时不重新请求', async () => {
+    const w = await mountView()
+    await toMode(w, 'breakdown')
+    await w.get('[data-testid="bd-gran"] [data-v="week"]').trigger('click')
+    await flushPromises()
+    const calls = getTeamPeriodBreakdown.mock.calls.length
+    expect(getTeamPeriodBreakdown.mock.calls[calls - 1][0]).toMatchObject({ granularity: 'week' })
+
+    await toMode(w, 'overview')
+    await toMode(w, 'breakdown')
+    expect(getTeamPeriodBreakdown).toHaveBeenCalledTimes(calls)
+    expect(w.get('[data-testid="bd-gran"] [data-v="week"]').attributes('aria-pressed')).toBe('true')
+  })
+
   it('明细面板的日期快捷按钮改的是同一对日期', async () => {
     const w = await mountView()
     await toMode(w, 'breakdown')

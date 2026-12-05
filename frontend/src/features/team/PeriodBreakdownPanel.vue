@@ -56,7 +56,7 @@
           :class="[btnCls, filtering ? '!border-primary-500 !bg-primary-50 !text-primary-600 dark:!bg-primary-900/25 dark:!text-primary-400' : '']"
           :aria-expanded="menuOpen"
           aria-haspopup="true"
-          :disabled="availableModels.length === 0"
+          :disabled="status !== 'ok' || availableModels.length === 0"
           data-testid="bd-model-btn"
           @click="menuOpen = !menuOpen"
         >
@@ -332,7 +332,8 @@ import {
 } from './breakdownModel'
 import type { TeamBreakdownResponse, TeamGranularity } from './types'
 
-const props = defineProps<{ startDate: string; endDate: string }>()
+// active=false 时面板被隐藏（概览模式）：不发请求，只记下参数变了，重新显示时再加载。
+const props = withDefaults(defineProps<{ startDate: string; endDate: string; active?: boolean }>(), { active: true })
 const emit = defineEmits<{
   (e: 'update:startDate', v: string): void
   (e: 'update:endDate', v: string): void
@@ -395,6 +396,8 @@ async function load() {
   const my = ++seq
   status.value = 'loading'
   requestError.value = null
+  // 加载期间模型列表还是旧区间的，不能让人在旧列表上改勾选
+  menuOpen.value = false
   try {
     const resp = await getTeamPeriodBreakdown(
       { start_date: props.startDate, end_date: props.endDate, granularity: granularity.value },
@@ -413,7 +416,24 @@ async function load() {
   }
 }
 
-watch(() => [props.startDate, props.endDate, granularity.value], () => void load(), { immediate: true })
+let stale = false
+watch(
+  () => [props.startDate, props.endDate, granularity.value],
+  () => {
+    if (props.active) void load()
+    else stale = true
+  },
+  { immediate: true },
+)
+watch(
+  () => props.active,
+  (on) => {
+    if (on && stale) {
+      stale = false
+      void load()
+    }
+  },
+)
 
 function onNewData() {
   focus.value = null
@@ -458,6 +478,10 @@ const modelBtnText = computed(() => {
 
 function toggleModel(m: string, ev: Event) {
   const input = ev.target as HTMLInputElement
+  if (status.value !== 'ok') {
+    input.checked = !input.checked
+    return
+  }
   // 勾选只在用户的原始勾选上增删，不会因「本区间全勾上了」而自动变成「全部模型」：
   // 那会把用户在别的区间排除过的模型重新算进来。回到「全部模型」只能点「全选」。
   const next = new Set(selected.value ?? availableModels.value)

@@ -327,6 +327,7 @@ describe('维度、聚焦、展开、筛选', () => {
     getTeamPeriodBreakdown.mockResolvedValueOnce(r2)
     await w.setProps({ startDate: '2026-10-01', endDate: '2026-10-07' })
     await flushPromises()
+    await w.get('[data-testid="bd-model-btn"]').trigger('click') // 加载时菜单已关闭，重新打开
     await w.get('input[data-model="claude-opus-5-5"]').setValue(true)
 
     getTeamPeriodBreakdown.mockResolvedValueOnce(makeBreakdown())
@@ -336,6 +337,38 @@ describe('维度、聚焦、展开、筛选', () => {
     await w.get('[data-testid="bd-export"]').trigger('click')
     const csv = await readBlob(downloads[downloads.length - 1].blob)
     expect(csv).not.toContain('gpt-6.1')
+  })
+
+  it('新区间加载中：模型筛选按钮禁用、菜单关闭，不能在旧列表上改勾选', async () => {
+    const w = await mountPanel()
+    const btn = () => w.get('[data-testid="bd-model-btn"]')
+    await btn().trigger('click')
+    expect(w.find('input[data-model="gpt-6.1"]').exists()).toBe(true)
+
+    const d = deferred<TeamBreakdownResponse>()
+    getTeamPeriodBreakdown.mockReturnValueOnce(d.promise)
+    await w.setProps({ startDate: '2026-10-01', endDate: '2026-10-07' })
+    await flushPromises()
+    expect(btn().attributes('disabled')).toBeDefined()
+    expect(w.find('input[data-model="gpt-6.1"]').exists()).toBe(false)
+
+    d.resolve(makeBreakdown())
+    await flushPromises()
+    expect(btn().attributes('disabled')).toBeUndefined()
+    expect(btn().text()).toContain(bd.allModels)
+  })
+
+  it('active=false（概览模式）时改日期不请求，重新显示时再加载', async () => {
+    const w = await mountPanel()
+    expect(getTeamPeriodBreakdown).toHaveBeenCalledTimes(1)
+    await w.setProps({ active: false })
+    await w.setProps({ startDate: '2026-10-01', endDate: '2026-10-07' })
+    await flushPromises()
+    expect(getTeamPeriodBreakdown).toHaveBeenCalledTimes(1)
+    await w.setProps({ active: true })
+    await flushPromises()
+    expect(getTeamPeriodBreakdown).toHaveBeenCalledTimes(2)
+    expect(getTeamPeriodBreakdown.mock.calls[1][0]).toMatchObject({ start_date: '2026-10-01' })
   })
 
   it('图表按维度堆叠：密钥维度取前 5 + 其他', async () => {
