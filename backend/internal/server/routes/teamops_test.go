@@ -47,6 +47,7 @@ func TestTeamRoutesAreRegisteredAtExpectedPaths(t *testing.T) {
 	}
 	require.True(t, registered["GET /api/v1/user/team/summary"], "路由表：%v", registered)
 	require.True(t, registered["GET /api/v1/user/team/rows"], "路由表：%v", registered)
+	require.True(t, registered["GET /api/v1/user/team/period-breakdown"], "路由表：%v", registered)
 }
 
 // 看板下发的是该账号全部令牌的消耗明细与密钥尾号，必须挂在认证组下面。
@@ -57,7 +58,7 @@ func TestTeamRoutesAreRegisteredAtExpectedPaths(t *testing.T) {
 // **谁**拒的——认证中间件的响应体里带 UNAUTHORIZED 这个 reason，handler 的兜底没有。
 func TestTeamRoutesRejectUnauthenticatedRequestsAtTheAuthMiddleware(t *testing.T) {
 	router := newTeamRouteTestRouter()
-	for _, path := range []string{"/api/v1/user/team/summary", "/api/v1/user/team/rows"} {
+	for _, path := range []string{"/api/v1/user/team/summary", "/api/v1/user/team/rows", "/api/v1/user/team/period-breakdown"} {
 		recorder := httptest.NewRecorder()
 		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
 		require.Equalf(t, http.StatusUnauthorized, recorder.Code, "%s 必须要求认证", path)

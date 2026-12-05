@@ -1,5 +1,11 @@
 import apiClient from '@/api/client'
-import type { TeamQuery, TeamRowsResponse, TeamSummary } from './types'
+import type {
+  TeamBreakdownQuery,
+  TeamBreakdownResponse,
+  TeamQuery,
+  TeamRowsResponse,
+  TeamSummary,
+} from './types'
 
 // timezone 由 client.ts 的拦截器无条件附加到每个 GET 上，这里不重复传。
 // 区间边界与逐日趋势都按用户时区计算，确保 daily 数组下标与 period 日期一一对应。
@@ -16,5 +22,13 @@ export async function getTeamSummary(params: TeamQuery, signal?: AbortSignal): P
 
 export async function listTeamRows(params: TeamQuery, signal?: AbortSignal): Promise<TeamRowsResponse> {
   const { data } = await apiClient.get<TeamRowsResponse>('/user/team/rows', { params, signal })
+  return data
+}
+
+export async function getTeamPeriodBreakdown(
+  params: TeamBreakdownQuery,
+  signal?: AbortSignal,
+): Promise<TeamBreakdownResponse> {
+  const { data } = await apiClient.get<TeamBreakdownResponse>('/user/team/period-breakdown', { params, signal })
   return data
 }

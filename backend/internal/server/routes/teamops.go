@@ -17,5 +17,6 @@ func registerTeamRoutes(authenticated *gin.RouterGroup, h *teamops.Handler, team
 	{
 		team.GET("/summary", h.GetSummary)
 		team.GET("/rows", h.ListRows)
+		team.GET("/period-breakdown", h.GetPeriodBreakdown)
 	}
 }

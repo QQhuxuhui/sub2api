@@ -76,6 +76,20 @@ func TestNestedJSONKeysAreStable(t *testing.T) {
 	require.ElementsMatch(t, []string{"kind", "group_key", "display_name", "text", "extra_count"}, jsonKeys(t, Conclusion{}))
 }
 
+// 周期明细的契约键：前端 features/team/types.ts 的 TeamBreakdown* 与之一一对应。
+func TestBreakdownJSONKeysAreStable(t *testing.T) {
+	t.Parallel()
+	require.ElementsMatch(t, []string{
+		"period", "granularity", "periods", "rows", "period_totals", "grand_total", "retention_warning",
+	}, jsonKeys(t, BreakdownDTO{}))
+	require.ElementsMatch(t, []string{"key", "start_date", "end_date"}, jsonKeys(t, BreakdownPeriod{}))
+	require.ElementsMatch(t, []string{
+		"api_key_id", "name", "masked_key", "deleted", "cells", "total", "models",
+	}, jsonKeys(t, BreakdownRow{}))
+	require.ElementsMatch(t, []string{"model", "cells", "total"}, jsonKeys(t, BreakdownModelRow{}))
+	require.ElementsMatch(t, []string{"cost_cents", "requests", "total_tokens"}, jsonKeys(t, BreakdownMetrics{}))
+}
+
 // jsonKeys 走真实的 json.Marshal，而不是反射读 tag：
 // omitempty、内嵌结构体展开、自定义 MarshalJSON 都会影响最终键集合，
 // 只有真序列化一遍才反映前端实际收到的东西。

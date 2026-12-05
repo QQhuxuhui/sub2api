@@ -5,13 +5,46 @@
       <section
         class="rounded-xl border border-gray-200 bg-white p-5 dark:border-dark-700 dark:bg-dark-800"
       >
-        <div class="min-w-[13rem]">
-          <div class="mb-1.5 text-xs font-medium text-gray-500 dark:text-dark-400">
-            {{ t('team.period') }}
+        <div class="flex flex-wrap items-end justify-between gap-4">
+          <div class="flex flex-wrap items-end gap-4">
+            <div class="min-w-[13rem]">
+              <div class="mb-1.5 text-xs font-medium text-gray-500 dark:text-dark-400">
+                {{ t('team.period') }}
+              </div>
+              <DateRangePicker v-model:start-date="startDate" v-model:end-date="endDate" />
+            </div>
+            <BreakdownQuickDates
+              v-if="mode === 'breakdown'"
+              v-model:start-date="startDate"
+              v-model:end-date="endDate"
+              class="pb-1"
+            />
           </div>
-          <DateRangePicker v-model:start-date="startDate" v-model:end-date="endDate" />
+          <!-- 概览 / 周期明细 切换 -->
+          <div
+            class="order-first inline-flex w-full gap-0.5 rounded-[10px] bg-gray-100 p-[3px] dark:bg-dark-700 sm:order-none sm:w-auto"
+            role="group"
+            :aria-label="t('team.breakdown.viewLabel')"
+            data-testid="team-mode"
+          >
+            <button
+              v-for="o in modeOptions"
+              :key="o.v"
+              type="button"
+              class="inline-flex h-[34px] flex-1 items-center justify-center gap-1.5 rounded-lg px-4 text-[13px] font-medium transition-colors sm:flex-none"
+              :class="mode === o.v
+                ? 'bg-white text-gray-900 shadow-sm dark:bg-dark-600 dark:text-white'
+                : 'text-gray-500 hover:text-gray-900 dark:text-dark-400 dark:hover:text-white'"
+              :aria-pressed="mode === o.v"
+              :data-mode="o.v"
+              @click="setMode(o.v)"
+            >
+              <Icon :name="o.icon" size="sm" />{{ o.label }}
+            </button>
+          </div>
         </div>
 
+        <template v-if="mode === 'overview'">
         <!-- 6 格概览。窄屏两列、平板三列、宽屏一行铺开；金额永远是全量，不随搜索/分页变化 -->
         <div
           class="mt-5 grid grid-cols-2 gap-x-6 gap-y-5 sm:grid-cols-3 xl:grid-cols-6"
@@ -124,8 +157,17 @@
             {{ t('team.gotoRecent') }}
           </button>
         </div>
+        </template>
       </section>
 
+      <!-- 周期明细：自带合计，不依赖 /summary -->
+      <PeriodBreakdownPanel
+        v-if="mode === 'breakdown'"
+        v-model:start-date="startDate"
+        v-model:end-date="endDate"
+      />
+
+      <template v-if="mode === 'overview'">
       <!-- 搜索 -->
       <div class="mt-5 flex flex-wrap items-center gap-3">
         <input
@@ -338,6 +380,7 @@
           />
         </div>
       </section>
+      </template>
     </div>
   </AppLayout>
 </template>
@@ -351,6 +394,9 @@ import Pagination from '@/components/common/Pagination.vue'
 import DateRangePicker from '@/components/common/DateRangePicker.vue'
 import { getTeamSummary, listTeamRows } from '@/features/team/api'
 import TrendSparkline from '@/features/team/TrendSparkline.vue'
+import PeriodBreakdownPanel from '@/features/team/PeriodBreakdownPanel.vue'
+import BreakdownQuickDates from '@/features/team/BreakdownQuickDates.vue'
+import Icon from '@/components/icons/Icon.vue'
 import type { TeamRow, TeamSort, TeamSummary } from '@/features/team/types'
 import {
   defaultTeamRange,
@@ -509,7 +555,36 @@ async function reload() {
   }
 }
 
+// 「概览 / 周期明细」切换。明细模式下概览不发请求：日期与搜索的变化只记一个「概览待刷新」标记，
+// 切回概览时先清掉旧区间的数字（显示加载态）再整体 reload，失败时也不回显旧区间金额。
+type TeamMode = 'overview' | 'breakdown'
+const mode = ref<TeamMode>('overview')
+let overviewStale = false
+
+const modeOptions = computed(() => [
+  { v: 'overview' as const, label: t('team.breakdown.viewOverview'), icon: 'grid' as const },
+  { v: 'breakdown' as const, label: t('team.breakdown.viewBreakdown'), icon: 'chartBar' as const },
+])
+
+function setMode(v: TeamMode) {
+  if (mode.value === v) return
+  mode.value = v
+  if (v === 'overview' && overviewStale) {
+    overviewStale = false
+    summary.value = null
+    rows.value = []
+    total.value = 0
+    pages.value = 0
+    page.value = 1
+    void reload()
+  }
+}
+
 watch([startDate, endDate], () => {
+  if (mode.value === 'breakdown') {
+    overviewStale = true
+    return
+  }
   page.value = 1
   void reload()
 })
@@ -518,6 +593,10 @@ watch(searchInput, (v) => {
   if (searchTimer) clearTimeout(searchTimer)
   searchTimer = setTimeout(() => {
     searchQuery.value = v.trim()
+    if (mode.value === 'breakdown') {
+      overviewStale = true
+      return
+    }
     page.value = 1
     void reload()
   }, 300)

@@ -46,6 +46,9 @@ func writeRequestError(c *gin.Context, err error) bool {
 	case errors.Is(err, ErrInvalidDate):
 		response.Error(c, http.StatusBadRequest, "日期格式不正确，应为 YYYY-MM-DD")
 		return true
+	case errors.Is(err, ErrInvalidGranularity):
+		response.Error(c, http.StatusBadRequest, "统计粒度只能是 day、week 或 month")
+		return true
 	}
 	return false
 }
@@ -107,4 +110,25 @@ func (h *Handler) ListRows(c *gin.Context) {
 		rows = []Row{}
 	}
 	response.Paginated(c, rows, total, page, pageSize)
+}
+
+// GetPeriodBreakdown 处理 GET /user/team/period-breakdown。
+func (h *Handler) GetPeriodBreakdown(c *gin.Context) {
+	userID, ok := currentUserID(c)
+	if !ok {
+		response.Error(c, http.StatusUnauthorized, "未登录")
+		return
+	}
+
+	dto, err := h.svc.PeriodBreakdown(c.Request.Context(), userID,
+		c.Query("start_date"), c.Query("end_date"), c.Query("timezone"), c.Query("granularity"))
+	if err != nil {
+		if writeRequestError(c, err) {
+			return
+		}
+		writeInternalError(c, "period_breakdown", err)
+		return
+	}
+
+	response.Success(c, dto)
 }

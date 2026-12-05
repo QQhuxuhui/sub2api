@@ -1,15 +1,21 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, h } from 'vue'
-import { flushPromises, mount } from '@vue/test-utils'
+import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import zh from '@/i18n/locales/zh'
 import type { TeamRow, TeamSummary } from '../types'
+import { makeBreakdown } from './breakdownFixture'
+import { quickRanges } from '../breakdownModel'
 
-const { getTeamSummary, listTeamRows } = vi.hoisted(() => ({
+const { getTeamSummary, listTeamRows, getTeamPeriodBreakdown } = vi.hoisted(() => ({
   getTeamSummary: vi.fn(),
   listTeamRows: vi.fn(),
+  getTeamPeriodBreakdown: vi.fn(),
 }))
 
-vi.mock('@/features/team/api', () => ({ getTeamSummary, listTeamRows }))
+vi.mock('@/features/team/api', () => ({ getTeamSummary, listTeamRows, getTeamPeriodBreakdown }))
+vi.mock('vue-chartjs', () => ({
+  Bar: defineComponent({ name: 'Bar', props: ['data', 'options'], setup: () => () => h('div') }),
+}))
 
 vi.mock('@/components/layout/AppLayout.vue', () => ({
   default: defineComponent({ name: 'AppLayout', setup: (_, { slots }) => () => h('div', slots.default?.()) }),
@@ -30,7 +36,7 @@ vi.mock('vue-i18n', async () => {
     ...actual,
     useI18n: () => ({
       t: (key: string, params?: Record<string, unknown>) => {
-        const raw = key.startsWith('team.') ? teamMessages[key.slice('team.'.length)] : undefined
+        const raw = key.split('.').reduce<any>((acc, k) => acc?.[k], zh)
         if (typeof raw !== 'string') return key
         return raw.replace(/\{(\w+)\}/g, (_m, k: string) => String(params?.[k] ?? ''))
       },
@@ -118,8 +124,11 @@ async function mountView(rows: TeamRow[] = [rowHot, rowBare], s: TeamSummary = s
 }
 
 beforeEach(() => {
+  vi.useRealTimers()
   getTeamSummary.mockReset()
   listTeamRows.mockReset()
+  getTeamPeriodBreakdown.mockReset()
+  getTeamPeriodBreakdown.mockResolvedValue(makeBreakdown())
 })
 
 describe('TeamView 加厚版骨架', () => {
@@ -345,5 +354,119 @@ describe('TeamView 行内维度', () => {
     const w2 = await mountView([], summary) // 有令牌但本期没消耗
     expect(w2.text()).not.toContain(teamMessages.empty)
     expect(w2.text()).toContain(teamMessages.zeroCost)
+  })
+})
+
+describe('TeamView 概览 / 周期明细 切换', () => {
+  const bd = (zh as any).team.breakdown as Record<string, string>
+  const toMode = async (w: VueWrapper, m: 'overview' | 'breakdown') => {
+    await w.get(`[data-testid="team-mode"] [data-mode="${m}"]`).trigger('click')
+    await flushPromises()
+  }
+  const setRange = async (w: VueWrapper, start: string, end: string) => {
+    const picker = w.findComponent({ name: 'DateRangePicker' })
+    picker.vm.$emit('update:startDate', start)
+    picker.vm.$emit('update:endDate', end)
+    await flushPromises()
+  }
+  const rangeB = { ...summary, period: { ...summary.period, start_date: '2026-07-01', end_date: '2026-07-31' }, total_cost: 99.99 }
+
+  it('默认概览；切到明细后隐藏六格/搜索/表格，只剩日期与明细面板', async () => {
+    const w = await mountView()
+    const pressed = w.get('[data-testid="team-mode"] [aria-pressed="true"]')
+    expect(pressed.attributes('data-mode')).toBe('overview')
+    expect(pressed.text()).toBe(bd.viewOverview)
+    expect(w.find('[data-testid="breakdown-panel"]').exists()).toBe(false)
+    expect(getTeamPeriodBreakdown).not.toHaveBeenCalled()
+
+    await toMode(w, 'breakdown')
+    expect(w.find('[data-testid="overview-grid"]').exists()).toBe(false)
+    expect(w.find('input[type="search"]').exists()).toBe(false)
+    expect(w.text()).not.toContain(teamMessages.colTopModel)
+    expect(w.find('[data-testid="breakdown-panel"]').exists()).toBe(true)
+    expect(w.find('[data-testid="bd-quick"]').exists()).toBe(true)
+    expect(getTeamPeriodBreakdown).toHaveBeenCalledTimes(1)
+  })
+
+  it('不改区间来回切换：概览不重新请求', async () => {
+    const w = await mountView()
+    expect(getTeamSummary).toHaveBeenCalledTimes(1)
+    await toMode(w, 'breakdown')
+    await toMode(w, 'overview')
+    expect(getTeamSummary).toHaveBeenCalledTimes(1)
+    expect(w.get('[data-testid="overview-grid"]').text()).toContain('$4.80')
+  })
+
+  it('明细模式改区间：概览不请求；切回时先不显示旧区间金额，加载完成后显示新区间', async () => {
+    const w = await mountView()
+    await toMode(w, 'breakdown')
+    await setRange(w, '2026-07-01', '2026-07-31')
+    expect(getTeamSummary).toHaveBeenCalledTimes(1)
+    expect(getTeamPeriodBreakdown).toHaveBeenCalledTimes(2)
+    expect(getTeamPeriodBreakdown.mock.calls[1][0]).toMatchObject({ start_date: '2026-07-01', end_date: '2026-07-31' })
+    // 明细模式下看不到 A 区间的概览
+    expect(w.text()).not.toContain('$4.80')
+
+    let resolveSummary!: (v: TeamSummary) => void
+    getTeamSummary.mockReturnValueOnce(new Promise((r) => (resolveSummary = r)))
+    listTeamRows.mockResolvedValueOnce({ items: [rowHot], total: 1, page: 1, page_size: 20, pages: 1 })
+    await toMode(w, 'overview')
+    expect(getTeamSummary).toHaveBeenCalledTimes(2)
+    expect(getTeamSummary.mock.calls[1][0]).toEqual({ start_date: '2026-07-01', end_date: '2026-07-31' })
+    expect(listTeamRows.mock.calls[1][0]).toMatchObject({ page: 1 })
+    expect(w.text()).not.toContain('$4.80')
+
+    resolveSummary(rangeB)
+    await flushPromises()
+    expect(w.get('[data-testid="overview-grid"]').text()).toContain('$99.99')
+  })
+
+  it('切回概览时 /rows 失败：显示错误与重试，不回显旧区间数字', async () => {
+    const w = await mountView()
+    await toMode(w, 'breakdown')
+    await setRange(w, '2026-07-01', '2026-07-31')
+    getTeamSummary.mockResolvedValueOnce(rangeB)
+    listTeamRows.mockRejectedValueOnce(new Error('rows down'))
+    await toMode(w, 'overview')
+    expect(w.text()).toContain(teamMessages.loadFailed)
+    expect(w.text()).not.toContain('$4.80')
+    expect(w.text()).not.toContain('3 / 4 有消耗')
+
+    getTeamSummary.mockResolvedValueOnce(rangeB)
+    listTeamRows.mockResolvedValueOnce({ items: [rowHot], total: 1, page: 1, page_size: 20, pages: 1 })
+    await w.findAll('button').find((b) => b.text() === teamMessages.retry)!.trigger('click')
+    await flushPromises()
+    expect(w.get('[data-testid="overview-grid"]').text()).toContain('$99.99')
+  })
+
+  it('输入搜索词后立即进入明细、超过 300ms 再返回：概览只在返回时请求一次且带该搜索词', async () => {
+    vi.useFakeTimers()
+    const w = await mountView()
+    expect(listTeamRows).toHaveBeenCalledTimes(1)
+    await w.get('input[type="search"]').setValue(' alice ')
+    await toMode(w, 'breakdown')
+    vi.advanceTimersByTime(400)
+    await flushPromises()
+    expect(listTeamRows).toHaveBeenCalledTimes(1)
+    expect(getTeamSummary).toHaveBeenCalledTimes(1)
+
+    await toMode(w, 'overview')
+    expect(listTeamRows).toHaveBeenCalledTimes(2)
+    expect(getTeamSummary).toHaveBeenCalledTimes(2)
+    expect(listTeamRows.mock.calls[1][0]).toMatchObject({ q: 'alice', page: 1 })
+    expect((w.get('input[type="search"]').element as HTMLInputElement).value).toBe(' alice ')
+    vi.useRealTimers()
+  })
+
+  it('明细面板的日期快捷按钮改的是同一对日期', async () => {
+    const w = await mountView()
+    await toMode(w, 'breakdown')
+    await w.get('[data-quick="last3m"]').trigger('click')
+    await flushPromises()
+    const q = quickRanges(new Date())[2]
+    expect(getTeamPeriodBreakdown).toHaveBeenCalledTimes(2)
+    expect(getTeamPeriodBreakdown.mock.calls[1][0]).toMatchObject({ start_date: q.start, end_date: q.end })
+    expect(w.get('[data-quick="last3m"]').attributes('aria-pressed')).toBe('true')
+    expect(getTeamSummary).toHaveBeenCalledTimes(1)
   })
 })

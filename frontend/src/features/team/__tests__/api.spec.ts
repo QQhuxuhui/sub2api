@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest'
-import { getTeamSummary, listTeamRows } from '../api'
+import { getTeamPeriodBreakdown, getTeamSummary, listTeamRows } from '../api'
 import apiClient from '@/api/client'
 
 // client.ts 的响应拦截器已经拆掉 { code, message, data } 信封、直接返回 data 段。
@@ -49,5 +49,16 @@ describe('team api 解包层数', () => {
     const ac = new AbortController()
     await getTeamSummary({}, ac.signal)
     expect(mockGet.mock.calls[0][1].signal).toBe(ac.signal)
+  })
+
+  it('getTeamPeriodBreakdown：路径、参数、单层解包、透传取消信号', async () => {
+    mockGet.mockReturnValue(asAxios({ granularity: 'week', periods: [], rows: [], grand_total: { cost_cents: 12, requests: 1, total_tokens: 3 } }))
+    const ac = new AbortController()
+    const r = await getTeamPeriodBreakdown({ start_date: '2026-11-05', end_date: '2026-11-15', granularity: 'week' }, ac.signal)
+    expect(mockGet.mock.calls[0][0]).toBe('/user/team/period-breakdown')
+    expect(mockGet.mock.calls[0][1].params).toEqual({ start_date: '2026-11-05', end_date: '2026-11-15', granularity: 'week' })
+    expect(mockGet.mock.calls[0][1].signal).toBe(ac.signal)
+    expect(r.granularity).toBe('week')
+    expect(r.grand_total.cost_cents).toBe(12)
   })
 })

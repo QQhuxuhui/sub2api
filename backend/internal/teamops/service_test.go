@@ -19,13 +19,16 @@ var fixedNow = time.Date(2026, 8, 15, 12, 0, 0, 0, time.UTC)
 // fakeRepo 是 teamRepo 的内存替身，并记下最后一次调用的入参：
 // 服务层算出的「本期 / 对比区间」只在传给仓储的那一刻才可观测，不留证据就断言不了。
 type fakeRepo struct {
-	summary    Summary
-	summaryErr error
-	rows       []Row
-	total      int64
-	rowsErr    error
-	enriched   map[string]RowEnrichment
-	enrichErr  error
+	summary      Summary
+	summaryErr   error
+	rows         []Row
+	total        int64
+	rowsErr      error
+	enriched     map[string]RowEnrichment
+	enrichErr    error
+	breakdown    []BreakdownRawRow
+	breakdownErr error
+	gotGran      string
 
 	gotUserID   int64
 	gotCur      Period
@@ -60,6 +63,12 @@ func (f *fakeRepo) EnrichRows(_ context.Context, q EnrichQuery) (map[string]RowE
 		return map[string]RowEnrichment{}, nil
 	}
 	return f.enriched, nil
+}
+
+func (f *fakeRepo) PeriodBreakdown(_ context.Context, userID int64, cur Period, granularity string) ([]BreakdownRawRow, error) {
+	f.calls++
+	f.gotUserID, f.gotCur, f.gotGran = userID, cur, granularity
+	return f.breakdown, f.breakdownErr
 }
 
 // newTestService 用固定时钟构造 Service，聚合清理按**开着**算（生产默认就是开着）。

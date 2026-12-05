@@ -131,3 +131,59 @@ export interface TeamQuery {
   page_size?: number
   q?: string
 }
+
+// ---- 周期明细（GET /user/team/period-breakdown）----
+// 金额一律是整数分 cost_cents：后端已做三级分配，前端所有合计只做整数相加，不碰浮点金额。
+
+export type TeamGranularity = 'day' | 'week' | 'month'
+
+export interface TeamBreakdownPeriod {
+  /** 自然周期起始日（天=当日，周=周一，月=1 日），也是 cells 的键 */
+  key: string
+  /** 与选区相交后的首尾日（含）。表头与 CSV 只用这两个，不自己推算 */
+  start_date: string
+  end_date: string
+}
+
+export interface TeamBreakdownMetrics {
+  cost_cents: number
+  requests: number
+  total_tokens: number
+}
+
+export interface TeamBreakdownModel {
+  model: string
+  /** 稀疏：缺键 = 该周期三项都是 0 */
+  cells: Record<string, TeamBreakdownMetrics>
+  total: TeamBreakdownMetrics
+}
+
+export interface TeamBreakdownRow {
+  api_key_id: number
+  name: string
+  /** 软删令牌为 null */
+  masked_key: string | null
+  deleted: boolean
+  /** 稀疏；== Σ models 同周期格子。无日志时为 {} */
+  cells: Record<string, TeamBreakdownMetrics>
+  total: TeamBreakdownMetrics
+  /** 按 model 字典序；无日志时为 [] */
+  models: TeamBreakdownModel[]
+}
+
+export interface TeamBreakdownResponse {
+  period: TeamPeriod
+  granularity: TeamGranularity
+  periods: TeamBreakdownPeriod[]
+  rows: TeamBreakdownRow[]
+  /** 与 periods 同序同长 */
+  period_totals: TeamBreakdownMetrics[]
+  grand_total: TeamBreakdownMetrics
+  retention_warning: TeamRetentionWarning | null
+}
+
+export interface TeamBreakdownQuery {
+  start_date?: string
+  end_date?: string
+  granularity: TeamGranularity
+}

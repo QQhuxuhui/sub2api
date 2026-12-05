@@ -32,6 +32,7 @@ type teamRepo interface {
 	Summary(ctx context.Context, userID int64, cur, prev Period) (Summary, error)
 	ListRows(ctx context.Context, q RowQuery) ([]Row, int64, error)
 	EnrichRows(ctx context.Context, q EnrichQuery) (map[string]RowEnrichment, error)
+	PeriodBreakdown(ctx context.Context, userID int64, cur Period, granularity string) ([]BreakdownRawRow, error)
 }
 
 // Service 是团队消耗看板的服务层。
