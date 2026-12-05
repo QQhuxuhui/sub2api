@@ -458,22 +458,17 @@ const modelBtnText = computed(() => {
 
 function toggleModel(m: string, ev: Event) {
   const input = ev.target as HTMLInputElement
-  const all = availableModels.value
-  const cur = new Set(effectiveSelected.value ?? all)
-  if (input.checked) cur.add(m)
-  else if (cur.size > 1) cur.delete(m)
+  // 勾选只在用户的原始勾选上增删，不会因「本区间全勾上了」而自动变成「全部模型」：
+  // 那会把用户在别的区间排除过的模型重新算进来。回到「全部模型」只能点「全选」。
+  const next = new Set(selected.value ?? availableModels.value)
+  if (input.checked) next.add(m)
+  else if ((effectiveSelected.value ?? new Set(availableModels.value)).size > 1) next.delete(m)
   else {
     // 至少保留一个模型
     input.checked = true
     return
   }
-  // 本区间以外、用户先前勾过的模型一并保留
-  const outside = [...(selected.value ?? [])].filter((x) => !all.includes(x))
-  if (cur.size === all.length && outside.length === 0) {
-    selected.value = null
-  } else {
-    selected.value = new Set([...cur, ...outside])
-  }
+  selected.value = next
   focus.value = null
 }
 

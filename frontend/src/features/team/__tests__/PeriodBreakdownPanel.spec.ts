@@ -313,6 +313,31 @@ describe('维度、聚焦、展开、筛选', () => {
     expect(csv).not.toContain('gpt-6.1')
   })
 
+  it('在新区间多勾一个模型，不会把此前排除的模型重新纳入', async () => {
+    const w = await mountPanel()
+    await w.get('[data-testid="bd-model-btn"]').trigger('click')
+    await w.get('input[data-model="gpt-6.1"]').setValue(false) // 只留 sonnet
+
+    // 区间二：sonnet + 新模型 opus，勾上 opus
+    const r2 = makeBreakdown()
+    r2.rows = r2.rows.map((r) => ({
+      ...r,
+      models: r.models.map((m) => (m.model === 'gpt-6.1' ? { ...m, model: 'claude-opus-5-5' } : m)),
+    }))
+    getTeamPeriodBreakdown.mockResolvedValueOnce(r2)
+    await w.setProps({ startDate: '2026-10-01', endDate: '2026-10-07' })
+    await flushPromises()
+    await w.get('input[data-model="claude-opus-5-5"]').setValue(true)
+
+    getTeamPeriodBreakdown.mockResolvedValueOnce(makeBreakdown())
+    await w.setProps({ startDate: '2026-11-05', endDate: '2026-11-15' })
+    await flushPromises()
+    expect(w.get('[data-testid="bd-grand"]').text()).toBe('$15.00')
+    await w.get('[data-testid="bd-export"]').trigger('click')
+    const csv = await readBlob(downloads[downloads.length - 1].blob)
+    expect(csv).not.toContain('gpt-6.1')
+  })
+
   it('图表按维度堆叠：密钥维度取前 5 + 其他', async () => {
     const r = makeBreakdown()
     r.rows = Array.from({ length: 7 }, (_, i) => ({
