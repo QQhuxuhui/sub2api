@@ -109,8 +109,8 @@
       class="mb-4 flex items-center justify-between gap-2 rounded-[10px] bg-red-50 px-3.5 py-2 text-[12.5px] text-red-700 dark:bg-red-900/30 dark:text-red-400"
       data-testid="bd-error"
     >
-      <span>{{ t('team.breakdown.loadFailed') }}</span>
-      <button type="button" :class="[btnCls, '!h-7']" data-testid="bd-retry" @click="load">{{ t('team.retry') }}</button>
+      <span>{{ requestError ?? t('team.breakdown.loadFailed') }}</span>
+      <button v-if="!requestError" type="button" :class="[btnCls, '!h-7']" data-testid="bd-retry" @click="load">{{ t('team.retry') }}</button>
     </div>
     <div
       v-if="status === 'ok' && retentionText"
@@ -383,6 +383,8 @@ const btnCls =
 type Status = 'loading' | 'ok' | 'error'
 const status = ref<Status>('loading')
 const data = shallowRef<TeamBreakdownResponse | null>(null)
+// 参数错误（400，如超过 92 天）时后端给出的可操作提示；此时重试无意义，不显示重试按钮。
+const requestError = ref<string | null>(null)
 let seq = 0
 let controller: AbortController | null = null
 
@@ -392,6 +394,7 @@ async function load() {
   controller = ac
   const my = ++seq
   status.value = 'loading'
+  requestError.value = null
   try {
     const resp = await getTeamPeriodBreakdown(
       { start_date: props.startDate, end_date: props.endDate, granularity: granularity.value },
@@ -404,6 +407,8 @@ async function load() {
   } catch (e) {
     if (my !== seq) return
     if (ac.signal.aborted || (e as { code?: string })?.code === 'ERR_CANCELED') return
+    const err = e as { status?: number; message?: string }
+    requestError.value = err?.status === 400 && err.message ? err.message : null
     status.value = 'error'
   }
 }
@@ -433,19 +438,19 @@ function exportCsv() {
 
 // ---------- 模型筛选 ----------
 const availableModels = computed(() => (data.value ? allModels(data.value) : []))
-// 当前区间里实际生效的筛选：用户勾选 ∩ 本区间出现的模型。交集为空时按「全部模型」显示，
-// 但用户的勾选仍保留在 selected 里，换回有这些模型的区间时恢复。
+// 当前区间里实际生效的筛选：用户勾选 ∩ 本区间出现的模型。交集为空时就是空集（全部为零），
+// 不能退回「全部模型」——那会把用户没勾的模型算进合计与 CSV。用户的勾选原样保留在 selected 里。
 const effectiveSelected = computed<Set<string> | null>(() => {
   const s = selected.value
   if (!s) return null
-  const keep = new Set(availableModels.value.filter((m) => s.has(m)))
-  return keep.size === 0 ? null : keep
+  return new Set(availableModels.value.filter((m) => s.has(m)))
 })
 const filtering = computed(() => effectiveSelected.value !== null)
 const isSelected = (m: string) => !effectiveSelected.value || effectiveSelected.value.has(m)
 
+// 按钮文字取用户的原始勾选：在没有这些模型的区间里也要看得出正在筛选什么
 const modelBtnText = computed(() => {
-  const s = effectiveSelected.value
+  const s = selected.value
   if (!s) return t('team.breakdown.allModels')
   if (s.size === 1) return [...s][0]
   return t('team.breakdown.nModels', { n: s.size })
@@ -462,11 +467,11 @@ function toggleModel(m: string, ev: Event) {
     input.checked = true
     return
   }
-  if (cur.size === all.length) {
+  // 本区间以外、用户先前勾过的模型一并保留
+  const outside = [...(selected.value ?? [])].filter((x) => !all.includes(x))
+  if (cur.size === all.length && outside.length === 0) {
     selected.value = null
   } else {
-    // 本区间以外、用户先前勾过的模型一并保留
-    const outside = [...(selected.value ?? [])].filter((x) => !all.includes(x))
     selected.value = new Set([...cur, ...outside])
   }
   focus.value = null

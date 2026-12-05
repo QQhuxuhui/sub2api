@@ -293,6 +293,26 @@ describe('维度、聚焦、展开、筛选', () => {
     expect(csv).not.toContain('gpt-6.1')
   })
 
+  it('所选模型在新区间没有用量：合计为零、CSV 不含未勾选模型，按钮仍显示所选模型', async () => {
+    const w = await mountPanel()
+    const btn = () => w.get('[data-testid="bd-model-btn"]')
+    await btn().trigger('click')
+    await w.get('input[data-model="gpt-6.1"]').setValue(false)
+
+    const onlyGpt = makeBreakdown()
+    onlyGpt.rows = onlyGpt.rows.map((r) => ({ ...r, models: r.models.filter((m) => m.model === 'gpt-6.1') }))
+    getTeamPeriodBreakdown.mockResolvedValueOnce(onlyGpt)
+    await w.setProps({ startDate: '2026-10-01', endDate: '2026-10-07' })
+    await flushPromises()
+
+    expect(btn().text()).toContain('claude-sonnet-5-5')
+    expect(btn().classes()).toContain('!border-primary-500')
+    expect(w.get('[data-testid="bd-grand"]').text()).toBe('$0.00')
+    await w.get('[data-testid="bd-export"]').trigger('click')
+    const csv = await readBlob(downloads[downloads.length - 1].blob)
+    expect(csv).not.toContain('gpt-6.1')
+  })
+
   it('图表按维度堆叠：密钥维度取前 5 + 其他', async () => {
     const r = makeBreakdown()
     r.rows = Array.from({ length: 7 }, (_, i) => ({
@@ -399,6 +419,29 @@ describe('导出 CSV', () => {
     const text = await readBlob(downloads[0].blob)
     expect(text).toContain('研发 (#12),gpt-6.1,2026-11-05~2026-11-08,2.34,16,189012')
     expect(text).not.toContain('claude-sonnet')
+  })
+})
+
+describe('参数错误', () => {
+  it('400（如超过 92 天）显示后端提示且不显示重试', async () => {
+    getTeamPeriodBreakdown.mockRejectedValue({ status: 400, message: '所选时间范围超过 92 天，请缩小范围' })
+    const w = mount(PeriodBreakdownPanel, {
+      props: { startDate: '2026-01-01', endDate: '2026-04-03' },
+      global: { stubs: { RouterLink: { template: '<a><slot /></a>' } } },
+    })
+    await flushPromises()
+    expect(w.get('[data-testid="bd-error"]').text()).toContain('超过 92 天')
+    expect(w.find('[data-testid="bd-retry"]').exists()).toBe(false)
+  })
+  it('500 仍显示通用文案与重试', async () => {
+    getTeamPeriodBreakdown.mockRejectedValue({ status: 500, message: '加载团队消耗数据失败' })
+    const w = mount(PeriodBreakdownPanel, {
+      props: { startDate: '2026-11-05', endDate: '2026-11-15' },
+      global: { stubs: { RouterLink: { template: '<a><slot /></a>' } } },
+    })
+    await flushPromises()
+    expect(w.get('[data-testid="bd-error"]').text()).toContain(bd.loadFailed)
+    expect(w.find('[data-testid="bd-retry"]').exists()).toBe(true)
   })
 })
 
