@@ -157,6 +157,8 @@ func registerAnthropicFailoverRoutes(admin *gin.RouterGroup, h *handler.Handlers
 		anthropicFailover.GET("/session-merge", h.Admin.AnthropicFailover.SessionMergeConfig)
 		anthropicFailover.PUT("/session-merge", h.Admin.AnthropicFailover.UpdateSessionMergeConfig)
 		anthropicFailover.GET("/session-merge/stats", h.Admin.AnthropicFailover.SessionMergeStats)
+		anthropicFailover.GET("/sticky-magnet", h.Admin.AnthropicFailover.StickyMagnetConfig)
+		anthropicFailover.PUT("/sticky-magnet", h.Admin.AnthropicFailover.UpdateStickyMagnetConfig)
 	}
 }
 

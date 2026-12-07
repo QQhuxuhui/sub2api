@@ -12,11 +12,12 @@ type AnthropicFailoverHandler struct {
 	policyService       *service.AnthropicFailoverPolicyService
 	cacheFillService    *service.AnthropicCacheFillService
 	sessionMergeService *service.AnthropicSessionMergeService
+	stickyMagnetService *service.AnthropicStickyMagnetService
 }
 
 // NewAnthropicFailoverHandler 构造。
-func NewAnthropicFailoverHandler(policyService *service.AnthropicFailoverPolicyService, cacheFillService *service.AnthropicCacheFillService, sessionMergeService *service.AnthropicSessionMergeService) *AnthropicFailoverHandler {
-	return &AnthropicFailoverHandler{policyService: policyService, cacheFillService: cacheFillService, sessionMergeService: sessionMergeService}
+func NewAnthropicFailoverHandler(policyService *service.AnthropicFailoverPolicyService, cacheFillService *service.AnthropicCacheFillService, sessionMergeService *service.AnthropicSessionMergeService, stickyMagnetService *service.AnthropicStickyMagnetService) *AnthropicFailoverHandler {
+	return &AnthropicFailoverHandler{policyService: policyService, cacheFillService: cacheFillService, sessionMergeService: sessionMergeService, stickyMagnetService: stickyMagnetService}
 }
 
 // Overview GET /admin/anthropic-failover

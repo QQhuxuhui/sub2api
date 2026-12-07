@@ -157,6 +157,21 @@ describe('AnthropicFailoverView', () => {
     expect(getOverview).not.toHaveBeenCalled()
   })
 
+  it('shows the sticky magnet panel on its own tab without loading the rule table', async () => {
+    const wrapper = mount(AnthropicFailoverView, {
+      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Icon: true, AnthropicCacheFillPanel: true, AnthropicSessionMergePanel: true, AnthropicStickyMagnetPanel: { template: '<div data-test="sticky-magnet-stub" />' } } }
+    })
+    await flushPromises()
+    getOverview.mockClear()
+    getAll.mockClear()
+    await wrapper.find('[data-test="failover-platform-stickyMagnet"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-test="sticky-magnet-stub"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="failover-save"]').exists()).toBe(false)
+    expect(getOverview).not.toHaveBeenCalled()
+    expect(getAll).not.toHaveBeenCalledWith('stickyMagnet')
+  })
+
   it('switches to the OpenAI table with OpenAI groups and no stream statistics', async () => {
     getAll.mockImplementation(async (platform: string) =>
       platform === 'openai' ? [{ id: 45, name: '国模' }] : [{ id: 18, name: 'G18' }]

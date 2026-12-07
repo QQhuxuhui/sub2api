@@ -242,6 +242,8 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		_, excluded := excludedIDs[accountID]
 		return excluded
 	}
+	// 优先级磁性：记录本次选号的粘性号（本请求已回流时换成回流目标），见 gateway_sticky_magnet.go。
+	stickyAccountID = s.anthropicStickyMagnetObserve(ctx, groupID, stickyAccountID, accountByID)
 
 	// upstream 计费基准的渠道模型限制以账号映射后的上游模型为准，只能逐账号判定；
 	// 负载感知各层的候选过滤与粘性 gate 共用这一判定。
@@ -340,6 +342,10 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		}
 
 		if len(routingCandidates) > 0 {
+			// 优先级磁性：粘性号优先级低于路由名单内可用的更高优先级号时回流（gateway_sticky_magnet.go）。
+			if res := s.anthropicStickyMagnetTryReturn(ctx, stickyMagnetReturnInput{groupID: groupID, group: group, platform: platform, useMixed: useMixed, requestedModel: requestedModel, sessionHash: sessionHash, stickyAccountID: stickyAccountID, accountByID: accountByID, candidates: routingCandidates, excludedIDs: excludedIDs, isChannelRestricted: isChannelRestricted, preferOAuth: preferOAuth, preferSoonestReset: cfg.PreferSoonestReset}); res != nil {
+				return res, nil
+			}
 			// 1.5. 在路由账号范围内检查粘性会话
 			if sessionHash != "" && stickyAccountID > 0 {
 				slog.Debug("sticky.layer1_5_checking",
@@ -517,6 +523,13 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			}
 			// 路由列表中的账号都不可用（负载率 >= 100），继续到 Layer 2 回退
 			logger.LegacyPrintf("service.gateway", "[ModelRouting] All routed accounts unavailable for model=%s, falling back to normal selection", requestedModel)
+		}
+	}
+
+	// 优先级磁性：粘性号优先级低于组内可用的更高优先级号时回流（gateway_sticky_magnet.go）。
+	if len(routingAccountIDs) == 0 {
+		if res := s.anthropicStickyMagnetTryReturn(ctx, stickyMagnetReturnInput{groupID: groupID, group: group, platform: platform, useMixed: useMixed, requestedModel: requestedModel, sessionHash: sessionHash, stickyAccountID: stickyAccountID, accountByID: accountByID, accounts: accounts, excludedIDs: excludedIDs, isChannelRestricted: isChannelRestricted, preferOAuth: preferOAuth, preferSoonestReset: cfg.PreferSoonestReset}); res != nil {
+			return res, nil
 		}
 	}
 

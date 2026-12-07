@@ -604,6 +604,9 @@ func TestAnthropicSessionMergeRollbackDuringScopeFor(t *testing.T) {
 func TestAnthropicSessionMergeLateDecisionKeepsPreviousWindow(t *testing.T) {
 	svc, _ := sessionMergeServiceForTest(t, AnthropicSessionMergeGroupRule{GroupID: 50, Mode: "apply"})
 	start := time.Date(2026, 12, 4, 9, 59, 0, 0, time.UTC)
+	// Statistics prune by the service clock; pin it to the scenario or the
+	// fixed dates fall out of retention as real time passes.
+	svc.now = func() time.Time { return start.Add(time.Minute) }
 	body := `{"model":"m","messages":[{"role":"user","content":"hi"}]}`
 
 	old := sessionMergeGin(t, body, nil)

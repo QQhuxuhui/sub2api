@@ -67,6 +67,8 @@ type GatewayHandler struct {
 	anthropicCacheFillService *service.AnthropicCacheFillService
 	// anthropicSessionMergeService 提供分组的无会话请求归并开关；为 nil 时等同全部分组关闭。
 	anthropicSessionMergeService *service.AnthropicSessionMergeService
+	// anthropicStickyMagnetService 提供分组的优先级磁性开关；为 nil 时等同全部分组关闭。
+	anthropicStickyMagnetService *service.AnthropicStickyMagnetService
 }
 
 // NewGatewayHandler creates a new GatewayHandler
@@ -688,6 +690,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			h.anthropicCacheFillService.ScopeFor(c.Request.Context(), currentAPIKey.GroupID, subject.UserID, apiKey.ID, body, h.gatewayService.ResolveAnthropicCacheFillGroupID)))
 		c.Request = c.Request.WithContext(service.WithAnthropicSessionMergeScope(c.Request.Context(),
 			h.anthropicSessionMergeService.ScopeFor(c.Request.Context(), currentAPIKey.GroupID, subject.UserID, apiKey.ID, h.gatewayService.ResolveAnthropicCacheFillGroupID)))
+		c.Request = c.Request.WithContext(service.WithAnthropicStickyMagnetScope(c.Request.Context(), h.anthropicStickyMagnetScope(c, currentAPIKey.GroupID, platform, subject.UserID)))
 
 		for {
 			attemptParsedReq, err := parsedReq.CloneForBody(body)
@@ -748,6 +751,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 			}
 			account := selection.Account
+			if service.AnthropicStickyMagnetReturnedFromContext(c.Request.Context()) { // 优先级磁性回流：沿用换号的缓存计费待遇
+				fs.ForceCacheBilling = true
+			}
 			setOpsSelectedAccount(c, account.ID, account.Platform)
 
 			// [DEBUG-STICKY] 打印账号选择结果
@@ -2300,6 +2306,7 @@ func (h *GatewayHandler) CountTokens(c *gin.Context) {
 	sessionHash := h.gatewayService.GenerateSessionHash(parsedReq)
 
 	// 选择支持该模型的账号
+	c.Request = c.Request.WithContext(service.WithAnthropicStickyMagnetScope(c.Request.Context(), h.anthropicStickyMagnetCountTokensScope(c, apiKey)))
 	account, err := h.gatewayService.SelectAccountForModel(c.Request.Context(), apiKey.GroupID, sessionHash, parsedReq.Model)
 	if err != nil {
 		reqLog.Warn("gateway.count_tokens_select_account_failed", zap.Error(err))

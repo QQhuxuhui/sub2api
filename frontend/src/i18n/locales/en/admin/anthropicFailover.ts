@@ -10,7 +10,8 @@ export default {
       anthropic: 'Anthropic',
       openai: 'OpenAI',
       cacheFill: 'Cache fill',
-      sessionMerge: 'Session merge'
+      sessionMerge: 'Session merge',
+      stickyMagnet: 'Priority magnet'
     },
     groups: {
       title: 'Enabled groups',
@@ -66,6 +67,20 @@ export default {
       apiKeyIds: 'API key IDs',
       idsPlaceholder: 'Empty for all; comma or newline separated',
       invalidIds: 'Filters take positive integer IDs only',
+      empty: 'No Anthropic groups'
+    },
+    stickyMagnet: {
+      title: 'Priority magnet',
+      hint: 'Keeps sessions on, and returns them to, higher priority (lower number) accounts: a failover does not rebind a still schedulable account; a session moves back when a higher priority account has room, at most once per cooldown. Anthropic groups, /v1/messages only.',
+      modes: { off: 'Off', observe: 'Observe', apply: 'Apply' },
+      mode: 'Mode',
+      filters: 'Settings',
+      userIds: 'User IDs',
+      idsPlaceholder: 'Empty = whole group; comma or newline separated',
+      cooldown: 'Cooldown (minutes)',
+      threshold: 'Load threshold (%)',
+      invalidIds: 'IDs must be positive integers',
+      invalidNumber: 'Cooldown 1-240 minutes, threshold 1-100',
       empty: 'No Anthropic groups'
     },
     sessionMerge: {

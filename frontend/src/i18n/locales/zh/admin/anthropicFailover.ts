@@ -10,7 +10,8 @@ export default {
       anthropic: 'Anthropic',
       openai: 'OpenAI',
       cacheFill: '缓存兜底',
-      sessionMerge: '会话归并'
+      sessionMerge: '会话归并',
+      stickyMagnet: '优先回流'
     },
     groups: {
       title: '启用分组',
@@ -66,6 +67,20 @@ export default {
       apiKeyIds: '令牌 ID',
       idsPlaceholder: '留空不限，逗号或换行分隔',
       invalidIds: '名单只能填正整数 ID',
+      empty: '没有 Anthropic 分组'
+    },
+    stickyMagnet: {
+      title: '优先级磁性',
+      hint: '会话尽量留在、并回到高优先级（数字小）的号：换号不改绑仍可调度的原号；高优先级号有空位时把会话迁回，同一会话冷却期内只迁一次。仅 Anthropic 分组的 /v1/messages。',
+      modes: { off: '关', observe: '观察', apply: '生效' },
+      mode: '模式',
+      filters: '参数',
+      userIds: '用户 ID',
+      idsPlaceholder: '留空=全组，逗号或换行分隔',
+      cooldown: '冷却（分钟）',
+      threshold: '负载阈值（%）',
+      invalidIds: '名单只能填正整数 ID',
+      invalidNumber: '冷却 1~240 分钟，阈值 1~100',
       empty: '没有 Anthropic 分组'
     },
     sessionMerge: {

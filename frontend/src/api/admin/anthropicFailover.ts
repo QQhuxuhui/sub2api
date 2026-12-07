@@ -163,6 +163,32 @@ export async function getSessionMergeStats(): Promise<AnthropicSessionMergeStats
   return data
 }
 
+export type AnthropicStickyMagnetMode = 'off' | 'observe' | 'apply'
+
+/** Priority magnet of one group: keep sessions on, and bring them back to, higher priority accounts. */
+export interface AnthropicStickyMagnetGroupRule {
+  group_id: number
+  mode: AnthropicStickyMagnetMode
+  /** Empty with an enabled mode = the whole group. */
+  user_ids: number[]
+  cooldown_minutes: number
+  load_threshold: number
+}
+
+export interface AnthropicStickyMagnetConfig {
+  groups: AnthropicStickyMagnetGroupRule[]
+}
+
+export async function getStickyMagnet(): Promise<AnthropicStickyMagnetConfig> {
+  const { data } = await apiClient.get<AnthropicStickyMagnetConfig>('/admin/anthropic-failover/sticky-magnet')
+  return data
+}
+
+export async function updateStickyMagnet(config: AnthropicStickyMagnetConfig): Promise<AnthropicStickyMagnetConfig> {
+  const { data } = await apiClient.put<AnthropicStickyMagnetConfig>('/admin/anthropic-failover/sticky-magnet', config)
+  return data
+}
+
 export const anthropicFailoverAPI = {
   getOverview,
   updateConfig,
@@ -170,7 +196,9 @@ export const anthropicFailoverAPI = {
   updateCacheFill,
   getSessionMerge,
   updateSessionMerge,
-  getSessionMergeStats
+  getSessionMergeStats,
+  getStickyMagnet,
+  updateStickyMagnet
 }
 
 export default anthropicFailoverAPI

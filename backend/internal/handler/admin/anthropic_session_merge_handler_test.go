@@ -20,7 +20,7 @@ func TestAnthropicSessionMergeHandler(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	repo := &anthropicFailoverSettingRepo{data: map[string]string{}}
 	merge := service.NewAnthropicSessionMergeService(repo)
-	h := NewAnthropicFailoverHandler(nil, nil, merge)
+	h := NewAnthropicFailoverHandler(nil, nil, merge, nil)
 	router := gin.New()
 	router.GET("/admin/anthropic-failover/session-merge", h.SessionMergeConfig)
 	router.PUT("/admin/anthropic-failover/session-merge", h.UpdateSessionMergeConfig)
