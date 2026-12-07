@@ -190,6 +190,42 @@ describe('auth store response ownership (cross-tab account switch)', () => {
     expect(store.user?.user_type).toBe('enterprise')
   })
 
+  it('setToken (OAuth): a late /auth/me after another tab signed in as B is not written and does not clear B', async () => {
+    const pending = deferred<{ data: unknown }>()
+    getCurrentUser.mockReturnValueOnce(pending.promise)
+    const store = useAuthStore()
+    const established = store.setToken('token-a')
+    // Another tab signs in as B while A's /auth/me is in flight.
+    persistSession('token-b', userB)
+    pending.resolve({ data: { ...userA, run_mode: 'standard' } })
+
+    await expect(established).rejects.toMatchObject({ code: 'AUTH_SESSION_CHANGED' })
+    expect(localStorage.getItem('auth_token')).toBe('token-b')
+    expect(JSON.parse(localStorage.getItem('auth_user') || 'null')?.id).toBe(userB.id)
+    expect(store.userTypeConfirmed).toBe(false)
+  })
+
+  it('setToken (OAuth): a late 401 after another tab signed in as B does not clear B', async () => {
+    const pending = deferred<{ data: unknown }>()
+    getCurrentUser.mockReturnValueOnce(pending.promise)
+    const store = useAuthStore()
+    const established = store.setToken('token-a')
+    persistSession('token-b', userB)
+    pending.reject({ status: 401, code: 'TOKEN_REVOKED' })
+
+    await expect(established).rejects.toMatchObject({ code: 'AUTH_SESSION_CHANGED' })
+    expect(localStorage.getItem('auth_token')).toBe('token-b')
+    expect(JSON.parse(localStorage.getItem('auth_user') || 'null')?.id).toBe(userB.id)
+  })
+
+  it('setToken (OAuth): without interference the session is established and confirmed', async () => {
+    getCurrentUser.mockResolvedValueOnce({ data: { ...userA, run_mode: 'standard' } })
+    const store = useAuthStore()
+    await store.setToken('token-a')
+    expect(store.userTypeConfirmed).toBe(true)
+    expect(JSON.parse(localStorage.getItem('auth_user') || 'null')?.id).toBe(userA.id)
+  })
+
   it('isSameSession compares the persisted id with the snapshot and the response', () => {
     persistSession('token-a', userA)
     expect(isSameSession(7, 7)).toBe(true)

@@ -116,6 +116,14 @@ export function shouldClearAuthOnRefreshError(error: unknown, sentUserId: number
   return readPersistedAuthUserId() === sentUserId
 }
 
+function sessionChangedError(): { status: number; code: string; message: string } {
+  return {
+    status: 401,
+    code: 'AUTH_SESSION_CHANGED',
+    message: 'Authentication session changed in another tab.'
+  }
+}
+
 export const useAuthStore = defineStore('auth', () => {
   // ==================== State ====================
 
@@ -438,7 +446,11 @@ export const useAuthStore = defineStore('auth', () => {
       clearPendingAuthSession()
       return userData
     } catch (error) {
-      clearAuth({ preservePendingAuthSession: pendingAuthSession.value !== null })
+      // Another tab replaced the session while this one was being established: leave the
+      // newer session untouched.
+      if ((error as { code?: unknown } | null)?.code !== 'AUTH_SESSION_CHANGED') {
+        clearAuth({ preservePendingAuthSession: pendingAuthSession.value !== null })
+      }
       throw error
     }
   }
@@ -497,10 +509,20 @@ export const useAuthStore = defineStore('auth', () => {
 
     // Snapshot the persisted session owner before sending.
     const sentUserId = readPersistedAuthUserId()
+    // While establishing (setToken), the owner is the token just persisted; there may be
+    // no auth_user yet, so the token itself identifies the session.
+    const sentToken = localStorage.getItem(AUTH_TOKEN_KEY)
+    const establishingReplaced = () => localStorage.getItem(AUTH_TOKEN_KEY) !== sentToken
 
     try {
       const response = await authAPI.getCurrentUser()
       const { run_mode: responseRunMode, ...userData } = response.data
+
+      if (establishing && establishingReplaced()) {
+        // Another tab signed in (or out) before this result arrived: do not write it over
+        // the newer session.
+        throw sessionChangedError()
+      }
 
       if (!establishing && !isSameSession(sentUserId, userData.id)) {
         // Stale result for a session that was replaced or logged out: drop it silently
@@ -520,6 +542,12 @@ export const useAuthStore = defineStore('auth', () => {
       return userData
     } catch (error) {
       const status = (error as { status?: number }).status
+      if ((error as { code?: unknown } | null)?.code === 'AUTH_SESSION_CHANGED') {
+        throw error
+      }
+      if (establishing && establishingReplaced() && localStorage.getItem(AUTH_TOKEN_KEY)) {
+        throw sessionChangedError()
+      }
       const shouldClear = establishing
         ? status === 401
         : shouldClearAuthOnRefreshError(error, sentUserId)
