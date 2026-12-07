@@ -73,6 +73,8 @@ export default {
 
   // Custom Page (iframe embed)
   customPage: {
+    accountChangedTitle: '登录账号已切换',
+    accountChangedDesc: '当前登录账号已在其他标签页切换，请从侧边栏重新打开此页面。',
     title: '自定义页面',
     openInNewTab: '新窗口打开',
     notFoundTitle: '页面不存在',

@@ -75,6 +75,8 @@ export default {
 
   // Custom Page (iframe embed)
   customPage: {
+    accountChangedTitle: 'Signed-in account changed',
+    accountChangedDesc: 'The signed-in account was switched in another tab. Reopen this page from the sidebar.',
     title: 'Custom Page',
     openInNewTab: 'Open in new tab',
     notFoundTitle: 'Page not found',

@@ -76,6 +76,23 @@
           ></div>
         </div>
 
+        <!-- Signed-in account changed (another tab) since this embed was opened -->
+        <div v-else-if="accountChanged" class="flex h-full items-center justify-center p-10 text-center">
+          <div class="max-w-md">
+            <div
+              class="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-gray-100 dark:bg-dark-700"
+            >
+              <Icon name="link" size="lg" class="text-gray-400" />
+            </div>
+            <h3 class="text-lg font-semibold text-gray-900 dark:text-white">
+              {{ t('customPage.accountChangedTitle') }}
+            </h3>
+            <p class="mt-2 text-sm text-gray-500 dark:text-dark-400">
+              {{ t('customPage.accountChangedDesc') }}
+            </p>
+          </div>
+        </div>
+
         <!-- URL not configured -->
         <div v-else-if="!isValidUrl" class="flex h-full items-center justify-center p-10 text-center">
           <div class="max-w-md">
@@ -242,8 +259,25 @@ const markdownSlug = computed(() => {
 
 const isMarkdownMode = computed(() => !!markdownSlug.value)
 
+// The token-carrying embed is bound to the account that opened it. If another tab switches
+// account, this page must not rebuild the URL with the new account's token; opening a menu
+// item again (a navigation by the current account) rebinds it.
+const openedUserId = ref<number | undefined>(authStore.user?.id)
+watch(menuItemId, () => {
+  openedUserId.value = authStore.user?.id
+})
+watch(
+  () => authStore.user?.id,
+  (id) => {
+    if (openedUserId.value === undefined && id !== undefined) openedUserId.value = id
+  },
+)
+const accountChanged = computed(
+  () => openedUserId.value !== undefined && authStore.user?.id !== openedUserId.value,
+)
+
 const embeddedUrl = computed(() => {
-  if (!menuItem.value || isMarkdownMode.value) return ''
+  if (!menuItem.value || isMarkdownMode.value || accountChanged.value) return ''
   return buildEmbeddedUrl(
     menuItem.value.url,
     authStore.user?.id,
