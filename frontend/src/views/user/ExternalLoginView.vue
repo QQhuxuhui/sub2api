@@ -113,11 +113,40 @@ async function issue(): Promise<void> {
       state.value = 'error'
       return
     }
+    // The request carries whatever token is persisted right now, which another tab may have
+    // replaced before publishing its user. Only redirect when the ticket was issued for the
+    // account this tab believes is signed in.
+    const ticketUid = readTicketUid(redirectUrl)
+    if (ticketUid === null) {
+      state.value = 'error'
+      return
+    }
+    if (ticketUid !== currentUserId) {
+      state.value = 'accountChanged'
+      return
+    }
     window.location.replace(redirectUrl)
   } catch (error) {
     handleError(error, sentUserId)
   } finally {
     inFlight = false
+  }
+}
+
+/** Reads `uid` from the unsigned payload of `<return_url>#ticket=<payload>.<sig>`. */
+function readTicketUid(redirectUrl: string): number | null {
+  try {
+    const hash = new URL(redirectUrl).hash
+    const params = new URLSearchParams(hash.startsWith('#') ? hash.slice(1) : hash)
+    const ticket = params.get('ticket')
+    const payload = ticket?.split('.')[0]
+    if (!payload) return null
+    const b64 = payload.replace(/-/g, '+').replace(/_/g, '/')
+    const json = atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4))
+    const uid = (JSON.parse(json) as { uid?: unknown }).uid
+    return typeof uid === 'number' && Number.isSafeInteger(uid) ? uid : null
+  } catch {
+    return null
   }
 }
 

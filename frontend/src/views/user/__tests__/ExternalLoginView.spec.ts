@@ -27,7 +27,15 @@ import ExternalLoginView from '../ExternalLoginView.vue'
 import { apiClient } from '@/api/client'
 
 const NONCE = 'Q2hhbGxlbmdlTm9uY2VfMDEyMzQ1Njc4OWFiY2RlZmc'
-const REDIRECT_URL = 'https://monitor.example.com/sso#ticket=abc.def'
+function ticketFor(uid: number): string {
+  const payload = btoa(JSON.stringify({ v: 1, aud: 'tom-monitor', uid, iat: 1, exp: 61, nonce: 'n', fp: 'f' }))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '')
+  return `${payload}.sig`
+}
+const redirectFor = (uid: number) => `https://monitor.example.com/sso#ticket=${ticketFor(uid)}`
+const REDIRECT_URL = redirectFor(7)
 
 type FakeLocation = {
   pathname: string
@@ -140,6 +148,23 @@ describe('ExternalLoginView', () => {
 
     expect(fakeLocation.replace).not.toHaveBeenCalled()
     expect(messageOf(wrapper)).toBe('externalLogin.accountChanged')
+  })
+
+  it('does not redirect when the ticket was issued for another account (token replaced before the user)', async () => {
+    // Another tab's OAuth login wrote token B but has not yet published user B.
+    adapter.mockResolvedValueOnce(ok({ redirect_url: redirectFor(8) }))
+    const { wrapper } = await mountAt(`?nonce=${NONCE}`)
+
+    expect(fakeLocation.replace).not.toHaveBeenCalled()
+    expect(messageOf(wrapper)).toBe('externalLogin.accountChanged')
+  })
+
+  it('shows a generic error when the ticket payload cannot be read', async () => {
+    adapter.mockResolvedValueOnce(ok({ redirect_url: 'https://monitor.example.com/sso#ticket=%%%.sig' }))
+    const { wrapper } = await mountAt(`?nonce=${NONCE}`)
+
+    expect(fakeLocation.replace).not.toHaveBeenCalled()
+    expect(messageOf(wrapper)).toBe('externalLogin.failed')
   })
 
   it('does not redirect when the session was logged out while issuing', async () => {

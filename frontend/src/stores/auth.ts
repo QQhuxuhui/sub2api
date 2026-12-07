@@ -530,6 +530,12 @@ export const useAuthStore = defineStore('auth', () => {
         return user.value ?? userData
       }
 
+      if (!establishing) {
+        // The request was authenticated with the persisted token (possibly set by another
+        // tab). Align this tab's in-memory session with it so the user, the confirmed type
+        // and the token used elsewhere (e.g. embedded pages) all belong to one account.
+        syncSessionFromStorage()
+      }
       if (responseRunMode) {
         runMode.value = responseRunMode
       }
@@ -555,6 +561,20 @@ export const useAuthStore = defineStore('auth', () => {
         clearAuth({ preservePendingAuthSession: pendingAuthSession.value !== null })
       }
       throw error
+    }
+  }
+
+  function syncSessionFromStorage(): void {
+    const persistedToken = localStorage.getItem(AUTH_TOKEN_KEY)
+    if (!persistedToken || persistedToken === token.value) return
+    token.value = persistedToken
+    refreshTokenValue.value = localStorage.getItem(REFRESH_TOKEN_KEY)
+    const savedExpiresAt = localStorage.getItem(TOKEN_EXPIRES_AT_KEY)
+    tokenExpiresAt.value = savedExpiresAt ? parseInt(savedExpiresAt, 10) : null
+    if (refreshTokenValue.value && tokenExpiresAt.value !== null) {
+      scheduleTokenRefreshAt(tokenExpiresAt.value)
+    } else {
+      stopTokenRefresh()
     }
   }
 

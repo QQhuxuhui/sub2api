@@ -226,6 +226,21 @@ describe('auth store response ownership (cross-tab account switch)', () => {
     expect(JSON.parse(localStorage.getItem('auth_user') || 'null')?.id).toBe(userA.id)
   })
 
+  it('accepting a refresh for the persisted account also adopts its token in this tab', async () => {
+    persistSession('token-a', userA)
+    const store = useAuthStore()
+    store.checkAuth()
+    await vi.waitFor(() => expect(getCurrentUser).toHaveBeenCalled())
+    // Another tab signs in as B; this tab's memory still holds A's token.
+    persistSession('token-b', userB)
+    getCurrentUser.mockResolvedValueOnce({ data: { ...userB, run_mode: 'standard' } })
+    await store.refreshUser()
+
+    expect(store.user?.id).toBe(userB.id)
+    expect(store.token).toBe('token-b')
+    expect(store.userTypeConfirmed).toBe(true)
+  })
+
   it('isSameSession compares the persisted id with the snapshot and the response', () => {
     persistSession('token-a', userA)
     expect(isSameSession(7, 7)).toBe(true)
