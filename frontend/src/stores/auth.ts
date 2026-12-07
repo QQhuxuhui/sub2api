@@ -116,6 +116,12 @@ export function shouldClearAuthOnRefreshError(error: unknown, sentUserId: number
   return readPersistedAuthUserId() === sentUserId
 }
 
+function bearerOf(response: unknown): string | null {
+  const headers = (response as { config?: { headers?: Record<string, unknown> } } | null)?.config?.headers
+  const auth = headers?.Authorization ?? headers?.authorization
+  return typeof auth === 'string' && auth.startsWith('Bearer ') ? auth.slice('Bearer '.length) : null
+}
+
 function sessionChangedError(): { status: number; code: string; message: string } {
   return {
     status: 401,
@@ -524,7 +530,13 @@ export const useAuthStore = defineStore('auth', () => {
         throw sessionChangedError()
       }
 
-      if (!establishing && !isSameSession(sentUserId, userData.id)) {
+      // The token the (possibly refreshed and retried) request actually carried; fall back to
+      // the token persisted at send time when the response does not expose its config.
+      const carriedToken = bearerOf(response) ?? sentToken
+      if (!establishing && (localStorage.getItem(AUTH_TOKEN_KEY) !== carriedToken || !isSameSession(sentUserId, userData.id))) {
+        // The persisted token is no longer the one this response was authenticated with
+        // (another tab signed in, possibly before publishing its user): the response cannot be
+        // paired with the stored token. Drop it; the next refresh reads the current session.
         // Stale result for a session that was replaced or logged out: drop it silently
         // (no write, no user-type confirmation).
         return user.value ?? userData

@@ -241,6 +241,39 @@ describe('auth store response ownership (cross-tab account switch)', () => {
     expect(store.userTypeConfirmed).toBe(true)
   })
 
+  it('a late A /auth/me after B wrote its token but not yet its user is dropped (no token pairing)', async () => {
+    persistSession('token-a', userA)
+    const store = useAuthStore()
+    store.checkAuth()
+    await vi.waitFor(() => expect(getCurrentUser).toHaveBeenCalled())
+    const pending = deferred<{ data: unknown; config: unknown }>()
+    getCurrentUser.mockReturnValueOnce(pending.promise)
+    const refreshing = store.refreshUser()
+    // Another tab's OAuth login has written token B, but auth_user is still A.
+    localStorage.setItem('auth_token', 'token-b')
+    pending.resolve({ data: { ...userA, run_mode: 'standard' }, config: { headers: { Authorization: 'Bearer token-a' } } })
+    await refreshing
+
+    expect(store.token).toBe('token-a')
+    expect(localStorage.getItem('auth_token')).toBe('token-b')
+  })
+
+  it('a response retried with a refreshed token is still accepted', async () => {
+    persistSession('token-a', userA)
+    const store = useAuthStore()
+    store.checkAuth()
+    await vi.waitFor(() => expect(getCurrentUser).toHaveBeenCalled())
+    getCurrentUser.mockImplementationOnce(async () => {
+      // The interceptor refreshed the expired token and retried with it.
+      localStorage.setItem('auth_token', 'token-a2')
+      return { data: { ...userA, run_mode: 'standard' }, config: { headers: { Authorization: 'Bearer token-a2' } } }
+    })
+    await store.refreshUser()
+
+    expect(store.userTypeConfirmed).toBe(true)
+    expect(store.token).toBe('token-a2')
+  })
+
   it('isSameSession compares the persisted id with the snapshot and the response', () => {
     persistSession('token-a', userA)
     expect(isSameSession(7, 7)).toBe(true)
