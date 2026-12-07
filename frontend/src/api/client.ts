@@ -266,6 +266,22 @@ apiClient.interceptors.response.use(
         const hasToken = !!localStorage.getItem('auth_token')
         const headers = error.config?.headers as Record<string, unknown> | undefined
         const authHeader = headers?.Authorization ?? headers?.authorization
+
+        // A session without a refresh token cannot rotate its access token, so a different
+        // persisted token means another tab replaced the session after this request was sent:
+        // the 401 belongs to the old session and must not clear or redirect the new one.
+        const failedBearer =
+          typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+            ? authHeader.slice('Bearer '.length)
+            : null
+        const persistedToken = localStorage.getItem('auth_token')
+        if (!isAuthEndpoint && failedBearer && persistedToken && persistedToken !== failedBearer) {
+          return Promise.reject({
+            status: 401,
+            code: 'AUTH_SESSION_CHANGED',
+            message: 'Authentication session changed in another tab.'
+          })
+        }
         const sentAuth =
           typeof authHeader === 'string'
             ? authHeader.trim() !== ''

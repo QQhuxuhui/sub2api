@@ -48,6 +48,22 @@ describe('API client session-expired login redirect', () => {
       localStorage.setItem('auth_user', JSON.stringify({ id: 7 }))
     })
 
+    it('a late 401 from a replaced session (B signed in without a refresh token) keeps B', async () => {
+      setLocation('/external-login', `?nonce=${NONCE}`)
+      // The request was sent with A's token; another tab has since signed in as B.
+      localStorage.setItem('auth_token', 'token-b')
+      localStorage.setItem('auth_user', JSON.stringify({ id: 8 }))
+      apiClient.defaults.adapter = reject401()
+
+      await expect(apiClient.post('/user/external-login/ticket', { nonce: NONCE })).rejects.toMatchObject({
+        status: 401,
+        code: 'AUTH_SESSION_CHANGED',
+      })
+      expect(localStorage.getItem('auth_token')).toBe('token-b')
+      expect(JSON.parse(localStorage.getItem('auth_user') || 'null')).toEqual({ id: 8 })
+      expect(fakeLocation.href).toBe(`/external-login?nonce=${NONCE}`)
+    })
+
     it('rebuilds the redirect from the validated nonce only on /external-login', async () => {
       setLocation('/external-login', `?nonce=${NONCE}&extra=leak&code=secret`)
       apiClient.defaults.adapter = reject401()
