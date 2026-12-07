@@ -333,6 +333,11 @@ func (s *GatewayService) anthropicStickyMagnetTryReturn(ctx context.Context, in 
 // cache, after this request acquired a slot on it, and checks the load of
 // everyone else against the threshold. An unreadable load counts as over.
 func (s *GatewayService) stickyMagnetLoadStillUnderThreshold(ctx context.Context, account *Account, threshold int) bool {
+	// An account without a concurrency limit holds no slots, so its load can
+	// not be measured: it only qualifies when no threshold below 100% is set.
+	if account.Concurrency <= 0 {
+		return threshold >= anthropicStickyMagnetMaxThreshold
+	}
 	factor := account.EffectiveLoadFactor()
 	if factor <= 0 {
 		return true

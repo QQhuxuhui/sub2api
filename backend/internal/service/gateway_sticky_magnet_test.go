@@ -544,3 +544,19 @@ func TestStickyMagnet_FreshLoadAfterSlotBlocksOvershoot(t *testing.T) {
 	scope2.Threshold = 50
 	require.Equal(t, int64(1), f2.selectAccount(t, f2.ctx(scope2), "s", nil).Account.ID)
 }
+
+func TestStickyMagnet_UnlimitedAccountOnlyWithoutThreshold(t *testing.T) {
+	// 不限并发（concurrency=0）的号不登记槽位，负载不可测：阈值低于 100% 时不作为回流目标。
+	f := newMagnetFixture(t, map[string]int64{"s": 3})
+	f.repo.accounts[0].Concurrency = 0
+	f.repo.accounts[1].Concurrency = 0
+	scope := f.scope(AnthropicStickyMagnetModeApply)
+	scope.Threshold = 50
+	require.Equal(t, int64(3), f.selectAccount(t, f.ctx(scope), "s", nil).Account.ID)
+	require.Equal(t, int64(3), f.mem.binding("s"))
+	require.False(t, f.mem.cooldown["s"])
+
+	f2 := newMagnetFixture(t, map[string]int64{"s": 3})
+	f2.repo.accounts[0].Concurrency = 0
+	require.Equal(t, int64(1), f2.selectAccount(t, f2.ctx(f2.scope(AnthropicStickyMagnetModeApply)), "s", nil).Account.ID, "默认阈值 100% 时照常回流")
+}
