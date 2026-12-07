@@ -49,6 +49,10 @@ func RegisterUserRoutes(
 			user.POST("/auth-identities/bind/start", h.User.StartIdentityBinding)
 			user.GET("/api-keys/:id/usage/daily", panelRateLimiter.Heavy(), h.Usage.GetMyAPIKeyDailyUsage)
 			user.GET("/platform-quotas", h.User.GetMyPlatformQuotas)
+			if h.ExternalLogin != nil {
+				// 外部系统登录票据（tom-monitor 企业监控 /sso）；未启用时 handler 返回 404 EXTERNAL_LOGIN_DISABLED。
+				user.POST("/external-login/ticket", h.ExternalLogin.IssueTicket)
+			}
 
 			// 通知邮箱管理
 			notifyEmail := user.Group("/notify-email")

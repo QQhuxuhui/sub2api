@@ -110,6 +110,7 @@ type Config struct {
 	BatchImage              BatchImageConfig              `mapstructure:"batch_image"`
 	ImageStorage            ImageStorageConfig            `mapstructure:"image_storage"`
 	Plugins                 PluginConfig                  `mapstructure:"plugins"`
+	ExternalLogin           ExternalLoginConfig           `mapstructure:"external_login"`
 
 	// Enforce only API-key spending windows in simple mode.
 	SimpleModeKeyRateLimitEnabled bool `mapstructure:"simple_mode_key_rate_limit_enabled" yaml:"simple_mode_key_rate_limit_enabled"`
@@ -166,6 +167,53 @@ func (c *MCPConfig) Validate() error {
 	}
 	c.PublicURL = u.String()
 	return nil
+}
+
+// ExternalLoginConfig 配置外部系统登录票据（如 tom-monitor 企业监控 /sso）。
+// Secret 与 ReturnURL 均为空表示禁用；只填其一视为配置错误。
+type ExternalLoginConfig struct {
+	// Secret 是与外部系统共享的 HMAC 密钥，只从环境变量 EXTERNAL_LOGIN_SECRET 读取
+	// （原始字节，不 trim），不经 viper、不读 YAML，也不写入任何设置。
+	Secret string `mapstructure:"-" yaml:"-"`
+	// ReturnURL 是外部系统的票据接收地址：必须是 https 绝对 URL、路径为 /sso、
+	// 不含用户信息/查询串/片段。
+	ReturnURL string `mapstructure:"return_url"`
+}
+
+// externalLoginMinSecretBytes 是外部登录共享密钥的最小字节数。
+const externalLoginMinSecretBytes = 32
+
+// Validate 校验外部登录配置；错误信息不包含密钥。
+func (c *ExternalLoginConfig) Validate() error {
+	c.ReturnURL = strings.TrimSpace(c.ReturnURL)
+	if c.Secret == "" && c.ReturnURL == "" {
+		return nil
+	}
+	if c.Secret == "" || c.ReturnURL == "" {
+		return fmt.Errorf("external_login: EXTERNAL_LOGIN_SECRET and external_login.return_url must be both set or both empty")
+	}
+	if len(c.Secret) < externalLoginMinSecretBytes {
+		return fmt.Errorf("external_login: EXTERNAL_LOGIN_SECRET must be at least %d bytes", externalLoginMinSecretBytes)
+	}
+	u, err := url.Parse(c.ReturnURL)
+	if err != nil {
+		return fmt.Errorf("external_login.return_url invalid: %w", err)
+	}
+	if !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.Hostname() == "" || u.Opaque != "" {
+		return fmt.Errorf("external_login.return_url must be an absolute https URL")
+	}
+	if u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(c.ReturnURL, "#") {
+		return fmt.Errorf("external_login.return_url must not include userinfo, query, or fragment")
+	}
+	if u.Path != "/sso" || u.EscapedPath() != "/sso" {
+		return fmt.Errorf("external_login.return_url must have the exact path /sso")
+	}
+	return nil
+}
+
+// ExternalLoginEnabled 报告是否启用外部系统登录票据签发（密钥与返回地址均已配置）。
+func (c *Config) ExternalLoginEnabled() bool {
+	return c != nil && c.ExternalLogin.Secret != "" && strings.TrimSpace(c.ExternalLogin.ReturnURL) != ""
 }
 
 // PluginConfig 控制管理员手动上传的本地进程插件。
@@ -1961,6 +2009,8 @@ func load(allowMissingJWTSecret bool) (*Config, error) {
 	if err := viper.Unmarshal(&cfg); err != nil {
 		return nil, fmt.Errorf("unmarshal config error: %w", err)
 	}
+	// 外部登录密钥只认环境变量（原始字节，不 trim），config.yaml 中的 external_login.secret 不生效。
+	cfg.ExternalLogin.Secret = os.Getenv("EXTERNAL_LOGIN_SECRET")
 	if trustedProxiesEnvConfigured {
 		cfg.Server.TrustedProxies = normalizeStringSlice(strings.Split(trustedProxiesEnv, ","))
 	}
@@ -2188,6 +2238,10 @@ func setDefaults() {
 	viper.SetDefault("cors.allowed_origins", []string{})
 	viper.SetDefault("cors.allow_credentials", true)
 	viper.SetDefault("mcp.public_url", "")
+
+	// 外部系统登录票据：返回地址可经 EXTERNAL_LOGIN_RETURN_URL 或 YAML 配置；
+	// 密钥只经 EXTERNAL_LOGIN_SECRET 环境变量读取（见 load），这里不注册。
+	viper.SetDefault("external_login.return_url", "")
 
 	// WebAuthn / Passkeys are opt-in because every deployment must explicitly
 	// declare its relying-party domain and trusted browser origins.
@@ -2977,6 +3031,9 @@ func (c *Config) Validate() error {
 	}
 
 	if err := c.MCP.Validate(); err != nil {
+		return err
+	}
+	if err := c.ExternalLogin.Validate(); err != nil {
 		return err
 	}
 	if strings.TrimSpace(c.Server.FrontendURL) != "" {

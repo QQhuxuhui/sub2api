@@ -14,6 +14,11 @@ import {
 } from './adminUIRequest'
 import { refreshAuthTokens } from './tokenRefresh'
 import { getAPIBaseURL } from './url'
+import {
+  EXTERNAL_LOGIN_PATH,
+  buildExternalLoginLoginRedirect,
+  readExternalLoginNonce,
+} from '@/utils/safeRedirect'
 export { buildApiUrl, buildGatewayUrl } from './url'
 
 // ==================== Axios Instance Configuration ====================
@@ -77,6 +82,26 @@ apiClient.interceptors.request.use(
 )
 
 // ==================== Response Interceptor ====================
+
+// Login target used when the session expires. Only the external-login ticket page keeps its
+// place: the redirect is rebuilt from the validated nonce alone (no other query params are
+// copied), so tokens such as password-reset or OAuth codes on other pages never reach the
+// login URL.
+export function sessionExpiredLoginTarget(): string {
+  try {
+    if (window.location.pathname === EXTERNAL_LOGIN_PATH) {
+      const params = new URLSearchParams(window.location.search)
+      const values = params.getAll('nonce')
+      const nonce = values.length === 1 ? readExternalLoginNonce(values[0]) : null
+      if (nonce) {
+        return buildExternalLoginLoginRedirect(nonce)
+      }
+    }
+  } catch {
+    // fall through to the plain login page
+  }
+  return '/login'
+}
 
 // Retry-After 只接受整数秒；跨域部署未暴露该头或为 HTTP-date 形式时返回 undefined。
 const parseRetryAfterSeconds = (headers: unknown): number | undefined => {
@@ -226,7 +251,7 @@ apiClient.interceptors.response.use(
             sessionStorage.setItem('auth_expired', '1')
 
             if (!window.location.pathname.includes('/login')) {
-              window.location.href = '/login'
+              window.location.href = sessionExpiredLoginTarget()
             }
 
             return Promise.reject({
@@ -257,7 +282,7 @@ apiClient.interceptors.response.use(
         }
         // Only redirect if not already on login page
         if (!window.location.pathname.includes('/login')) {
-          window.location.href = '/login'
+          window.location.href = sessionExpiredLoginTarget()
         }
       }
 

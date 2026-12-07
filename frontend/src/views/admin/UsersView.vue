@@ -35,6 +35,19 @@
               />
             </div>
 
+            <!-- User Type Filter (visible when enabled) -->
+            <div v-if="visibleFilters.has('userType')" class="w-full sm:w-32">
+              <Select
+                v-model="filters.userType"
+                :options="[
+                  { value: '', label: t('admin.users.userType.all') },
+                  { value: 'normal', label: t('admin.users.userType.normal') },
+                  { value: 'enterprise', label: t('admin.users.userType.enterprise') }
+                ]"
+                @change="applyFilter"
+              />
+            </div>
+
             <!-- Status Filter (visible when enabled) -->
             <div v-if="visibleFilters.has('status')" class="w-full sm:w-32">
               <Select
@@ -303,8 +316,17 @@
             </div>
           </template>
 
-          <template #cell-username="{ value }">
-            <span class="text-sm text-gray-700 dark:text-gray-300">{{ value || '-' }}</span>
+          <template #cell-username="{ value, row }">
+            <div class="flex items-center gap-1.5">
+              <span class="text-sm text-gray-700 dark:text-gray-300">{{ value || '-' }}</span>
+              <span
+                v-if="row.user_type === 'enterprise'"
+                class="badge badge-primary whitespace-nowrap"
+                data-test="user-type-enterprise-tag"
+              >
+                {{ t('admin.users.userType.enterpriseTag') }}
+              </span>
+            </div>
           </template>
 
           <template #cell-notes="{ value }">
@@ -817,7 +839,7 @@ import Icon from '@/components/icons/Icon.vue'
 
 const { t } = useI18n()
 import { adminAPI } from '@/api/admin'
-import type { AdminUser, AdminGroup, UserAttributeDefinition } from '@/types'
+import type { AdminUser, AdminGroup, UserAttributeDefinition, UserType } from '@/types'
 import type { BatchUserUsageStats } from '@/api/admin/dashboard'
 import type { PlatformQuotaItem } from '@/api/admin/users'
 import type { Column } from '@/components/common/types'
@@ -1144,6 +1166,7 @@ const apiKeyGroupFilterOptions = computed(() =>
 // Filter values (role, status, and custom attributes)
 const filters = reactive({
   role: '',
+  userType: '' as '' | UserType,
   status: '',
   group: '',  // group name for fuzzy match, '' = all
   apiKeyGroup: null as number | null  // group id bound to the user's API keys, null = all
@@ -1174,6 +1197,7 @@ const filterableAttributes = computed(() =>
 // Built-in filter definitions
 const builtInFilters = computed(() => [
   { key: 'role', name: t('admin.users.columns.role'), type: 'select' as const },
+  { key: 'userType', name: t('admin.users.userType.label'), type: 'select' as const },
   { key: 'status', name: t('admin.users.columns.status'), type: 'select' as const },
   { key: 'group', name: t('admin.users.authorizedGroupFilter'), type: 'select' as const },
   { key: 'apiKeyGroup', name: t('admin.users.apiKeyGroupFilter'), type: 'select' as const }
@@ -1193,6 +1217,7 @@ const loadSavedFilters = () => {
     if (savedValues) {
       const parsed = JSON.parse(savedValues)
       if (parsed.role) filters.role = parsed.role
+      if (parsed.userType === 'normal' || parsed.userType === 'enterprise') filters.userType = parsed.userType
       if (parsed.status) filters.status = parsed.status
       if (parsed.group) filters.group = parsed.group
       if (typeof parsed.apiKeyGroup === 'number') filters.apiKeyGroup = parsed.apiKeyGroup
@@ -1213,6 +1238,7 @@ const saveFiltersToStorage = () => {
     // Save filter values
     const values = {
       role: filters.role,
+      userType: filters.userType,
       status: filters.status,
       group: filters.group,
       apiKeyGroup: filters.apiKeyGroup,
@@ -1627,6 +1653,7 @@ const loadUsers = async () => {
       pagination.page_size,
       {
         role: filters.role as any,
+        user_type: filters.userType || undefined,
         status: filters.status as any,
         search: searchQuery.value || undefined,
         group_name: filters.group || undefined,
@@ -1719,6 +1746,7 @@ const toggleBuiltInFilter = (key: string) => {
   if (visibleFilters.has(key)) {
     visibleFilters.delete(key)
     if (key === 'role') filters.role = ''
+    if (key === 'userType') filters.userType = ''
     if (key === 'status') filters.status = ''
     if (key === 'group') filters.group = ''
     if (key === 'apiKeyGroup') filters.apiKeyGroup = null

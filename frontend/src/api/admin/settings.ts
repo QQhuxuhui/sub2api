@@ -8,6 +8,7 @@ import { listPlatformIds } from "@/constants/platformCatalog";
 import type {
   AccountPlatform,
   CustomEndpoint,
+  CustomExternalLink,
   CustomMenuItem,
   LoginAgreementDocument,
   NotifyEmailEntry,
@@ -496,6 +497,8 @@ export interface SystemSettings {
   table_page_size_options: number[];
   backend_mode_enabled: boolean;
   custom_menu_items: CustomMenuItem[];
+  // 旧后端不返回该字段（读取方需按缺省为空数组处理）
+  custom_external_links: CustomExternalLink[];
   custom_endpoints: CustomEndpoint[];
   // SMTP settings
   smtp_host: string;
@@ -851,6 +854,7 @@ export interface UpdateSettingsRequest {
   table_page_size_options?: number[];
   backend_mode_enabled?: boolean;
   custom_menu_items?: CustomMenuItem[];
+  custom_external_links?: CustomExternalLink[];
   custom_endpoints?: CustomEndpoint[];
   smtp_host?: string;
   smtp_port?: number;

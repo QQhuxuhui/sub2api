@@ -17,6 +17,20 @@ type CustomMenuItem struct {
 	Visibility     string `json:"visibility"` // "user" or "admin"
 	SortOrder      int    `json:"sort_order"`
 	HideOpenButton bool   `json:"hide_open_button,omitempty"`
+	// UserTypes 限定可见的用户类型；空 = 不限，元素 ⊆ {normal, enterprise}。
+	UserTypes []string `json:"user_types,omitempty"`
+}
+
+// CustomExternalLink 是管理员配置的外部链接：新标签打开、不附带登录令牌、可按用户类型可见。
+// 与 CustomMenuItem 分键存储（custom_external_links），旧版本前后端不识别该键。
+type CustomExternalLink struct {
+	ID         string   `json:"id"`
+	Label      string   `json:"label"`
+	IconSVG    string   `json:"icon_svg"`
+	URL        string   `json:"url"`        // 绝对 http(s) URL，原样作为 href
+	Visibility string   `json:"visibility"` // "user" | "admin"
+	UserTypes  []string `json:"user_types,omitempty"`
+	SortOrder  int      `json:"sort_order"`
 }
 
 // CustomEndpoint represents an admin-configured API endpoint for quick copy.
@@ -149,23 +163,24 @@ type SystemSettings struct {
 	GoogleOAuthRedirectURL            string `json:"google_oauth_redirect_url"`
 	GoogleOAuthFrontendRedirectURL    string `json:"google_oauth_frontend_redirect_url"`
 
-	SiteName                    string           `json:"site_name"`
-	SiteLogo                    string           `json:"site_logo"`
-	SiteSubtitle                string           `json:"site_subtitle"`
-	APIBaseURL                  string           `json:"api_base_url"`
-	ContactInfo                 string           `json:"contact_info"`
-	DocURL                      string           `json:"doc_url"`
-	TelegramURL                 string           `json:"telegram_url"`
-	QQGroupURL                  string           `json:"qq_group_url"`
-	HomeContent                 string           `json:"home_content"`
-	CompactHomeEnabled          bool             `json:"compact_home_enabled"`
-	HideCcsImportButton         bool             `json:"hide_ccs_import_button"`
-	PurchaseSubscriptionEnabled bool             `json:"purchase_subscription_enabled"`
-	PurchaseSubscriptionURL     string           `json:"purchase_subscription_url"`
-	TableDefaultPageSize        int              `json:"table_default_page_size"`
-	TablePageSizeOptions        []int            `json:"table_page_size_options"`
-	CustomMenuItems             []CustomMenuItem `json:"custom_menu_items"`
-	CustomEndpoints             []CustomEndpoint `json:"custom_endpoints"`
+	SiteName                    string               `json:"site_name"`
+	SiteLogo                    string               `json:"site_logo"`
+	SiteSubtitle                string               `json:"site_subtitle"`
+	APIBaseURL                  string               `json:"api_base_url"`
+	ContactInfo                 string               `json:"contact_info"`
+	DocURL                      string               `json:"doc_url"`
+	TelegramURL                 string               `json:"telegram_url"`
+	QQGroupURL                  string               `json:"qq_group_url"`
+	HomeContent                 string               `json:"home_content"`
+	CompactHomeEnabled          bool                 `json:"compact_home_enabled"`
+	HideCcsImportButton         bool                 `json:"hide_ccs_import_button"`
+	PurchaseSubscriptionEnabled bool                 `json:"purchase_subscription_enabled"`
+	PurchaseSubscriptionURL     string               `json:"purchase_subscription_url"`
+	TableDefaultPageSize        int                  `json:"table_default_page_size"`
+	TablePageSizeOptions        []int                `json:"table_page_size_options"`
+	CustomMenuItems             []CustomMenuItem     `json:"custom_menu_items"`
+	CustomEndpoints             []CustomEndpoint     `json:"custom_endpoints"`
+	CustomExternalLinks         []CustomExternalLink `json:"custom_external_links"`
 
 	DefaultConcurrency           int                          `json:"default_concurrency"`
 	DefaultBalance               float64                      `json:"default_balance"`
@@ -407,6 +422,7 @@ type PublicSettings struct {
 	TablePageSizeOptions                []int                    `json:"table_page_size_options"`
 	CustomMenuItems                     []CustomMenuItem         `json:"custom_menu_items"`
 	CustomEndpoints                     []CustomEndpoint         `json:"custom_endpoints"`
+	CustomExternalLinks                 []CustomExternalLink     `json:"custom_external_links"`
 	DingTalkOAuthEnabled                bool                     `json:"dingtalk_oauth_enabled"`
 	LinuxDoOAuthEnabled                 bool                     `json:"linuxdo_oauth_enabled"`
 	WeChatOAuthEnabled                  bool                     `json:"wechat_oauth_enabled"`
@@ -622,6 +638,32 @@ func ParseCustomMenuItems(raw string) []CustomMenuItem {
 func ParseUserVisibleMenuItems(raw string) []CustomMenuItem {
 	items := ParseCustomMenuItems(raw)
 	filtered := make([]CustomMenuItem, 0, len(items))
+	for _, item := range items {
+		if item.Visibility != "admin" {
+			filtered = append(filtered, item)
+		}
+	}
+	return filtered
+}
+
+// ParseCustomExternalLinks parses a JSON string into a slice of CustomExternalLink.
+// Returns empty slice on empty/invalid input.
+func ParseCustomExternalLinks(raw string) []CustomExternalLink {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "[]" {
+		return []CustomExternalLink{}
+	}
+	var items []CustomExternalLink
+	if err := json.Unmarshal([]byte(raw), &items); err != nil {
+		return []CustomExternalLink{}
+	}
+	return items
+}
+
+// ParseUserVisibleExternalLinks parses external links and filters out admin-only entries.
+func ParseUserVisibleExternalLinks(raw string) []CustomExternalLink {
+	items := ParseCustomExternalLinks(raw)
+	filtered := make([]CustomExternalLink, 0, len(items))
 	for _, item := range items {
 		if item.Visibility != "admin" {
 			filtered = append(filtered, item)

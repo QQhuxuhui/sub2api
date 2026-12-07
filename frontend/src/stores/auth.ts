@@ -74,6 +74,48 @@ function clearPendingAuthSessionStorage(): void {
   localStorage.removeItem(PENDING_AUTH_SESSION_KEY)
 }
 
+/**
+ * Reads the id of the currently persisted session user (localStorage `auth_user`).
+ * Other tabs only change localStorage, never this tab's memory, so ownership checks
+ * must read it fresh.
+ */
+export function readPersistedAuthUserId(): number | null {
+  try {
+    const raw = localStorage.getItem(AUTH_USER_KEY)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as { id?: unknown } | null
+    return typeof parsed?.id === 'number' ? parsed.id : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * True when a `/auth/me` result still belongs to the persisted session: the persisted
+ * user exists, has not changed since the request was sent, and matches the response.
+ */
+export function isSameSession(sentUserId: number | null, responseUserId?: number): boolean {
+  if (sentUserId === null) return false
+  const currentUserId = readPersistedAuthUserId()
+  if (currentUserId === null || currentUserId !== sentUserId) return false
+  if (responseUserId !== undefined && responseUserId !== sentUserId) return false
+  return true
+}
+
+/**
+ * Whether a failed `/auth/me` (401) may clear the shared session.
+ * - AUTH_SESSION_CHANGED (another tab switched account during refresh): never.
+ * - Otherwise only when the interceptor already removed the persisted token, or the
+ *   persisted user is still the one the request was sent for.
+ */
+export function shouldClearAuthOnRefreshError(error: unknown, sentUserId: number | null): boolean {
+  const err = error as { status?: number; code?: unknown } | null
+  if (err?.status !== 401) return false
+  if (err.code === 'AUTH_SESSION_CHANGED') return false
+  if (!localStorage.getItem(AUTH_TOKEN_KEY)) return true
+  return readPersistedAuthUserId() === sentUserId
+}
+
 export const useAuthStore = defineStore('auth', () => {
   // ==================== State ====================
 
@@ -83,6 +125,9 @@ export const useAuthStore = defineStore('auth', () => {
   const tokenExpiresAt = ref<number | null>(null) // 过期时间戳（毫秒）
   const runMode = ref<'standard' | 'simple'>('standard')
   const pendingAuthSession = ref<PendingAuthSessionSummary | null>(null)
+  // True only once this page load has confirmed the user (and thus user_type) via a login
+  // response or a successful `/auth/me`. A user restored from localStorage alone is unconfirmed.
+  const userTypeConfirmed = ref(false)
   let refreshIntervalId: ReturnType<typeof setInterval> | null = null
   let tokenRefreshTimeoutId: ReturnType<typeof setTimeout> | null = null
 
@@ -312,6 +357,7 @@ export const useAuthStore = defineStore('auth', () => {
     }
     const { run_mode: _run_mode, ...userData } = response.user
     user.value = userData
+    userTypeConfirmed.value = true
 
     // Persist to localStorage
     localStorage.setItem(AUTH_TOKEN_KEY, response.access_token)
@@ -361,6 +407,7 @@ export const useAuthStore = defineStore('auth', () => {
     stopTokenRefresh()
     token.value = null
     user.value = null
+    userTypeConfirmed.value = false
 
     token.value = newToken
     localStorage.setItem(AUTH_TOKEN_KEY, newToken)
@@ -377,7 +424,9 @@ export const useAuthStore = defineStore('auth', () => {
     }
 
     try {
-      const userData = await refreshUser()
+      // Establishing a brand-new session: the response defines the session owner, so it is
+      // applied unconditionally (pre-existing behavior) rather than ownership-checked.
+      const userData = await fetchCurrentUser(true)
       startAutoRefresh()
 
       // Start proactive token refresh if we have refresh token and expiry info
@@ -433,29 +482,60 @@ export const useAuthStore = defineStore('auth', () => {
    * @throws Error if not authenticated or request fails
    */
   async function refreshUser(): Promise<User> {
+    return fetchCurrentUser(false)
+  }
+
+  /**
+   * @param establishing - true only for setToken(): the response defines a new session.
+   *   Otherwise the result is applied only if it still belongs to the persisted session
+   *   (another tab may have switched accounts while the request was in flight).
+   */
+  async function fetchCurrentUser(establishing: boolean): Promise<User> {
     if (!token.value) {
       throw new Error('Not authenticated')
     }
 
+    // Snapshot the persisted session owner before sending.
+    const sentUserId = readPersistedAuthUserId()
+
     try {
       const response = await authAPI.getCurrentUser()
-      if (response.data.run_mode) {
-        runMode.value = response.data.run_mode
+      const { run_mode: responseRunMode, ...userData } = response.data
+
+      if (!establishing && !isSameSession(sentUserId, userData.id)) {
+        // Stale result for a session that was replaced or logged out: drop it silently
+        // (no write, no user-type confirmation).
+        return user.value ?? userData
       }
-      const { run_mode: _run_mode, ...userData } = response.data
+
+      if (responseRunMode) {
+        runMode.value = responseRunMode
+      }
       user.value = userData
+      userTypeConfirmed.value = true
 
       // Update localStorage
       localStorage.setItem(AUTH_USER_KEY, JSON.stringify(userData))
 
       return userData
     } catch (error) {
-      // If refresh fails with 401, clear auth state
-      if ((error as { status?: number }).status === 401) {
+      const status = (error as { status?: number }).status
+      const shouldClear = establishing
+        ? status === 401
+        : shouldClearAuthOnRefreshError(error, sentUserId)
+      if (shouldClear) {
         clearAuth({ preservePendingAuthSession: pendingAuthSession.value !== null })
       }
       throw error
     }
+  }
+
+  /**
+   * Clears the local session without calling the logout API (used when the server has
+   * already rejected the session, e.g. a final 401 on the external-login page).
+   */
+  function clearSession(): void {
+    clearAuth()
   }
 
   /**
@@ -472,6 +552,7 @@ export const useAuthStore = defineStore('auth', () => {
     refreshTokenValue.value = null
     tokenExpiresAt.value = null
     user.value = null
+    userTypeConfirmed.value = false
     localStorage.removeItem(AUTH_TOKEN_KEY)
     localStorage.removeItem(AUTH_USER_KEY)
     localStorage.removeItem(REFRESH_TOKEN_KEY)
@@ -494,6 +575,7 @@ export const useAuthStore = defineStore('auth', () => {
     token,
     runMode: readonly(runMode),
     pendingAuthSession: readonly(pendingAuthSession),
+    userTypeConfirmed: readonly(userTypeConfirmed),
 
     // Computed
     isAuthenticated,
@@ -510,6 +592,7 @@ export const useAuthStore = defineStore('auth', () => {
     logout,
     checkAuth,
     refreshUser,
+    clearSession,
     setPendingAuthSession,
     clearPendingAuthSession
   }

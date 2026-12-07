@@ -530,6 +530,14 @@ export default {
       searchUsers: 'Search by email, username, notes, or API key',
       roleFilter: 'Role Filter',
       allRoles: 'All Roles',
+      userType: {
+        label: 'User Type',
+        all: 'All Types',
+        normal: 'Regular',
+        enterprise: 'Enterprise',
+        enterpriseTag: 'Enterprise',
+        hint: 'Enterprise users can see menu items and external links limited to the enterprise type.'
+      },
       allStatus: 'All Status',
       allGroups: 'All Groups',
       searchGroups: 'Search groups...',

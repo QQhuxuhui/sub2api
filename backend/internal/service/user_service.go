@@ -69,6 +69,8 @@ type UserListFilters struct {
 	Role      string // User role filter
 	Search    string // Search in email, username
 	GroupName string // Filter by allowed group name (fuzzy match)
+	// UserType 精确匹配用户类型（normal/enterprise），空 = 不筛选。
+	UserType string
 	// APIKeyGroupID filters users who own at least one non-soft-deleted API key
 	// bound to this group (api_keys.group_id). 0 = no filter. Covers all three
 	// group types since it matches the key's group directly, not allowed_groups.
@@ -117,6 +119,8 @@ type UserUpdateFields struct {
 	RequestTimeoutSeconds bool
 	// RestrictPublicGroups 覆盖 restrict_public_groups 列。
 	RestrictPublicGroups bool
+	// UserType 覆盖 user_type 列。
+	UserType bool
 }
 
 // BalanceChange 记录一次余额变更前后的值。

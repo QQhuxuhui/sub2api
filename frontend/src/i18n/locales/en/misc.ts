@@ -87,6 +87,18 @@ export default {
     copyCodeFailed: 'Failed'
   },
 
+  // External system login ticket page (/external-login)
+  externalLogin: {
+    title: 'Redirecting to Enterprise Monitor',
+    redirecting: 'Verifying your session and redirecting, please wait...',
+    invalidNonce: 'Invalid redirect credential. Please start again from the Enterprise Monitor login page.',
+    disabled: 'Enterprise Monitor redirect is not enabled yet.',
+    accountChanged: 'The signed-in account has changed. Please start again from the Enterprise Monitor login page.',
+    failed: 'Redirect failed. Please try again later.',
+    retry: 'Retry',
+    backToDashboard: 'Back to Dashboard'
+  },
+
   // Announcements Page
   announcements: {
     title: 'Announcements',

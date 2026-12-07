@@ -63,6 +63,8 @@ export interface UserProfileSourceContext {
   provider_label?: string | null
 }
 
+export type UserType = 'normal' | 'enterprise'
+
 export interface User {
   id: number
   username: string
@@ -85,6 +87,7 @@ export interface User {
   oidc_bound?: boolean
   wechat_bound?: boolean
   role: 'admin' | 'user' // User role for authorization
+  user_type?: UserType // Generic user type (normal / enterprise); older backends omit it
   balance: number // User balance for API usage
   frozen_balance?: number // Balance currently held by async batch jobs
   concurrency: number // Allowed concurrent requests
@@ -194,6 +197,19 @@ export interface CustomMenuItem {
   page_slug?: string
   hide_open_button?: boolean
   visibility: 'user' | 'admin'
+  // 可见用户类型；空/缺省 = 不限
+  user_types?: UserType[]
+  sort_order: number
+}
+
+// 外部链接：新标签打开，href 为配置 URL 原样，不附带任何登录令牌
+export interface CustomExternalLink {
+  id: string
+  label: string
+  icon_svg: string
+  url: string
+  visibility: 'user' | 'admin'
+  user_types?: UserType[]
   sort_order: number
 }
 
@@ -249,6 +265,7 @@ export interface PublicSettings {
   table_default_page_size: number
   table_page_size_options: number[]
   custom_menu_items: CustomMenuItem[]
+  custom_external_links?: CustomExternalLink[]
   custom_endpoints: CustomEndpoint[]
   linuxdo_oauth_enabled: boolean
   dingtalk_oauth_enabled?: boolean
@@ -2191,6 +2208,7 @@ export interface UpdateUserRequest {
   username?: string
   notes?: string
   role?: 'admin' | 'user'
+  user_type?: UserType
   balance?: number
   concurrency?: number
   rpm_limit?: number

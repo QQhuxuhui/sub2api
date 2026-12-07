@@ -76,6 +76,22 @@
                 </router-link>
               </div>
             </template>
+            <!-- External link: new tab, configured URL as-is, never carries the login token -->
+            <a
+              v-else-if="item.href"
+              :href="item.href"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="sidebar-link mb-1"
+              :class="{ 'sidebar-link-collapsed': sidebarCollapsed }"
+              :title="sidebarCollapsed ? item.label : undefined"
+              data-testid="sidebar-external-link"
+              @click="handleMenuItemClick(item.path)"
+            >
+              <span v-if="item.iconSvg" class="h-5 w-5 flex-shrink-0 sidebar-svg-icon" v-html="sanitizeSvg(item.iconSvg)"></span>
+              <ExternalLinkIcon v-else class="h-5 w-5 flex-shrink-0" />
+              <span class="sidebar-label" :class="{ 'sidebar-label-collapsed': sidebarCollapsed }" :aria-hidden="sidebarCollapsed ? 'true' : 'false'">{{ item.label }}</span>
+            </a>
             <!-- Normal item (no children) -->
             <router-link
               v-else
@@ -109,40 +125,72 @@
             </span>
           </div>
 
-          <router-link
-            v-for="item in personalNavItems"
-            :key="item.path"
-            :to="item.path"
-            class="sidebar-link mb-1"
-            :class="{ 'sidebar-link-active': isActive(item.path), 'sidebar-link-collapsed': sidebarCollapsed }"
-            :title="sidebarCollapsed ? item.label : undefined"
-            :data-tour="item.path === '/keys' ? 'sidebar-my-keys' : undefined"
-            @click="handleMenuItemClick(item.path)"
-          >
-            <span v-if="item.iconSvg" class="h-5 w-5 flex-shrink-0 sidebar-svg-icon" v-html="sanitizeSvg(item.iconSvg)"></span>
-            <component v-else :is="item.icon" class="h-5 w-5 flex-shrink-0" />
-            <span class="sidebar-label" :class="{ 'sidebar-label-collapsed': sidebarCollapsed }" :aria-hidden="sidebarCollapsed ? 'true' : 'false'">{{ item.label }}</span>
-          </router-link>
+          <template v-for="item in personalNavItems" :key="item.path">
+            <a
+              v-if="item.href"
+              :href="item.href"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="sidebar-link mb-1"
+              :class="{ 'sidebar-link-collapsed': sidebarCollapsed }"
+              :title="sidebarCollapsed ? item.label : undefined"
+              data-testid="sidebar-external-link"
+              @click="handleMenuItemClick(item.path)"
+            >
+              <span v-if="item.iconSvg" class="h-5 w-5 flex-shrink-0 sidebar-svg-icon" v-html="sanitizeSvg(item.iconSvg)"></span>
+              <ExternalLinkIcon v-else class="h-5 w-5 flex-shrink-0" />
+              <span class="sidebar-label" :class="{ 'sidebar-label-collapsed': sidebarCollapsed }" :aria-hidden="sidebarCollapsed ? 'true' : 'false'">{{ item.label }}</span>
+            </a>
+            <router-link
+              v-else
+              :to="item.path"
+              class="sidebar-link mb-1"
+              :class="{ 'sidebar-link-active': isActive(item.path), 'sidebar-link-collapsed': sidebarCollapsed }"
+              :title="sidebarCollapsed ? item.label : undefined"
+              :data-tour="item.path === '/keys' ? 'sidebar-my-keys' : undefined"
+              @click="handleMenuItemClick(item.path)"
+            >
+              <span v-if="item.iconSvg" class="h-5 w-5 flex-shrink-0 sidebar-svg-icon" v-html="sanitizeSvg(item.iconSvg)"></span>
+              <component v-else :is="item.icon" class="h-5 w-5 flex-shrink-0" />
+              <span class="sidebar-label" :class="{ 'sidebar-label-collapsed': sidebarCollapsed }" :aria-hidden="sidebarCollapsed ? 'true' : 'false'">{{ item.label }}</span>
+            </router-link>
+          </template>
         </div>
       </template>
 
       <!-- Regular User View -->
       <template v-else-if="!appStore.backendModeEnabled">
         <div class="sidebar-section">
-          <router-link
-            v-for="item in userNavItems"
-            :key="item.path"
-            :to="item.path"
-            class="sidebar-link mb-1"
-            :class="{ 'sidebar-link-active': isActive(item.path), 'sidebar-link-collapsed': sidebarCollapsed }"
-            :title="sidebarCollapsed ? item.label : undefined"
-            :data-tour="item.path === '/keys' ? 'sidebar-my-keys' : undefined"
-            @click="handleMenuItemClick(item.path)"
-          >
-            <span v-if="item.iconSvg" class="h-5 w-5 flex-shrink-0 sidebar-svg-icon" v-html="sanitizeSvg(item.iconSvg)"></span>
-            <component v-else :is="item.icon" class="h-5 w-5 flex-shrink-0" />
-            <span class="sidebar-label" :class="{ 'sidebar-label-collapsed': sidebarCollapsed }" :aria-hidden="sidebarCollapsed ? 'true' : 'false'">{{ item.label }}</span>
-          </router-link>
+          <template v-for="item in userNavItems" :key="item.path">
+            <a
+              v-if="item.href"
+              :href="item.href"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="sidebar-link mb-1"
+              :class="{ 'sidebar-link-collapsed': sidebarCollapsed }"
+              :title="sidebarCollapsed ? item.label : undefined"
+              data-testid="sidebar-external-link"
+              @click="handleMenuItemClick(item.path)"
+            >
+              <span v-if="item.iconSvg" class="h-5 w-5 flex-shrink-0 sidebar-svg-icon" v-html="sanitizeSvg(item.iconSvg)"></span>
+              <ExternalLinkIcon v-else class="h-5 w-5 flex-shrink-0" />
+              <span class="sidebar-label" :class="{ 'sidebar-label-collapsed': sidebarCollapsed }" :aria-hidden="sidebarCollapsed ? 'true' : 'false'">{{ item.label }}</span>
+            </a>
+            <router-link
+              v-else
+              :to="item.path"
+              class="sidebar-link mb-1"
+              :class="{ 'sidebar-link-active': isActive(item.path), 'sidebar-link-collapsed': sidebarCollapsed }"
+              :title="sidebarCollapsed ? item.label : undefined"
+              :data-tour="item.path === '/keys' ? 'sidebar-my-keys' : undefined"
+              @click="handleMenuItemClick(item.path)"
+            >
+              <span v-if="item.iconSvg" class="h-5 w-5 flex-shrink-0 sidebar-svg-icon" v-html="sanitizeSvg(item.iconSvg)"></span>
+              <component v-else :is="item.icon" class="h-5 w-5 flex-shrink-0" />
+              <span class="sidebar-label" :class="{ 'sidebar-label-collapsed': sidebarCollapsed }" :aria-hidden="sidebarCollapsed ? 'true' : 'false'">{{ item.label }}</span>
+            </router-link>
+          </template>
         </div>
       </template>
     </nav>
@@ -199,12 +247,18 @@ import { sanitizeUrl } from '@/utils/url'
 import { FeatureFlags, makeSidebarFlag } from '@/utils/featureFlags'
 import { resolveSiteBillingMode } from '@/utils/siteBillingMode'
 import { useBatchImageAccess } from '@/composables/useBatchImageAccess'
+import type { CustomExternalLink } from '@/types'
 
 interface NavItem {
   path: string
   label: string
   icon: unknown
   iconSvg?: string
+  /**
+   * External link: rendered as <a target="_blank" rel="noopener noreferrer"> with this exact
+   * href (configured URL as-is, no token or parameters appended). `path` is only a stable key.
+   */
+  href?: string
   hideInSimpleMode?: boolean
   children?: NavItem[]
   /**
@@ -473,6 +527,21 @@ const GlobeIcon = {
           'stroke-linecap': 'round',
           'stroke-linejoin': 'round',
           d: 'M12 21a9.004 9.004 0 008.716-6.747M12 21a9.004 9.004 0 01-8.716-6.747M12 21c2.485 0 4.5-4.03 4.5-9S14.485 3 12 3m0 18c-2.485 0-4.5-4.03-4.5-9S9.515 3 12 3m0 0a8.997 8.997 0 017.843 4.582M12 3a8.997 8.997 0 00-7.843 4.582m15.686 0A11.953 11.953 0 0112 10.5c-2.998 0-5.74-1.1-7.843-2.918m15.686 0A8.959 8.959 0 0121 12c0 .778-.099 1.533-.284 2.253m0 0A17.919 17.919 0 0112 16.5c-3.162 0-6.133-.815-8.716-2.247m0 0A9.015 9.015 0 013 12c0-1.605.42-3.113 1.157-4.418'
+        })
+      ]
+    )
+}
+
+const ExternalLinkIcon = {
+  render: () =>
+    h(
+      'svg',
+      { fill: 'none', viewBox: '0 0 24 24', stroke: 'currentColor', 'stroke-width': '1.5' },
+      [
+        h('path', {
+          'stroke-linecap': 'round',
+          'stroke-linejoin': 'round',
+          d: 'M13.5 6H5.25A2.25 2.25 0 003 8.25v10.5A2.25 2.25 0 005.25 21h10.5A2.25 2.25 0 0018 18.75V10.5m-10.5 6L21 3m0 0h-5.25M21 3v5.25'
         })
       ]
     )
@@ -763,6 +832,7 @@ function buildSelfNavItems(withDashboard: boolean): NavItem[] {
       icon: null,
       iconSvg: item.icon_svg,
     })),
+    ...personalExternalLinks.value.map(externalLinkToNavItem),
   )
   return items
 }
@@ -781,18 +851,88 @@ const userNavItems = computed((): NavItem[] => finalizeNav(buildSelfNavItems(tru
 // separate admin entry, since the page is purely a user-facing view.
 const personalNavItems = computed((): NavItem[] => finalizeNav(buildSelfNavItems(false)))
 
+// User-type gate shared by custom menu items and external links. Items without
+// user_types are unrestricted; restricted items need a user type confirmed during this
+// page load (login response or a successful /auth/me), never one only restored from
+// localStorage.
+function isVisibleForUserType(item: { user_types?: string[] | null }): boolean {
+  const allowed = item.user_types
+  if (!Array.isArray(allowed) || allowed.length === 0) return true
+  if (!authStore.userTypeConfirmed) return false
+  const userType = authStore.user?.user_type
+  return typeof userType === 'string' && allowed.includes(userType)
+}
+
 // Custom menu items filtered by visibility
 const customMenuItemsForUser = computed(() => {
   const items = appStore.cachedPublicSettings?.custom_menu_items ?? []
   return items
-    .filter((item) => item.visibility === 'user')
+    .filter((item) => item.visibility === 'user' && isVisibleForUserType(item))
     .sort((a, b) => a.sort_order - b.sort_order)
 })
 
 const customMenuItemsForAdmin = computed(() => {
   return adminSettingsStore.customMenuItems
-    .filter((item) => item.visibility === 'admin')
+    .filter((item) => item.visibility === 'admin' && isVisibleForUserType(item))
     .sort((a, b) => a.sort_order - b.sort_order)
+})
+
+// Defense in depth: only absolute http(s) URLs are ever rendered as external links.
+function isRenderableExternalUrl(url: unknown): url is string {
+  return typeof url === 'string' && /^https?:\/\//i.test(url.trim())
+}
+
+function selectExternalLinks(links: CustomExternalLink[] | null | undefined, visibility: 'user' | 'admin'): CustomExternalLink[] {
+  return (Array.isArray(links) ? links : [])
+    .filter((link) => link.visibility === visibility && isVisibleForUserType(link) && isRenderableExternalUrl(link.url))
+    .sort((a, b) => a.sort_order - b.sort_order)
+}
+
+function externalLinkToNavItem(link: CustomExternalLink): NavItem {
+  return {
+    path: `external-link:${link.id}`,
+    label: link.label,
+    icon: null,
+    iconSvg: link.icon_svg,
+    href: link.url,
+  }
+}
+
+function uniqueById(links: CustomExternalLink[], taken = new Set<string>()): CustomExternalLink[] {
+  const out: CustomExternalLink[] = []
+  for (const link of links) {
+    if (taken.has(link.id)) continue
+    taken.add(link.id)
+    out.push(link)
+  }
+  return out
+}
+
+// visibility=user links come from public settings; visibility=admin links only from the
+// admin settings (public settings never contain them).
+const userExternalLinks = computed(() =>
+  selectExternalLinks(appStore.cachedPublicSettings?.custom_external_links, 'user')
+)
+const adminOnlyExternalLinks = computed(() =>
+  isAdmin.value ? selectExternalLinks(adminSettingsStore.customExternalLinks, 'admin') : []
+)
+
+// Each link appears at most once per user:
+// - regular users: user links in the user navigation;
+// - admins (standard mode): admin links in the admin navigation, user links in "My Account";
+// - admins in simple mode ("My Account" hidden): both kinds in the admin navigation.
+const adminNavExternalLinks = computed((): CustomExternalLink[] => {
+  if (!isAdmin.value) return []
+  const taken = new Set<string>()
+  const adminLinks = uniqueById(adminOnlyExternalLinks.value, taken)
+  if (!authStore.isSimpleMode) return adminLinks
+  return [...adminLinks, ...uniqueById(userExternalLinks.value, taken)]
+})
+
+const personalExternalLinks = computed((): CustomExternalLink[] => {
+  if (isAdmin.value && authStore.isSimpleMode) return []
+  const taken = new Set(adminNavExternalLinks.value.map((link) => link.id))
+  return uniqueById(userExternalLinks.value, taken)
 })
 
 // Admin navigation items
@@ -874,6 +1014,7 @@ const adminNavItems = computed((): NavItem[] => {
     for (const cm of customMenuItemsForAdmin.value) {
       filtered.push({ path: `/custom/${cm.id}`, label: cm.label, icon: null, iconSvg: cm.icon_svg })
     }
+    filtered.push(...adminNavExternalLinks.value.map(externalLinkToNavItem))
     return filtered
   }
 
@@ -881,6 +1022,7 @@ const adminNavItems = computed((): NavItem[] => {
   for (const cm of customMenuItemsForAdmin.value) {
     visible.push({ path: `/custom/${cm.id}`, label: cm.label, icon: null, iconSvg: cm.icon_svg })
   }
+  visible.push(...adminNavExternalLinks.value.map(externalLinkToNavItem))
   return visible
 })
 

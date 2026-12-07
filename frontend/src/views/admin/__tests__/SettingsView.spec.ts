@@ -893,6 +893,48 @@ describe("admin SettingsView payment visible method controls", () => {
     wrapper.unmount();
   });
 
+  it("edits menu user types and external links and saves them", async () => {
+    const menuItems = [
+      { id: "docs", label: "Docs", url: "https://example.com/docs", icon_svg: "", visibility: "user", sort_order: 0 },
+    ];
+    const externalLinks = [
+      { id: "monitor", label: "Monitor", url: "https://monitor.example.com/sso/start", icon_svg: "", visibility: "user", user_types: ["enterprise"], sort_order: 0 },
+    ];
+    getSettings.mockResolvedValue({
+      ...baseSettingsResponse,
+      custom_menu_items: menuItems,
+      custom_external_links: externalLinks,
+    });
+    const wrapper = mountView();
+    await flushPromises();
+
+    const section = wrapper.get('[data-testid="external-links-section"]');
+    expect(section.text()).toContain("admin.settings.externalLinks.description");
+    expect(section.findAll('[data-testid="external-link-item"]')).toHaveLength(1);
+    expect((section.get('[data-testid="external-link-user-type-enterprise"]').element as HTMLInputElement).checked).toBe(true);
+    expect((section.get('[data-testid="external-link-user-type-normal"]').element as HTMLInputElement).checked).toBe(false);
+
+    await wrapper.get('[data-testid="custom-menu-user-type-enterprise"]').setValue(true);
+    await section.get('[data-testid="external-link-add"]').trigger("click");
+    const items = section.findAll('[data-testid="external-link-item"]');
+    expect(items).toHaveLength(2);
+    await items[1].get('[data-testid="external-link-label"]').setValue("Admin Tool");
+    await items[1].get('[data-testid="external-link-url"]').setValue("https://ops.example.com/");
+    await items[1].get('[data-testid="external-link-visibility"]').setValue("admin");
+
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
+      custom_menu_items: [{ ...menuItems[0], user_types: ["enterprise"] }],
+      custom_external_links: [
+        externalLinks[0],
+        { id: "", label: "Admin Tool", url: "https://ops.example.com/", icon_svg: "", visibility: "admin", sort_order: 1 },
+      ],
+    }));
+    wrapper.unmount();
+  });
+
   it("submits the compact home page toggle", async () => {
     const wrapper = mountView();
     await flushPromises();

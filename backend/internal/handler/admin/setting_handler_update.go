@@ -153,23 +153,24 @@ type UpdateSettingsRequest struct {
 	GoogleOAuthFrontendRedirectURL string `json:"google_oauth_frontend_redirect_url"`
 
 	// OEM设置
-	SiteName                    string                `json:"site_name"`
-	SiteLogo                    string                `json:"site_logo"`
-	SiteSubtitle                string                `json:"site_subtitle"`
-	APIBaseURL                  string                `json:"api_base_url"`
-	ContactInfo                 string                `json:"contact_info"`
-	DocURL                      string                `json:"doc_url"`
-	TelegramURL                 string                `json:"telegram_url"`
-	QQGroupURL                  string                `json:"qq_group_url"`
-	HomeContent                 string                `json:"home_content"`
-	CompactHomeEnabled          bool                  `json:"compact_home_enabled"`
-	HideCcsImportButton         bool                  `json:"hide_ccs_import_button"`
-	PurchaseSubscriptionEnabled *bool                 `json:"purchase_subscription_enabled"`
-	PurchaseSubscriptionURL     *string               `json:"purchase_subscription_url"`
-	TableDefaultPageSize        int                   `json:"table_default_page_size"`
-	TablePageSizeOptions        []int                 `json:"table_page_size_options"`
-	CustomMenuItems             *[]dto.CustomMenuItem `json:"custom_menu_items"`
-	CustomEndpoints             *[]dto.CustomEndpoint `json:"custom_endpoints"`
+	SiteName                    string                    `json:"site_name"`
+	SiteLogo                    string                    `json:"site_logo"`
+	SiteSubtitle                string                    `json:"site_subtitle"`
+	APIBaseURL                  string                    `json:"api_base_url"`
+	ContactInfo                 string                    `json:"contact_info"`
+	DocURL                      string                    `json:"doc_url"`
+	TelegramURL                 string                    `json:"telegram_url"`
+	QQGroupURL                  string                    `json:"qq_group_url"`
+	HomeContent                 string                    `json:"home_content"`
+	CompactHomeEnabled          bool                      `json:"compact_home_enabled"`
+	HideCcsImportButton         bool                      `json:"hide_ccs_import_button"`
+	PurchaseSubscriptionEnabled *bool                     `json:"purchase_subscription_enabled"`
+	PurchaseSubscriptionURL     *string                   `json:"purchase_subscription_url"`
+	TableDefaultPageSize        int                       `json:"table_default_page_size"`
+	TablePageSizeOptions        []int                     `json:"table_page_size_options"`
+	CustomMenuItems             *[]dto.CustomMenuItem     `json:"custom_menu_items"`
+	CustomEndpoints             *[]dto.CustomEndpoint     `json:"custom_endpoints"`
+	CustomExternalLinks         *[]dto.CustomExternalLink `json:"custom_external_links"`
 
 	// 默认配置
 	DefaultConcurrency                        int                               `json:"default_concurrency"`
@@ -1323,6 +1324,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 				response.BadRequest(c, "Custom menu item icon SVG is too large (max 10KB)")
 				return
 			}
+			userTypes, ok := normalizeMenuUserTypes(item.UserTypes)
+			if !ok {
+				response.BadRequest(c, "Custom menu item user_types may only contain 'normal' or 'enterprise'")
+				return
+			}
+			items[i].UserTypes = userTypes
 			// Auto-generate ID if missing
 			if strings.TrimSpace(item.ID) == "" {
 				id, err := generateMenuItemID()
@@ -1354,6 +1361,87 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			return
 		}
 		customMenuJSON = string(menuBytes)
+	}
+
+	// 外部链接验证（独立设置键 custom_external_links；ID 空间与自定义菜单分开校验）
+	const maxCustomExternalLinks = 20
+	customExternalLinksJSON := previousSettings.CustomExternalLinks
+	if req.CustomExternalLinks != nil {
+		links := *req.CustomExternalLinks
+		if len(links) > maxCustomExternalLinks {
+			response.BadRequest(c, "Too many external links (max 20)")
+			return
+		}
+		for i, link := range links {
+			if strings.TrimSpace(link.Label) == "" {
+				response.BadRequest(c, "External link label is required")
+				return
+			}
+			if len(link.Label) > maxMenuItemLabelLen {
+				response.BadRequest(c, "External link label is too long (max 50 characters)")
+				return
+			}
+			urlTrimmed := strings.TrimSpace(link.URL)
+			if urlTrimmed == "" {
+				response.BadRequest(c, "External link URL is required")
+				return
+			}
+			if len(link.URL) > maxMenuItemURLLen {
+				response.BadRequest(c, "External link URL is too long (max 2048 characters)")
+				return
+			}
+			if strings.HasPrefix(urlTrimmed, "md:") {
+				response.BadRequest(c, "External link URL must be an absolute http(s) URL (md: pages are not allowed)")
+				return
+			}
+			if err := config.ValidateAbsoluteHTTPURL(urlTrimmed); err != nil {
+				response.BadRequest(c, "External link URL must be an absolute http(s) URL")
+				return
+			}
+			links[i].URL = urlTrimmed
+			if link.Visibility != "user" && link.Visibility != "admin" {
+				response.BadRequest(c, "External link visibility must be 'user' or 'admin'")
+				return
+			}
+			if len(link.IconSVG) > maxMenuItemIconSVGLen {
+				response.BadRequest(c, "External link icon SVG is too large (max 10KB)")
+				return
+			}
+			userTypes, ok := normalizeMenuUserTypes(link.UserTypes)
+			if !ok {
+				response.BadRequest(c, "External link user_types may only contain 'normal' or 'enterprise'")
+				return
+			}
+			links[i].UserTypes = userTypes
+			if strings.TrimSpace(link.ID) == "" {
+				id, err := generateMenuItemID()
+				if err != nil {
+					response.Error(c, http.StatusInternalServerError, "Failed to generate external link ID")
+					return
+				}
+				links[i].ID = id
+			} else if len(link.ID) > maxMenuItemIDLen {
+				response.BadRequest(c, "External link ID is too long (max 32 characters)")
+				return
+			} else if !menuItemIDPattern.MatchString(link.ID) {
+				response.BadRequest(c, "External link ID contains invalid characters (only a-z, A-Z, 0-9, - and _ are allowed)")
+				return
+			}
+		}
+		seenLinks := make(map[string]struct{}, len(links))
+		for _, link := range links {
+			if _, exists := seenLinks[link.ID]; exists {
+				response.BadRequest(c, "Duplicate external link ID: "+link.ID)
+				return
+			}
+			seenLinks[link.ID] = struct{}{}
+		}
+		linkBytes, err := json.Marshal(links)
+		if err != nil {
+			response.BadRequest(c, "Failed to serialize external links")
+			return
+		}
+		customExternalLinksJSON = string(linkBytes)
 	}
 
 	// 自定义端点验证
@@ -1660,6 +1748,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		TablePageSizeOptions:                   req.TablePageSizeOptions,
 		CustomMenuItems:                        customMenuJSON,
 		CustomEndpoints:                        customEndpointsJSON,
+		CustomExternalLinks:                    customExternalLinksJSON,
 		DefaultConcurrency:                     req.DefaultConcurrency,
 		DefaultBalance:                         req.DefaultBalance,
 		AffiliateRebateRate:                    affiliateRebateRate,
@@ -2338,6 +2427,7 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		TablePageSizeOptions:                                   updatedSettings.TablePageSizeOptions,
 		CustomMenuItems:                                        dto.ParseCustomMenuItems(updatedSettings.CustomMenuItems),
 		CustomEndpoints:                                        dto.ParseCustomEndpoints(updatedSettings.CustomEndpoints),
+		CustomExternalLinks:                                    dto.ParseCustomExternalLinks(updatedSettings.CustomExternalLinks),
 		DefaultConcurrency:                                     updatedSettings.DefaultConcurrency,
 		DefaultBalance:                                         updatedSettings.DefaultBalance,
 		AffiliateRebateRate:                                    updatedSettings.AffiliateRebateRate,

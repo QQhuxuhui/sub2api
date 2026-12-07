@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -256,5 +257,72 @@ func RedactAuditQuery(rawQuery string) string {
 	if rawQuery == "" {
 		return ""
 	}
+	rawQuery = redactAuditRedirectNonce(rawQuery)
 	return logredact.RedactText(rawQuery, "api_key", "apikey", "token", "secret", "key")
+}
+
+// auditOmittedValue 替换被省略的敏感查询值。
+const auditOmittedValue = "<omitted>"
+
+// redactAuditRedirectNonce 把 redirect 查询参数值内嵌的 nonce 参数替换为 <omitted>，
+// 其余部分原样保留。外部登录签发页的回跳路径形如 /external-login?nonce=…，
+// OAuth 启动等请求会把它放在 redirect 中，不能让一次性 nonce 进入审计库。
+func redactAuditRedirectNonce(rawQuery string) string {
+	parts := strings.Split(rawQuery, "&")
+	changed := false
+	for i, part := range parts {
+		rawKey, rawValue, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		key, err := url.QueryUnescape(rawKey)
+		if err != nil || !strings.EqualFold(key, "redirect") {
+			continue
+		}
+		value, err := url.QueryUnescape(rawValue)
+		if err != nil {
+			// 无法解码时无法判断是否含 nonce，整体省略。
+			parts[i] = rawKey + "=" + url.QueryEscape(auditOmittedValue)
+			changed = true
+			continue
+		}
+		if redacted, did := omitNonceInRedirectPath(value); did {
+			parts[i] = rawKey + "=" + url.QueryEscape(redacted)
+			changed = true
+		}
+	}
+	if !changed {
+		return rawQuery
+	}
+	return strings.Join(parts, "&")
+}
+
+// omitNonceInRedirectPath 把站内路径 query 中的 nonce 参数值替换为 <omitted>。
+func omitNonceInRedirectPath(path string) (string, bool) {
+	base, query, hasQuery := strings.Cut(path, "?")
+	if !hasQuery {
+		return path, false
+	}
+	query, fragment, hasFragment := strings.Cut(query, "#")
+	params := strings.Split(query, "&")
+	changed := false
+	for i, param := range params {
+		rawKey, _, _ := strings.Cut(param, "=")
+		key, err := url.QueryUnescape(rawKey)
+		if err != nil {
+			key = rawKey
+		}
+		if strings.EqualFold(key, "nonce") {
+			params[i] = rawKey + "=" + auditOmittedValue
+			changed = true
+		}
+	}
+	if !changed {
+		return path, false
+	}
+	out := base + "?" + strings.Join(params, "&")
+	if hasFragment {
+		out += "#" + fragment
+	}
+	return out, true
 }

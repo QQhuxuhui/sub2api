@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
@@ -263,6 +264,7 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 		TablePageSizeOptions:                                   settings.TablePageSizeOptions,
 		CustomMenuItems:                                        dto.ParseCustomMenuItems(settings.CustomMenuItems),
 		CustomEndpoints:                                        dto.ParseCustomEndpoints(settings.CustomEndpoints),
+		CustomExternalLinks:                                    dto.ParseCustomExternalLinks(settings.CustomExternalLinks),
 		DefaultConcurrency:                                     settings.DefaultConcurrency,
 		DefaultBalance:                                         settings.DefaultBalance,
 		RiskControlEnabled:                                     settings.RiskControlEnabled,
@@ -541,4 +543,22 @@ func systemSettingsResponseData(settings dto.SystemSettings, authSourceDefaults 
 	data["force_email_on_third_party_signup"] = authSourceDefaults.ForceEmailOnThirdPartySignup
 
 	return data
+}
+
+// normalizeMenuUserTypes 校验并去重菜单/外部链接的 user_types：元素只能是 normal/enterprise，
+// 保持首次出现顺序；空输入返回 nil（= 不限）。第二个返回值为 false 表示含非法值。
+func normalizeMenuUserTypes(in []string) ([]string, bool) {
+	if len(in) == 0 {
+		return nil, true
+	}
+	out := make([]string, 0, len(in))
+	for _, t := range in {
+		if !service.ValidUserType(t) {
+			return nil, false
+		}
+		if !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
+	return out, true
 }

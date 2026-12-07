@@ -104,6 +104,8 @@ func jwtAuth(
 		c.Set(string(ContextKeyUserRole), user.Role)
 		c.Set(ContextKeyAuthEmail, user.Email)
 		c.Set(ContextKeySessionID, claims.SessionID)
+		// 记录本次已与数据库核对通过的 token_version，供需要"同一会话"保证的 handler 复核。
+		c.Set(string(ContextKeyAuthTokenVersion), claims.TokenVersion)
 		if activityToucher != nil {
 			activityToucher.TouchLastActiveForUser(c.Request.Context(), user)
 		}

@@ -79,6 +79,8 @@ type CreateUserRequest struct {
 	RequestTimeoutSeconds int      `json:"request_timeout_seconds" binding:"omitempty,min=-1,max=86400"`
 	AllowedGroups         []int64  `json:"allowed_groups"`
 	RestrictPublicGroups  bool     `json:"restrict_public_groups"`
+	// UserType 用户类型；空 = normal，非法值 400（服务层校验）。
+	UserType string `json:"user_type"`
 }
 
 // UpdateUserRequest represents admin update user request
@@ -96,6 +98,8 @@ type UpdateUserRequest struct {
 	Status                string   `json:"status" binding:"omitempty,oneof=active disabled"`
 	AllowedGroups         *[]int64 `json:"allowed_groups"`
 	RestrictPublicGroups  *bool    `json:"restrict_public_groups"`
+	// UserType 用户类型；nil = 不修改，非法值 400（服务层校验）。
+	UserType *string `json:"user_type"`
 	// GroupRates 用户专属分组倍率配置
 	// map[groupID]*rate，nil 表示删除该分组的专属倍率
 	GroupRates map[int64]*float64 `json:"group_rates"`
@@ -133,8 +137,15 @@ type BindUserAuthIdentityChannelRequest struct {
 //   - attr[{id}]: filter by custom attribute value, e.g. attr[1]=company
 //   - group_name: fuzzy filter by allowed group name
 //   - api_key_group_id: filter by the exact group bound to the user's API keys
+//   - user_type: exact match on user type (normal/enterprise); other values return 400
 func (h *UserHandler) List(c *gin.Context) {
 	page, pageSize := response.ParsePagination(c)
+
+	userType := strings.TrimSpace(c.Query("user_type"))
+	if userType != "" && !service.ValidUserType(userType) {
+		response.ErrorFrom(c, service.ErrInvalidUserType)
+		return
+	}
 
 	search := c.Query("search")
 	// 标准化和验证 search 参数
@@ -148,6 +159,7 @@ func (h *UserHandler) List(c *gin.Context) {
 		Role:       c.Query("role"),
 		Search:     search,
 		GroupName:  strings.TrimSpace(c.Query("group_name")),
+		UserType:   userType,
 		Attributes: parseAttributeFilters(c),
 	}
 	if raw := strings.TrimSpace(c.Query("api_key_group_id")); raw != "" {
@@ -322,6 +334,7 @@ func (h *UserHandler) Create(c *gin.Context) {
 		RequestTimeoutSeconds: req.RequestTimeoutSeconds,
 		AllowedGroups:         req.AllowedGroups,
 		RestrictPublicGroups:  req.RestrictPublicGroups,
+		UserType:              req.UserType,
 		ActorAdminID:          getAdminIDFromContext(c),
 	})
 	if err != nil {
@@ -383,6 +396,7 @@ func (h *UserHandler) Update(c *gin.Context) {
 		Status:                req.Status,
 		AllowedGroups:         req.AllowedGroups,
 		RestrictPublicGroups:  req.RestrictPublicGroups,
+		UserType:              req.UserType,
 		GroupRates:            req.GroupRates,
 		ActorAdminID:          getAdminIDFromContext(c),
 	})

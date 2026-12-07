@@ -26,6 +26,7 @@ func adminUserResponse(c *gin.Context, user *service.User) any {
 		out["username"] = user.Username
 		out["role"] = user.Role
 		out["status"] = user.Status
+		out["user_type"] = user.UserType
 		out["concurrency"] = user.Concurrency
 		out["rpm_limit"] = user.RPMLimit
 		out["last_active_at"] = user.LastActiveAt

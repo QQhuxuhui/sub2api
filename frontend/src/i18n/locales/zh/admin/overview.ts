@@ -530,6 +530,14 @@ export default {
       searchUsers: '邮箱/用户名/备注/API Key 模糊搜索',
       roleFilter: '角色筛选',
       allRoles: '全部角色',
+      userType: {
+        label: '用户类型',
+        all: '全部类型',
+        normal: '普通用户',
+        enterprise: '企业用户',
+        enterpriseTag: '企业',
+        hint: '企业用户可看到限定为企业类型的菜单与外部链接。'
+      },
       allStatus: '全部状态',
       allGroups: '全部分组',
       searchGroups: '搜索分组...',

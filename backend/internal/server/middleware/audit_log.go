@@ -159,6 +159,8 @@ var auditBodyOmittedRoutes = map[string]struct{}{
 	"POST /api/v1/admin/prompt-audit/events/batch-delete":       {},
 	"POST /api/v1/admin/prompt-audit/events/delete-preview":     {},
 	"POST /api/v1/admin/prompt-audit/events/delete-by-filter":   {},
+	// 外部系统登录票据签发：正文只有一次性 nonce，不入审计库（保留操作者与结果）。
+	"POST /api/v1/user/external-login/ticket": {},
 }
 
 // NewAuditLogMiddleware 创建审计中间件。

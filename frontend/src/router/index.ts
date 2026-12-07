@@ -432,6 +432,19 @@ const routes: RouteRecordRaw[] = [
       titleKey: 'customPage.title',
     }
   },
+  {
+    // External system login ticket page: issues a one-time ticket for the
+    // caller-provided nonce and replaces the location with the target /sso URL.
+    path: '/external-login',
+    name: 'ExternalLogin',
+    component: () => import('@/views/user/ExternalLoginView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: false,
+      title: 'External Login',
+      titleKey: 'externalLogin.title',
+    }
+  },
 
   // ==================== Admin Routes ====================
   {

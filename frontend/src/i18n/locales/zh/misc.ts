@@ -85,6 +85,18 @@ export default {
     copyCodeFailed: '失败'
   },
 
+  // External system login ticket page (/external-login)
+  externalLogin: {
+    title: '正在跳转企业监控',
+    redirecting: '正在验证登录状态并跳转，请稍候…',
+    invalidNonce: '跳转凭证无效，请从企业监控登录页重新发起',
+    disabled: '企业监控跳转尚未启用',
+    accountChanged: '登录账号已切换，请从企业监控登录页重新发起',
+    failed: '跳转失败，请稍后重试',
+    retry: '重试',
+    backToDashboard: '返回控制台'
+  },
+
   // Announcements Page
   announcements: {
     title: '公告',

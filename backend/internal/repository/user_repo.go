@@ -156,6 +156,7 @@ func (r *userRepository) create(ctx context.Context, userIn *service.User, guard
 		SetRpmLimit(userIn.RPMLimit).
 		SetRequestTimeoutSeconds(userIn.RequestTimeoutSeconds).
 		SetRestrictPublicGroups(userIn.RestrictPublicGroups).
+		SetUserType(userTypeOrDefault(userIn.UserType)).
 		Save(txCtx)
 	if err != nil {
 		return translatePersistenceError(err, nil, service.ErrEmailExists)
@@ -325,6 +326,9 @@ func (r *userRepository) Update(ctx context.Context, userIn *service.User, field
 	}
 	if fields.RestrictPublicGroups {
 		updateOp = updateOp.SetRestrictPublicGroups(userIn.RestrictPublicGroups)
+	}
+	if fields.UserType {
+		updateOp = updateOp.SetUserType(userTypeOrDefault(userIn.UserType))
 	}
 	if fields.BalanceNotifySettings {
 		updateOp = updateOp.
@@ -560,6 +564,9 @@ func (r *userRepository) ListWithFilters(ctx context.Context, params pagination.
 	}
 	if filters.Role != "" {
 		q = q.Where(dbuser.RoleEQ(filters.Role))
+	}
+	if filters.UserType != "" {
+		q = q.Where(dbuser.UserTypeEQ(filters.UserType))
 	}
 	if filters.Search != "" {
 		q = q.Where(
@@ -1571,10 +1578,19 @@ func applyUserEntityToService(dst *service.User, src *dbent.User) {
 	}
 	dst.ID = src.ID
 	dst.SignupSource = src.SignupSource
+	dst.UserType = src.UserType
 	dst.LastLoginAt = src.LastLoginAt
 	dst.LastActiveAt = src.LastActiveAt
 	dst.CreatedAt = src.CreatedAt
 	dst.UpdatedAt = src.UpdatedAt
+}
+
+// userTypeOrDefault 把空用户类型归一为 normal；非空值原样写入（合法性由服务层校验）。
+func userTypeOrDefault(userType string) string {
+	if strings.TrimSpace(userType) == "" {
+		return service.UserTypeNormal
+	}
+	return userType
 }
 
 func userSignupSourceOrDefault(signupSource string) string {

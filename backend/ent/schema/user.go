@@ -101,6 +101,11 @@ func (User) Fields() []ent.Field {
 		field.Bool("restrict_public_groups").
 			Default(false),
 
+		// 通用用户类型：normal（默认）/ enterprise，取值由服务层校验。
+		field.String("user_type").
+			MaxLen(20).
+			Default("normal"),
+
 		// 余额不足通知
 		field.Bool("balance_notify_enabled").
 			Default(true),

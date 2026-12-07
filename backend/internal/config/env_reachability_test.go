@@ -102,3 +102,22 @@ func TestConfigKeysAreEnvReachable(t *testing.T) {
 			len(unreachable), strings.Join(unreachable, "\n  "))
 	}
 }
+
+// TestExternalLoginEnvReachability 覆盖外部登录配置的环境变量可达性：
+// return_url 必须注册默认值才能经 EXTERNAL_LOGIN_RETURN_URL 读取；
+// secret 不注册（mapstructure:"-"），只在 load() 中直接读取 EXTERNAL_LOGIN_SECRET。
+func TestExternalLoginEnvReachability(t *testing.T) {
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	setDefaults()
+	registered := map[string]struct{}{}
+	for _, key := range viper.AllKeys() {
+		registered[key] = struct{}{}
+	}
+	if _, ok := registered["external_login.return_url"]; !ok {
+		t.Fatal("external_login.return_url has no default registered; EXTERNAL_LOGIN_RETURN_URL would be ignored")
+	}
+	if _, ok := registered["external_login.secret"]; ok {
+		t.Fatal("external_login.secret must not be registered with viper; the secret is env-only")
+	}
+}

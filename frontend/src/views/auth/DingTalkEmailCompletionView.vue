@@ -23,6 +23,7 @@
 </template>
 
 <script setup lang="ts">
+import { sanitizeRedirectPath } from '@/utils/safeRedirect'
 import { ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
@@ -49,15 +50,6 @@ const isSubmitting = ref(false)
 const accountActionError = ref('')
 
 const initialEmail = (route.query.email as string | undefined) || ''
-
-function sanitizeRedirectPath(path: string | null | undefined): string {
-  if (!path) return '/dashboard'
-  if (!path.startsWith('/')) return '/dashboard'
-  if (path.startsWith('//')) return '/dashboard'
-  if (path.includes('://')) return '/dashboard'
-  if (path.includes('\n') || path.includes('\r')) return '/dashboard'
-  return path
-}
 
 function getRequestErrorMessage(error: unknown, fallback: string): string {
   const err = error as { message?: string; response?: { data?: { detail?: string; message?: string } } }

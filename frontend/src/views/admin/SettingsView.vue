@@ -7110,6 +7110,41 @@
                     />
                   </div>
 
+                  <!-- Visible user types (none selected = all) -->
+                  <div class="sm:col-span-2">
+                    <label
+                      class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400"
+                    >
+                      {{ t("admin.settings.customMenu.userTypes") }}
+                    </label>
+                    <div class="flex flex-wrap items-center gap-4">
+                      <label
+                        v-for="userType in menuUserTypeOptions"
+                        :key="userType"
+                        class="flex items-center gap-2"
+                      >
+                        <input
+                          type="checkbox"
+                          :checked="hasMenuUserType(item, userType)"
+                          :data-testid="`custom-menu-user-type-${userType}`"
+                          @change="
+                            toggleMenuUserType(
+                              item,
+                              userType,
+                              ($event.target as HTMLInputElement).checked,
+                            )
+                          "
+                        />
+                        <span class="text-sm text-gray-700 dark:text-gray-300">
+                          {{ t(`admin.users.userType.${userType}`) }}
+                        </span>
+                      </label>
+                    </div>
+                    <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                      {{ t("admin.settings.customMenu.userTypesHint") }}
+                    </p>
+                  </div>
+
                   <label class="flex items-center gap-2 sm:col-span-2">
                     <input
                       v-model="item.hide_open_button"
@@ -7160,6 +7195,233 @@
                   />
                 </svg>
                 {{ t("admin.settings.customMenu.add") }}
+              </button>
+            </div>
+          </div>
+
+          <!-- External Links (new tab, no login token) -->
+          <div class="card" data-testid="external-links-section">
+            <div
+              class="border-b border-gray-100 px-6 py-4 dark:border-dark-700"
+            >
+              <h2 class="text-lg font-semibold text-gray-900 dark:text-white">
+                {{ t("admin.settings.externalLinks.title") }}
+              </h2>
+              <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                {{ t("admin.settings.externalLinks.description") }}
+              </p>
+            </div>
+            <div class="space-y-4 p-6">
+              <div
+                v-for="(link, index) in form.custom_external_links"
+                :key="link.id || `new-${index}`"
+                class="rounded-lg border border-gray-200 p-4 dark:border-dark-600"
+                data-testid="external-link-item"
+              >
+                <div class="mb-3 flex items-center justify-between">
+                  <span
+                    class="text-sm font-medium text-gray-700 dark:text-gray-300"
+                  >
+                    {{
+                      t("admin.settings.externalLinks.itemLabel", { n: index + 1 })
+                    }}
+                  </span>
+                  <div class="flex items-center gap-2">
+                    <button
+                      v-if="index > 0"
+                      type="button"
+                      class="rounded p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-600 dark:hover:bg-dark-700"
+                      :title="t('admin.settings.externalLinks.moveUp')"
+                      @click="moveExternalLink(index, -1)"
+                    >
+                      <svg
+                        class="h-4 w-4"
+                        fill="none"
+                        viewBox="0 0 24 24"
+                        stroke="currentColor"
+                        stroke-width="2"
+                      >
+                        <path
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          d="M5 15l7-7 7 7"
+                        />
+                      </svg>
+                    </button>
+                    <button
+                      v-if="index < form.custom_external_links.length - 1"
+                      type="button"
+                      class="rounded p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-600 dark:hover:bg-dark-700"
+                      :title="t('admin.settings.externalLinks.moveDown')"
+                      @click="moveExternalLink(index, 1)"
+                    >
+                      <svg
+                        class="h-4 w-4"
+                        fill="none"
+                        viewBox="0 0 24 24"
+                        stroke="currentColor"
+                        stroke-width="2"
+                      >
+                        <path
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          d="M19 9l-7 7-7-7"
+                        />
+                      </svg>
+                    </button>
+                    <button
+                      type="button"
+                      class="rounded p-1 text-red-400 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-900/20"
+                      :title="t('admin.settings.externalLinks.remove')"
+                      data-testid="external-link-remove"
+                      @click="removeExternalLink(index)"
+                    >
+                      <svg
+                        class="h-4 w-4"
+                        fill="none"
+                        viewBox="0 0 24 24"
+                        stroke="currentColor"
+                        stroke-width="2"
+                      >
+                        <path
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"
+                        />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label
+                      class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400"
+                    >
+                      {{ t("admin.settings.externalLinks.name") }}
+                    </label>
+                    <input
+                      v-model="link.label"
+                      type="text"
+                      maxlength="50"
+                      class="input text-sm"
+                      data-testid="external-link-label"
+                      :placeholder="
+                        t('admin.settings.externalLinks.namePlaceholder')
+                      "
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400"
+                    >
+                      {{ t("admin.settings.externalLinks.visibility") }}
+                    </label>
+                    <select
+                      v-model="link.visibility"
+                      class="input text-sm"
+                      data-testid="external-link-visibility"
+                    >
+                      <option value="user">
+                        {{ t("admin.settings.externalLinks.visibilityUser") }}
+                      </option>
+                      <option value="admin">
+                        {{ t("admin.settings.externalLinks.visibilityAdmin") }}
+                      </option>
+                    </select>
+                  </div>
+
+                  <div class="sm:col-span-2">
+                    <label
+                      class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400"
+                    >
+                      {{ t("admin.settings.externalLinks.url") }}
+                    </label>
+                    <input
+                      v-model="link.url"
+                      type="url"
+                      maxlength="2048"
+                      class="input font-mono text-sm"
+                      data-testid="external-link-url"
+                      :placeholder="
+                        t('admin.settings.externalLinks.urlPlaceholder')
+                      "
+                    />
+                  </div>
+
+                  <div class="sm:col-span-2">
+                    <label
+                      class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400"
+                    >
+                      {{ t("admin.settings.externalLinks.userTypes") }}
+                    </label>
+                    <div class="flex flex-wrap items-center gap-4">
+                      <label
+                        v-for="userType in menuUserTypeOptions"
+                        :key="userType"
+                        class="flex items-center gap-2"
+                      >
+                        <input
+                          type="checkbox"
+                          :checked="hasMenuUserType(link, userType)"
+                          :data-testid="`external-link-user-type-${userType}`"
+                          @change="
+                            toggleMenuUserType(
+                              link,
+                              userType,
+                              ($event.target as HTMLInputElement).checked,
+                            )
+                          "
+                        />
+                        <span class="text-sm text-gray-700 dark:text-gray-300">
+                          {{ t(`admin.users.userType.${userType}`) }}
+                        </span>
+                      </label>
+                    </div>
+                    <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                      {{ t("admin.settings.externalLinks.userTypesHint") }}
+                    </p>
+                  </div>
+
+                  <div class="sm:col-span-2">
+                    <label
+                      class="mb-1 block text-xs font-medium text-gray-600 dark:text-gray-400"
+                    >
+                      {{ t("admin.settings.externalLinks.iconSvg") }}
+                    </label>
+                    <ImageUpload
+                      :model-value="link.icon_svg"
+                      mode="svg"
+                      size="sm"
+                      :upload-label="t('admin.settings.customMenu.uploadSvg')"
+                      :remove-label="t('admin.settings.customMenu.removeSvg')"
+                      @update:model-value="(v: string) => (link.icon_svg = v)"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                class="flex w-full items-center justify-center gap-2 rounded-lg border-2 border-dashed border-gray-300 py-3 text-sm text-gray-500 transition-colors hover:border-primary-400 hover:text-primary-600 dark:border-dark-600 dark:text-gray-400 dark:hover:border-primary-500 dark:hover:text-primary-400"
+                data-testid="external-link-add"
+                @click="addExternalLink"
+              >
+                <svg
+                  class="h-4 w-4"
+                  fill="none"
+                  viewBox="0 0 24 24"
+                  stroke="currentColor"
+                  stroke-width="2"
+                >
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    d="M12 4v16m8-8H4"
+                  />
+                </svg>
+                {{ t("admin.settings.externalLinks.add") }}
               </button>
             </div>
           </div>
@@ -9216,9 +9478,11 @@ import type {
 } from "@/api/admin/settings";
 import type {
   AdminGroup,
+  CustomExternalLink,
   LoginAgreementDocument,
   NotifyEmailEntry,
   Proxy,
+  UserType,
 } from "@/types";
 import type { ProviderInstance } from "@/types/payment";
 import AppLayout from "@/components/layout/AppLayout.vue";
@@ -10089,7 +10353,9 @@ const form = reactive<SettingsForm>({
     visibility: "user" | "admin";
     sort_order: number;
     hide_open_button?: boolean;
+    user_types?: UserType[];
   }>,
+  custom_external_links: [] as CustomExternalLink[],
   custom_endpoints: [] as Array<{
     name: string;
     endpoint: string;
@@ -11107,6 +11373,69 @@ function moveMenuItem(index: number, direction: -1 | 1) {
   });
 }
 
+// Visible user types shared by custom menu items and external links.
+// Empty / missing user_types means "all user types".
+const menuUserTypeOptions: UserType[] = ["normal", "enterprise"];
+
+function hasMenuUserType(
+  item: { user_types?: UserType[] },
+  userType: UserType,
+): boolean {
+  return Array.isArray(item.user_types) && item.user_types.includes(userType);
+}
+
+function toggleMenuUserType(
+  item: { user_types?: UserType[] },
+  userType: UserType,
+  checked: boolean,
+) {
+  const current = Array.isArray(item.user_types) ? item.user_types : [];
+  const next = current.filter((v) => v !== userType);
+  if (checked) next.push(userType);
+  // Keep a stable order (normal, enterprise) so saves don't flap.
+  item.user_types = menuUserTypeOptions.filter((v) => next.includes(v));
+}
+
+// Drop empty user_types so items without a restriction keep their original shape.
+function normalizeUserTypes<T extends { user_types?: UserType[] }>(item: T): T {
+  const { user_types: userTypes, ...rest } = item;
+  if (Array.isArray(userTypes) && userTypes.length > 0) {
+    return { ...rest, user_types: [...userTypes] } as T;
+  }
+  return rest as T;
+}
+
+// External link management (new tab, never carries the login token)
+function addExternalLink() {
+  form.custom_external_links.push({
+    id: "",
+    label: "",
+    icon_svg: "",
+    url: "",
+    visibility: "user",
+    sort_order: form.custom_external_links.length,
+  });
+}
+
+function removeExternalLink(index: number) {
+  form.custom_external_links.splice(index, 1);
+  form.custom_external_links.forEach((link, i) => {
+    link.sort_order = i;
+  });
+}
+
+function moveExternalLink(index: number, direction: -1 | 1) {
+  const targetIndex = index + direction;
+  const links = form.custom_external_links;
+  if (targetIndex < 0 || targetIndex >= links.length) return;
+  const temp = links[index];
+  links[index] = links[targetIndex];
+  links[targetIndex] = temp;
+  links.forEach((link, i) => {
+    link.sort_order = i;
+  });
+}
+
 // Custom endpoint management
 function addEndpoint() {
   form.custom_endpoints.push({ name: "", endpoint: "", description: "" });
@@ -11763,7 +12092,8 @@ async function saveSettings() {
       hide_ccs_import_button: form.hide_ccs_import_button,
       table_default_page_size: form.table_default_page_size,
       table_page_size_options: form.table_page_size_options,
-      custom_menu_items: form.custom_menu_items,
+      custom_menu_items: form.custom_menu_items.map(normalizeUserTypes),
+      custom_external_links: form.custom_external_links.map(normalizeUserTypes),
       custom_endpoints: form.custom_endpoints,
       frontend_url: form.frontend_url,
       smtp_host: form.smtp_host,

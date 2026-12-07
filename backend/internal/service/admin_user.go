@@ -117,6 +117,20 @@ func normalizeUserRole(role, fallback string) (string, error) {
 	return role, nil
 }
 
+// ErrInvalidUserType 用户类型取值非法（仅允许 normal/enterprise）。
+var ErrInvalidUserType = infraerrors.BadRequest("INVALID_USER_TYPE", "user_type must be normal or enterprise")
+
+// normalizeUserType 校验用户类型；空字符串回退为 fallback。
+func normalizeUserType(userType, fallback string) (string, error) {
+	if userType == "" {
+		return fallback, nil
+	}
+	if !ValidUserType(userType) {
+		return "", ErrInvalidUserType
+	}
+	return userType, nil
+}
+
 // validateUserRequestTimeoutSeconds 校验用户级网关请求整体超时：
 // 0 = 继承全局；-1 = 不限制；1..86400 = 用户专属秒数。
 func validateUserRequestTimeoutSeconds(v int) error {
@@ -144,6 +158,11 @@ func (s *adminServiceImpl) CreateUser(ctx context.Context, input *CreateUserInpu
 		return nil, err
 	}
 
+	userType, err := normalizeUserType(input.UserType, UserTypeNormal)
+	if err != nil {
+		return nil, err
+	}
+
 	user := &User{
 		Email:                 input.Email,
 		Username:              input.Username,
@@ -156,6 +175,7 @@ func (s *adminServiceImpl) CreateUser(ctx context.Context, input *CreateUserInpu
 		Status:                StatusActive,
 		AllowedGroups:         input.AllowedGroups,
 		RestrictPublicGroups:  input.RestrictPublicGroups,
+		UserType:              userType,
 	}
 	if err := user.SetPassword(input.Password); err != nil {
 		return nil, err
@@ -249,6 +269,15 @@ func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *Upda
 	oldRequestTimeout := user.RequestTimeoutSeconds
 	oldAllowedGroups := append([]int64(nil), user.AllowedGroups...)
 
+	// 用户类型先校验，非法值在任何写入前返回 400。
+	var newUserType string
+	if input.UserType != nil {
+		if !ValidUserType(*input.UserType) {
+			return nil, ErrInvalidUserType
+		}
+		newUserType = *input.UserType
+	}
+
 	// fields 与下面的 input.X 判空条件一一对应：管理员没提交的列不写回，
 	// 避免这份快照回滚并发的扣费、状态变更或批量限额调整。
 	var fields UserUpdateFields
@@ -322,6 +351,12 @@ func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *Upda
 	if input.RestrictPublicGroups != nil {
 		user.RestrictPublicGroups = *input.RestrictPublicGroups
 		fields.RestrictPublicGroups = true
+	}
+
+	// 用户类型只在实际变化时写回；不参与 API Key 鉴权缓存，无需失效缓存。
+	if input.UserType != nil && newUserType != user.UserType {
+		user.UserType = newUserType
+		fields.UserType = true
 	}
 
 	if err := s.userRepo.Update(ctx, user, fields); err != nil {

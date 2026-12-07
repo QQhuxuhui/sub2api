@@ -358,6 +358,7 @@ export const useAppStore = defineStore('app', () => {
         table_default_page_size: 20,
         table_page_size_options: [10, 20, 50, 100],
         custom_menu_items: [],
+        custom_external_links: [],
         custom_endpoints: [],
         linuxdo_oauth_enabled: false,
         wechat_oauth_enabled: false,

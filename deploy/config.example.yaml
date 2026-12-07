@@ -134,6 +134,22 @@ mcp:
   public_url: ""
 
 # =============================================================================
+# External System Login / 外部系统登录票据
+# =============================================================================
+# Issues one-time HMAC tickets for an external system (e.g. tom-monitor /sso).
+# 为外部系统（如 tom-monitor 企业监控 /sso）签发一次性 HMAC 登录票据。
+# The shared secret can ONLY be set via the EXTERNAL_LOGIN_SECRET environment variable
+# (at least 32 bytes); a "secret" key here is ignored.
+# 共享密钥只能通过环境变量 EXTERNAL_LOGIN_SECRET 设置（至少 32 字节），在此处写 secret 不生效。
+# Leave return_url empty and the secret unset to disable; setting only one fails startup.
+# return_url 留空且未设置密钥=禁用；只配置其一会导致启动失败。
+external_login:
+  # Absolute https URL with the exact path /sso, no query or fragment.
+  # 必须是 https 绝对地址，路径为 /sso，不含查询串与片段，例如 https://monitor.example.com/sso
+  # Environment / 环境变量: EXTERNAL_LOGIN_RETURN_URL
+  return_url: ""
+
+# =============================================================================
 # Security Configuration
 # 安全配置
 # =============================================================================

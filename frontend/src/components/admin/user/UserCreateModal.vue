@@ -32,6 +32,14 @@
           <option value="admin">{{ t('admin.users.roles.admin') }}</option>
         </select>
       </div>
+      <div>
+        <label class="input-label">{{ t('admin.users.userType.label') }}</label>
+        <select v-model="form.user_type" class="input" data-test="user-type-select">
+          <option value="normal">{{ t('admin.users.userType.normal') }}</option>
+          <option value="enterprise">{{ t('admin.users.userType.enterprise') }}</option>
+        </select>
+        <p class="input-hint">{{ t('admin.users.userType.hint') }}</p>
+      </div>
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div>
           <label class="input-label">{{ t('admin.users.columns.balance') }}</label>
@@ -90,12 +98,13 @@ import BaseDialog from '@/components/common/BaseDialog.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { useStepUp, isStepUpBlocked, isStepUpCancelled, stepUpBlockReason } from '@/composables/useStepUp'
 import TotpStepUpDialog from '@/components/auth/TotpStepUpDialog.vue'
+import type { UserType } from '@/types'
 
 const props = defineProps<{ show: boolean }>()
 const emit = defineEmits(['close', 'success']); const { t } = useI18n()
 const appStore = useAppStore()
 
-const form = reactive({ email: '', password: '', username: '', notes: '', role: 'user' as 'user' | 'admin', balance: '', concurrency: 1, rpm_limit: 0, request_timeout_seconds: 0 })
+const form = reactive({ email: '', password: '', username: '', notes: '', role: 'user' as 'user' | 'admin', user_type: 'normal' as UserType, balance: '', concurrency: 1, rpm_limit: 0, request_timeout_seconds: 0 })
 
 const stepUp = useStepUp()
 const loading = ref(false)
@@ -133,7 +142,7 @@ const submit = async () => {
   } finally { loading.value = false }
 }
 
-watch(() => props.show, (v) => { if(v) Object.assign(form, { email: '', password: '', username: '', notes: '', role: 'user', balance: '', concurrency: 1, rpm_limit: 0, request_timeout_seconds: 0 }) })
+watch(() => props.show, (v) => { if(v) Object.assign(form, { email: '', password: '', username: '', notes: '', role: 'user', user_type: 'normal', balance: '', concurrency: 1, rpm_limit: 0, request_timeout_seconds: 0 }) })
 
 const generateRandomPassword = () => {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789!@#$%^&*'

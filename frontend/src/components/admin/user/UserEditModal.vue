@@ -38,6 +38,16 @@
         />
       </div>
       <div>
+        <label class="input-label">{{ t('admin.users.userType.label') }}</label>
+        <Select
+          v-model="form.user_type"
+          :options="userTypeOptions"
+          :searchable="false"
+          data-test="user-type-select"
+        />
+        <p class="input-hint">{{ t('admin.users.userType.hint') }}</p>
+      </div>
+      <div>
         <label class="input-label">{{ t('admin.users.notes') }}</label>
         <textarea v-model="form.notes" rows="3" class="input"></textarea>
       </div>
@@ -101,7 +111,7 @@ import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/stores/app'
 import { useClipboard } from '@/composables/useClipboard'
 import { adminAPI } from '@/api/admin'
-import type { AdminUser, UserAttributeValuesMap } from '@/types'
+import type { AdminUser, UserAttributeValuesMap, UserType } from '@/types'
 import BaseDialog from '@/components/common/BaseDialog.vue'
 import Select from '@/components/common/Select.vue'
 import UserAttributeForm from '@/components/user/UserAttributeForm.vue'
@@ -119,12 +129,17 @@ const roleOptions = computed(() => [
   { value: 'user', label: t('admin.users.roles.user') },
   { value: 'admin', label: t('admin.users.roles.admin') }
 ])
+const userTypeOptions = computed(() => [
+  { value: 'normal', label: t('admin.users.userType.normal') },
+  { value: 'enterprise', label: t('admin.users.userType.enterprise') }
+])
 const form = reactive({
   email: '',
   password: '',
   username: '',
   notes: '',
   role: 'user' as AdminUser['role'],
+  user_type: 'normal' as UserType,
   concurrency: 1,
   rpm_limit: 0,
   request_timeout_seconds: 0,
@@ -133,7 +148,7 @@ const form = reactive({
 
 watch(() => props.user, (u) => {
   if (u) {
-    Object.assign(form, { email: u.email, password: '', username: u.username || '', notes: u.notes || '', role: u.role || 'user', concurrency: u.concurrency, rpm_limit: u.rpm_limit ?? 0, request_timeout_seconds: u.request_timeout_seconds ?? 0, customAttributes: {} })
+    Object.assign(form, { email: u.email, password: '', username: u.username || '', notes: u.notes || '', role: u.role || 'user', user_type: u.user_type === 'enterprise' ? 'enterprise' : 'normal', concurrency: u.concurrency, rpm_limit: u.rpm_limit ?? 0, request_timeout_seconds: u.request_timeout_seconds ?? 0, customAttributes: {} })
     passwordCopied.value = false
   }
 }, { immediate: true })
@@ -167,6 +182,8 @@ const handleUpdateUser = async () => {
     // .number 在输入清空时会产生 ''，提交前归一化为整数，避免后端反序列化失败
     const data: any = { email: form.email, username: form.username, notes: form.notes, role: form.role, concurrency: form.concurrency, rpm_limit: toIntOrZero(form.rpm_limit), request_timeout_seconds: toIntOrZero(form.request_timeout_seconds) }
     if (form.password.trim()) data.password = form.password.trim()
+    // 只有后端回显过类型、或管理员改动了类型时才提交，避免旧后端/受限投影缺字段时把类型误写成默认值
+    if (props.user.user_type !== undefined || form.user_type !== 'normal') data.user_type = form.user_type
     // 提升为管理员属敏感操作：后端返回 STEP_UP_REQUIRED 时弹 TOTP 验证并重试
     await stepUp.run(() => adminAPI.users.update(userId, data))
     if (Object.keys(form.customAttributes).length > 0) await adminAPI.userAttributes.updateUserAttributeValues(userId, form.customAttributes)

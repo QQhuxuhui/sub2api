@@ -27,7 +27,9 @@ type User struct {
 	// ones listed in AllowedGroups. False keeps the default, where every public
 	// group is bindable.
 	RestrictPublicGroups bool
-	TokenVersion         int64 // Incremented on password change to invalidate existing tokens
+	// UserType 通用用户类型：UserTypeNormal（默认）/ UserTypeEnterprise。
+	UserType     string
+	TokenVersion int64 // Incremented on password change to invalidate existing tokens
 	// TokenVersionResolved indicates TokenVersion already contains the fingerprint-derived
 	// value expected in JWT claims and refresh-token state.
 	TokenVersionResolved bool
@@ -115,4 +117,15 @@ func (u *User) SetPassword(password string) error {
 
 func (u *User) CheckPassword(password string) bool {
 	return bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(password)) == nil
+}
+
+// 通用用户类型取值（代码固定，不可配置）。
+const (
+	UserTypeNormal     = "normal"
+	UserTypeEnterprise = "enterprise"
+)
+
+// ValidUserType 报告 s 是否为合法的用户类型。
+func ValidUserType(s string) bool {
+	return s == UserTypeNormal || s == UserTypeEnterprise
 }
