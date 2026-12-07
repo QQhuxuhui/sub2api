@@ -935,6 +935,47 @@ describe("admin SettingsView payment visible method controls", () => {
     wrapper.unmount();
   });
 
+  it("does not submit external links the admin did not edit (old backend or stale form)", async () => {
+    // An older backend omits the field entirely.
+    const { custom_external_links: _omit, ...oldBackendResponse } = {
+      ...baseSettingsResponse,
+      custom_external_links: [],
+    } as Record<string, unknown>;
+    getSettings.mockResolvedValue(oldBackendResponse);
+    updateSettings.mockClear();
+    const wrapper = mountView();
+    await flushPromises();
+
+    await wrapper.get('[data-testid="compact-home-toggle"]').setValue(true);
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    const payload = updateSettings.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    expect(payload).toBeDefined();
+    expect(payload.custom_external_links).toBeUndefined();
+    wrapper.unmount();
+  });
+
+  it("submits an empty list when the admin removes the last external link", async () => {
+    getSettings.mockResolvedValue({
+      ...baseSettingsResponse,
+      custom_external_links: [
+        { id: "monitor", label: "Monitor", url: "https://monitor.example.com/sso/start", icon_svg: "", visibility: "user", sort_order: 0 },
+      ],
+    });
+    updateSettings.mockClear();
+    const wrapper = mountView();
+    await flushPromises();
+
+    const section = wrapper.get('[data-testid="external-links-section"]');
+    await section.get('[data-testid="external-link-item"] button[title="admin.settings.externalLinks.remove"]').trigger("click");
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+
+    expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({ custom_external_links: [] }));
+    wrapper.unmount();
+  });
+
   it("submits the compact home page toggle", async () => {
     const wrapper = mountView();
     await flushPromises();

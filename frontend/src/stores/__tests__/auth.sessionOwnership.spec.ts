@@ -218,6 +218,20 @@ describe('auth store response ownership (cross-tab account switch)', () => {
     expect(JSON.parse(localStorage.getItem('auth_user') || 'null')?.id).toBe(userB.id)
   })
 
+  it('setToken (OAuth): a refresh of its own token during /auth/me is not treated as a switch', async () => {
+    getCurrentUser.mockImplementationOnce(async () => {
+      // The interceptor refreshed the already-expired OAuth token and retried with it.
+      localStorage.setItem('auth_token', 'token-a2')
+      return { data: { ...userA, run_mode: 'standard' }, config: { headers: { Authorization: 'Bearer token-a2' } } }
+    })
+    const store = useAuthStore()
+    await store.setToken('token-a')
+
+    expect(store.userTypeConfirmed).toBe(true)
+    expect(store.token).toBe('token-a2')
+    expect(JSON.parse(localStorage.getItem('auth_user') || 'null')?.id).toBe(userA.id)
+  })
+
   it('setToken (OAuth): without interference the session is established and confirmed', async () => {
     getCurrentUser.mockResolvedValueOnce({ data: { ...userA, run_mode: 'standard' } })
     const store = useAuthStore()

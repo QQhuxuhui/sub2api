@@ -12,6 +12,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -322,4 +323,27 @@ func TestAuthMeAndProfileExposeUserType(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
 	require.Equal(t, "enterprise", resp.Data["user_type"])
+}
+
+func TestRedirectWithFragmentEncodesOnce(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/cb", nil)
+	nonce := strings.Repeat("a", 43)
+	frag := url.Values{}
+	frag.Set("access_token", "tok")
+	frag.Set("redirect", "/external-login?nonce="+nonce)
+	redirectWithFragment(c, "https://tom.example.com/auth/oauth/callback", frag)
+
+	loc := rec.Header().Get("Location")
+	parts := strings.SplitN(loc, "#", 2)
+	require.Len(t, parts, 2)
+	require.Equal(t, "https://tom.example.com/auth/oauth/callback", parts[0])
+	require.NotContains(t, parts[1], "%25")
+	// The browser hands the raw fragment to the page, which decodes it exactly once.
+	parsed, err := url.ParseQuery(parts[1])
+	require.NoError(t, err)
+	require.Equal(t, "/external-login?nonce="+nonce, parsed.Get("redirect"))
+	require.Equal(t, "tok", parsed.Get("access_token"))
 }

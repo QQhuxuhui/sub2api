@@ -11605,6 +11605,20 @@ const claudeSyncedVersionLabel = computed(() => {
   });
 });
 
+// External links are submitted only when the admin actually changed them: a form loaded from
+// an older backend (no such field) or opened before another admin's edit must not overwrite
+// the stored links with its stale copy.
+let loadedExternalLinksJSON = "[]";
+function externalLinksForSave(): CustomExternalLink[] | undefined {
+  const current = form.custom_external_links.map(normalizeUserTypes);
+  return JSON.stringify(current) === loadedExternalLinksJSON ? undefined : current;
+}
+function snapshotExternalLinks(): void {
+  loadedExternalLinksJSON = JSON.stringify(
+    form.custom_external_links.map(normalizeUserTypes),
+  );
+}
+
 async function loadSettings() {
   loading.value = true;
   loadFailed.value = false;
@@ -11622,6 +11636,10 @@ async function loadSettings() {
     if (settings.openai_oauth_scheduling_rate_multiplier === null) {
       form.openai_oauth_scheduling_rate_multiplier = null;
     }
+    if (!Array.isArray(settings.custom_external_links)) {
+      form.custom_external_links = [];
+    }
+    snapshotExternalLinks();
     syncCaptchaProviderSelection();
     if (!form.claude_oauth_system_prompt_blocks?.trim()) {
       form.claude_oauth_system_prompt_blocks =
@@ -12093,7 +12111,7 @@ async function saveSettings() {
       table_default_page_size: form.table_default_page_size,
       table_page_size_options: form.table_page_size_options,
       custom_menu_items: form.custom_menu_items.map(normalizeUserTypes),
-      custom_external_links: form.custom_external_links.map(normalizeUserTypes),
+      custom_external_links: externalLinksForSave(),
       custom_endpoints: form.custom_endpoints,
       frontend_url: form.frontend_url,
       smtp_host: form.smtp_host,
@@ -12422,6 +12440,9 @@ async function saveSettings() {
     }
     if (updated.openai_oauth_scheduling_rate_multiplier === null) {
       form.openai_oauth_scheduling_rate_multiplier = null;
+    }
+    if (Array.isArray(updated.custom_external_links)) {
+      snapshotExternalLinks();
     }
     Object.assign(authSourceDefaults, buildAuthSourceDefaultsState(updated));
     form.default_platform_quotas = normalizePlatformQuotasMap(updated.default_platform_quotas);

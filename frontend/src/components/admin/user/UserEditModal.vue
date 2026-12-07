@@ -129,6 +129,8 @@ const roleOptions = computed(() => [
   { value: 'user', label: t('admin.users.roles.user') },
   { value: 'admin', label: t('admin.users.roles.admin') }
 ])
+// The type shown when the dialog was opened (normalised the same way as the form).
+const openedUserType = ref<UserType>('normal')
 const userTypeOptions = computed(() => [
   { value: 'normal', label: t('admin.users.userType.normal') },
   { value: 'enterprise', label: t('admin.users.userType.enterprise') }
@@ -149,6 +151,7 @@ const form = reactive({
 watch(() => props.user, (u) => {
   if (u) {
     Object.assign(form, { email: u.email, password: '', username: u.username || '', notes: u.notes || '', role: u.role || 'user', user_type: u.user_type === 'enterprise' ? 'enterprise' : 'normal', concurrency: u.concurrency, rpm_limit: u.rpm_limit ?? 0, request_timeout_seconds: u.request_timeout_seconds ?? 0, customAttributes: {} })
+    openedUserType.value = form.user_type
     passwordCopied.value = false
   }
 }, { immediate: true })
@@ -183,7 +186,9 @@ const handleUpdateUser = async () => {
     const data: any = { email: form.email, username: form.username, notes: form.notes, role: form.role, concurrency: form.concurrency, rpm_limit: toIntOrZero(form.rpm_limit), request_timeout_seconds: toIntOrZero(form.request_timeout_seconds) }
     if (form.password.trim()) data.password = form.password.trim()
     // 只有后端回显过类型、或管理员改动了类型时才提交，避免旧后端/受限投影缺字段时把类型误写成默认值
-    if (props.user.user_type !== undefined || form.user_type !== 'normal') data.user_type = form.user_type
+    // Only submit the type when the admin changed it in this dialog, so a save of other
+    // fields (e.g. notes) never reverts a type another admin set meanwhile.
+    if (form.user_type !== openedUserType.value) data.user_type = form.user_type
     // 提升为管理员属敏感操作：后端返回 STEP_UP_REQUIRED 时弹 TOTP 验证并重试
     await stepUp.run(() => adminAPI.users.update(userId, data))
     if (Object.keys(form.customAttributes).length > 0) await adminAPI.userAttributes.updateUserAttributeValues(userId, form.customAttributes)

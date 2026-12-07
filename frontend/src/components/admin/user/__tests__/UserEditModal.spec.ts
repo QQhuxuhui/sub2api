@@ -88,3 +88,45 @@ describe('UserEditModal concurrency', () => {
     expect(update).not.toHaveBeenCalled()
   })
 })
+
+describe('UserEditModal user type', () => {
+  beforeEach(() => {
+    update.mockReset()
+    showError.mockReset()
+    update.mockResolvedValue({})
+  })
+
+  const mountWithType = (userType?: 'normal' | 'enterprise') => mount(UserEditModal, {
+    props: {
+      show: true,
+      user: { id: 7, email: 'user@example.test', username: 'user', notes: '', role: 'user', concurrency: 1, rpm_limit: 0, user_type: userType } as never
+    },
+    global: {
+      stubs: {
+        BaseDialog: { props: ['show', 'title'], template: '<div v-if="show"><slot /><slot name="footer" /></div>' },
+        Select: true,
+        Icon: true,
+        UserAttributeForm: true,
+        TotpStepUpDialog: true
+      }
+    }
+  })
+
+  it('omits user_type when the admin did not change it (no revert of a concurrent change)', async () => {
+    const wrapper = mountWithType('normal')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    expect(update).toHaveBeenCalledTimes(1)
+    expect(update.mock.calls[0][1]).not.toHaveProperty('user_type')
+  })
+
+  it('submits user_type when the admin changed it', async () => {
+    const wrapper = mountWithType('normal')
+    ;(wrapper.vm as unknown as { form: { user_type: string } }).form.user_type = 'enterprise'
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    expect(update).toHaveBeenCalledWith(7, expect.objectContaining({ user_type: 'enterprise' }))
+  })
+})

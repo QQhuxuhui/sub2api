@@ -216,6 +216,22 @@ describe('ExternalLoginView', () => {
     expect(fakeLocation.replace).toHaveBeenCalledWith(REDIRECT_URL)
   })
 
+  it('a retry after another tab switched account does not reuse the challenge for the new account', async () => {
+    adapter
+      .mockRejectedValueOnce(httpError(500, { code: 500, message: 'internal error' }))
+      .mockResolvedValueOnce(ok({ redirect_url: redirectFor(8) }))
+    const { wrapper } = await mountAt(`?nonce=${NONCE}`)
+    expect(messageOf(wrapper)).toBe('externalLogin.failed')
+
+    persistSession(8, 'token-b') // another tab signed in as B
+    await wrapper.get('[data-testid="external-login-retry"]').trigger('click')
+    await flushPromises()
+
+    expect(adapter).toHaveBeenCalledTimes(1)
+    expect(fakeLocation.replace).not.toHaveBeenCalled()
+    expect(messageOf(wrapper)).toBe('externalLogin.accountChanged')
+  })
+
   it('shows a retry button on rate limiting and network errors', async () => {
     adapter.mockRejectedValueOnce(httpError(429, { code: 429, message: 'too many requests' }))
     const first = await mountAt(`?nonce=${NONCE}`)

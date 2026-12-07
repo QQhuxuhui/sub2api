@@ -524,15 +524,17 @@ export const useAuthStore = defineStore('auth', () => {
       const response = await authAPI.getCurrentUser()
       const { run_mode: responseRunMode, ...userData } = response.data
 
-      if (establishing && establishingReplaced()) {
-        // Another tab signed in (or out) before this result arrived: do not write it over
-        // the newer session.
-        throw sessionChangedError()
-      }
-
       // The token the (possibly refreshed and retried) request actually carried; fall back to
       // the token persisted at send time when the response does not expose its config.
       const carriedToken = bearerOf(response) ?? sentToken
+
+      if (establishing && localStorage.getItem(AUTH_TOKEN_KEY) !== carriedToken) {
+        // Another tab signed in (or out) before this result arrived: do not write it over
+        // the newer session. A refresh of this session's own token is not a replacement:
+        // the retried request carries the refreshed token, which is the persisted one.
+        throw sessionChangedError()
+      }
+
       if (!establishing && (localStorage.getItem(AUTH_TOKEN_KEY) !== carriedToken || !isSameSession(sentUserId, userData.id))) {
         // The persisted token is no longer the one this response was authenticated with
         // (another tab signed in, possibly before publishing its user): the response cannot be
@@ -542,12 +544,10 @@ export const useAuthStore = defineStore('auth', () => {
         return user.value ?? userData
       }
 
-      if (!establishing) {
-        // The request was authenticated with the persisted token (possibly set by another
-        // tab). Align this tab's in-memory session with it so the user, the confirmed type
-        // and the token used elsewhere (e.g. embedded pages) all belong to one account.
-        syncSessionFromStorage()
-      }
+      // The request was authenticated with the persisted token (possibly refreshed, or set by
+      // another tab). Align this tab's in-memory session with it so the user, the confirmed
+      // type and the token used elsewhere (e.g. embedded pages) all belong to one account.
+      syncSessionFromStorage()
       if (responseRunMode) {
         runMode.value = responseRunMode
       }

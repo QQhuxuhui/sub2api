@@ -88,6 +88,7 @@ const message = computed(() => {
 })
 
 let inFlight = false
+let challengeOwnerId: number | null | undefined
 
 async function issue(): Promise<void> {
   if (!nonce) {
@@ -98,8 +99,17 @@ async function issue(): Promise<void> {
   inFlight = true
   state.value = 'loading'
 
-  // Ownership snapshot: the ticket must be used only by the account that requested it.
+  // Ownership: the monitor challenge (nonce) belongs to the account that first requested a
+  // ticket on this page. Retries must not hand it to another account a different tab signed
+  // in as meanwhile.
   const sentUserId = readPersistedAuthUserId()
+  if (challengeOwnerId === undefined) {
+    challengeOwnerId = sentUserId
+  } else if (sentUserId === null || sentUserId !== challengeOwnerId) {
+    state.value = 'accountChanged'
+    inFlight = false
+    return
+  }
 
   try {
     const { redirect_url: redirectUrl } = await issueExternalLoginTicket(nonce)

@@ -859,10 +859,18 @@ func redirectWithFragment(c *gin.Context, frontendCallback string, fragment url.
 		c.Redirect(http.StatusFound, linuxDoOAuthDefaultRedirectTo)
 		return
 	}
-	u.Fragment = fragment.Encode()
+	// fragment.Encode() is already percent-encoded. Assigning it to u.Fragment would make
+	// u.String() escape the '%' again (redirect=%252F...), so the frontend, which decodes the
+	// fragment once, could never recover the original redirect path. Append it verbatim.
+	u.Fragment = ""
+	u.RawFragment = ""
+	location := u.String()
+	if encoded := fragment.Encode(); encoded != "" {
+		location += "#" + encoded
+	}
 	c.Header("Cache-Control", "no-store")
 	c.Header("Pragma", "no-cache")
-	c.Redirect(http.StatusFound, u.String())
+	c.Redirect(http.StatusFound, location)
 }
 
 func firstNonEmpty(values ...string) string {
