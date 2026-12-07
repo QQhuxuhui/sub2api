@@ -679,6 +679,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	ruleSwitchCount := 0
 	failoverTracker := newAnthropicFailoverTracker(h.anthropicFailoverPolicyService, subject.UserID, apiKey.ID)
 	defer failoverTracker.finish(c)
+	// 优先级磁性：本请求回流过一次即按换号待遇计费，兜底分组切换不重置。
+	stickyMagnetReturned := false
 
 	for {
 		fs := NewFailoverState(h.maxAccountSwitches, hasBoundSession)
@@ -751,7 +753,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 			}
 			account := selection.Account
-			if service.AnthropicStickyMagnetReturnedFromContext(c.Request.Context()) { // 优先级磁性回流：沿用换号的缓存计费待遇
+			stickyMagnetReturned = stickyMagnetReturned || service.AnthropicStickyMagnetReturnedFromContext(c.Request.Context())
+			if stickyMagnetReturned { // 优先级磁性回流：沿用换号的缓存计费待遇
 				fs.ForceCacheBilling = true
 			}
 			setOpsSelectedAccount(c, account.ID, account.Platform)
