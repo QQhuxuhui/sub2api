@@ -522,3 +522,25 @@ func TestStickyMagnet_ServiceWrapsOnlyGatewayCache(t *testing.T) {
 	NewAnthropicStickyMagnetService(newFailoverSettingRepo(), nil, gw2)
 	require.Same(t, GatewayCache(inner), gw2.cache, "无存储时不包装")
 }
+
+func TestStickyMagnet_FreshLoadAfterSlotBlocksOvershoot(t *testing.T) {
+	// 缓存读数 40% 低于阈值 50；抢槽后实时读数（含本请求）6/10，扣除自己是 50%，不再低于阈值。
+	f := newMagnetFixture(t, map[string]int64{"s": 3})
+	f.conc.loadMap = map[int64]*AccountLoadInfo{
+		1: {AccountID: 1, LoadRate: 40, CurrentConcurrency: 6},
+		2: {AccountID: 2, LoadRate: 100},
+	}
+	scope := f.scope(AnthropicStickyMagnetModeApply)
+	scope.Threshold = 50
+	res := f.selectAccount(t, f.ctx(scope), "s", nil)
+	require.Equal(t, int64(3), res.Account.ID, "并发会话已占槽时不得越过阈值回流")
+	require.Equal(t, int64(3), f.mem.binding("s"))
+	require.False(t, f.mem.cooldown["s"])
+
+	// 实时读数扣除自己后 40%：允许回流。
+	f2 := newMagnetFixture(t, map[string]int64{"s": 3})
+	f2.conc.loadMap = map[int64]*AccountLoadInfo{1: {AccountID: 1, LoadRate: 40, CurrentConcurrency: 5}}
+	scope2 := f2.scope(AnthropicStickyMagnetModeApply)
+	scope2.Threshold = 50
+	require.Equal(t, int64(1), f2.selectAccount(t, f2.ctx(scope2), "s", nil).Account.ID)
+}

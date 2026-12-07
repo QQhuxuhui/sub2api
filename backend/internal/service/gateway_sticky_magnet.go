@@ -269,6 +269,16 @@ func (s *GatewayService) anthropicStickyMagnetTryReturn(ctx context.Context, in 
 		if err != nil || slot == nil || !slot.Acquired {
 			continue
 		}
+		// The batch load above may come from a short-lived cache shared by
+		// concurrent sessions. Re-read it now that this request holds a slot:
+		// two sessions racing for the same target each see the other's slot,
+		// so together they can not push it past the threshold.
+		if !s.stickyMagnetLoadStillUnderThreshold(ctx, target.account, scope.Threshold) {
+			if slot.ReleaseFunc != nil {
+				slot.ReleaseFunc()
+			}
+			continue
+		}
 		if !s.checkAndRegisterSession(ctx, target.account, in.sessionHash) {
 			if slot.ReleaseFunc != nil {
 				slot.ReleaseFunc()
@@ -317,6 +327,29 @@ func (s *GatewayService) anthropicStickyMagnetTryReturn(ctx context.Context, in 
 		}
 	}
 	return nil
+}
+
+// stickyMagnetLoadStillUnderThreshold reads the target's load bypassing the
+// cache, after this request acquired a slot on it, and checks the load of
+// everyone else against the threshold. An unreadable load counts as over.
+func (s *GatewayService) stickyMagnetLoadStillUnderThreshold(ctx context.Context, account *Account, threshold int) bool {
+	factor := account.EffectiveLoadFactor()
+	if factor <= 0 {
+		return true
+	}
+	loads, err := s.concurrencyService.GetAccountsLoadBatchFresh(ctx, []AccountWithConcurrency{{ID: account.ID, MaxConcurrency: factor}})
+	if err != nil {
+		return false
+	}
+	info := loads[account.ID]
+	if info == nil {
+		return true
+	}
+	others := info.CurrentConcurrency - 1 + info.WaitingCount
+	if others < 0 {
+		others = 0
+	}
+	return others*100/factor < threshold
 }
 
 func removeAccountWithLoad(accounts []accountWithLoad, accountID int64) []accountWithLoad {
