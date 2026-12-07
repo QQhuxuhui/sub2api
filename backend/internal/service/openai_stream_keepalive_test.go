@@ -243,6 +243,7 @@ func runOpenAIKeepaliveBridgeTurn(t *testing.T, body io.ReadCloser, turn int) (*
 	result, err := svc.proxyOpenAIWSHTTPBridgeTurn(
 		context.Background(), c, account, "sk-test", payload, len(payload),
 		"gpt-5", "", "", "", "", turn,
+		nil,
 		func(message []byte) error {
 			writes = append(writes, append([]byte(nil), message...))
 			return nil
