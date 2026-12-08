@@ -5,9 +5,14 @@ package service
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
@@ -220,9 +225,9 @@ func TestStickyMagnetHealth_AttemptNeedsEligibleAndSent(t *testing.T) {
 	MarkStickyMagnetUpstreamSent(ctx)
 	require.True(t, attempt.Counts())
 	require.True(t, attempt.CleanSuccess())
-	observeStickyMagnetPassthroughData(ctx, `{"type":"message_delta"}`)
+	observeStickyMagnetStreamData(ctx, `{"type":"message_delta"}`)
 	require.True(t, attempt.CleanSuccess())
-	observeStickyMagnetPassthroughData(ctx, `{"type":"error","error":{"type":"overloaded_error"}}`)
+	observeStickyMagnetStreamData(ctx, `{"type":"error","error":{"type":"overloaded_error"}}`)
 	require.False(t, attempt.CleanSuccess(), "透传流内 error 事件后不算成功")
 
 	ctx2, attempt2 := WithStickyMagnetAttempt(context.Background())
@@ -298,4 +303,26 @@ func TestStickyMagnetHealth_CompareBindApply(t *testing.T) {
 	require.Equal(t, int64(2), k.mem.binding("s"))
 	require.NoError(t, k.svc.BindStickySessionUnlessRebound(kctx, &k.gid, "s", 2, nil))
 	require.Positive(t, k.mem.expires["s:2"])
+}
+
+func TestStickyMagnetHealth_StandardStreamErrorFrameIsNoCleanSuccess(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	run := func(upstream string) (*StickyMagnetAttempt, error) {
+		ctx, attempt := WithStickyMagnetAttempt(context.Background())
+		MarkStickyMagnetUpstreamEligible(ctx)
+		MarkStickyMagnetUpstreamSent(ctx)
+		svc := newMinimalGatewayService()
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(upstream))}
+		_, err := svc.handleStreamingResponse(ctx, resp, c, &Account{ID: 1}, time.Now(), "model", "model", false)
+		return attempt, err
+	}
+	attempt, err := run(sseMessageStartFrame + "data: " + sseDataOnlyConcurrencyError + "\n\n" + "data: [DONE]\n\n")
+	require.NoError(t, err, "该序列在现有流程里以 nil 错误结束")
+	require.False(t, attempt.CleanSuccess(), "流内 error 帧后的 [DONE] 不得算成功")
+
+	attempt, err = run(sseMessageStartFrame + "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	require.NoError(t, err)
+	require.True(t, attempt.CleanSuccess())
 }

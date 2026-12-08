@@ -1044,6 +1044,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			lastEventHeartbeat = lastEventHeartbeat || commentOnly
 			return []string{strings.Join(lines, "\n") + "\n\n"}, "", nil, nil
 		}
+		observeStickyMagnetStreamData(ctx, dataLine) // 优先级磁性：流内 error 帧不算成功
 
 		if dataLine == "[DONE]" {
 			sawTerminalEvent = true

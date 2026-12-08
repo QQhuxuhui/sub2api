@@ -40,9 +40,9 @@ const (
 // store reads the same length.
 const StickyMagnetSessionWindowSize = 6
 
-// observeStickyMagnetPassthroughData / Event mark an upstream error event in
-// a passthrough stream (an error followed by [DONE] still ends "normally").
-func observeStickyMagnetPassthroughData(ctx context.Context, data string) {
+// observeStickyMagnetStreamData / Event mark an upstream error event in
+// a stream (an error frame followed by [DONE] still ends "normally").
+func observeStickyMagnetStreamData(ctx context.Context, data string) {
 	if strings.HasPrefix(data, "{") && gjson.Get(data, "type").String() == "error" {
 		markStickyMagnetStreamError(ctx)
 	}
