@@ -120,23 +120,28 @@ func (s *stickyMagnetSSEErrorScanner) line(line string) {
 	}
 	trimmed := strings.TrimRight(line, "\r\n")
 	switch {
-	case strings.TrimSpace(trimmed) == "":
+	case trimmed == "": // SSE: only an empty line ends the event
 		if s.lines > 0 {
 			s.finishEvent()
 		}
 		s.data.Reset()
 		s.lines = 0
 		s.overflow = false
-	case strings.HasPrefix(strings.TrimSpace(trimmed), "data:"):
+	case strings.HasPrefix(trimmed, "data:"):
 		if s.overflow {
 			return
 		}
-		part := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(trimmed), "data:"), " ")
+		part := strings.TrimPrefix(strings.TrimPrefix(trimmed, "data:"), " ")
 		if s.lines > 0 {
-			part = "\n" + part
+			if s.data.Len() >= stickyMagnetSSEScanLimit {
+				s.overflow = true
+				return
+			}
+			s.data.WriteByte('\n')
 		}
+		// Keep the bounded prefix (no copy of the whole line): the top-level
+		// type is read from it.
 		if room := stickyMagnetSSEScanLimit - s.data.Len(); len(part) > room {
-			// Keep the bounded prefix: the top-level type is read from it.
 			part = part[:room]
 			s.overflow = true
 		}

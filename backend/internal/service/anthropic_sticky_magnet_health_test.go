@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -342,6 +343,7 @@ func TestStickyMagnetHealth_PassthroughMultiLineErrorFrame(t *testing.T) {
 		return attempt
 	}
 	require.False(t, run("data: {\ndata: \"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\ndata: [DONE]\n\n").CleanSuccess(), "多行 data 组成的错误帧不得算成功")
+	require.False(t, run("data: {\n \ndata: \"type\":\"error\"}\n\ndata: [DONE]\n\n").CleanSuccess(), "只含空格的行不是事件边界")
 	require.True(t, run("data: {\"type\":\"message_start\"}\n\ndata: {\"type\":\"message_stop\"}\n\n").CleanSuccess())
 	// 正常事件里某一行恰好是嵌套的 {"type":"error"}：按整帧顶层 type 判断，不误判。
 	nested := "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"input\":\ndata: {\"type\":\"error\"}}}\n\n" +
@@ -429,4 +431,17 @@ func TestStickyMagnetHealth_CountTokensKeepsIneligibleBinding(t *testing.T) {
 	f.repo.accounts[0].Type = AccountTypeBedrock
 	f.failoverFrom(t, f.ctx(f.scope(AnthropicStickyMagnetModeApply)), 1)
 	require.Equal(t, int64(1), f.mem.binding("s"), "count_tokens（无 health）保持原有保留行为")
+}
+
+func TestStickyMagnetHealth_ScannerAllocationBounded(t *testing.T) {
+	ctx, _ := WithStickyMagnetAttempt(magnetScanCtx())
+	big := "data: " + strings.Repeat("x", 8<<20)
+	var ms1, ms2 runtime.MemStats
+	runtime.ReadMemStats(&ms1)
+	s := newStickyMagnetSSEErrorScanner(ctx)
+	s.line("data: {\"type\":")
+	s.line(big)
+	s.line("")
+	runtime.ReadMemStats(&ms2)
+	require.Less(t, ms2.TotalAlloc-ms1.TotalAlloc, uint64(1<<20), "续行很大时扫描只保留有界前缀，不复制整行")
 }
