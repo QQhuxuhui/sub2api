@@ -347,9 +347,12 @@ func TestStickyMagnetHealth_PassthroughMultiLineErrorFrame(t *testing.T) {
 	nested := "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"input\":\ndata: {\"type\":\"error\"}}}\n\n" +
 		"data: {\"type\":\"message_stop\"}\n\n"
 	require.True(t, run(nested).CleanSuccess(), "嵌套 type:error 不是上游错误")
-	// 超过扫描上限的事件不检查，照常透传。
-	big := "data: {\"type\":\"error\",\"pad\":\"" + strings.Repeat("x", stickyMagnetSSEScanLimit) + "\"}\n\ndata: {\"type\":\"message_stop\"}\n\n"
-	require.True(t, run(big).CleanSuccess())
+	// 超过扫描上限：从保留的前缀读顶层 type。
+	pad := strings.Repeat("x", stickyMagnetSSEScanLimit)
+	stop := "data: {\"type\":\"message_stop\"}\n\n"
+	require.False(t, run("data: {\"type\":\"error\",\"pad\":\""+pad+"\"}\n\n"+stop).CleanSuccess(), "超限错误帧不得算成功")
+	require.True(t, run("data: {\"type\":\"content_block_delta\",\"pad\":\""+pad+"\"}\n\n"+stop).CleanSuccess(), "超限正常帧照常成功")
+	require.False(t, run("data: {\"pad\":\""+pad+"\",\"type\":\"content_block_delta\"}\n\n"+stop).CleanSuccess(), "前缀里读不到 type：未知，不算成功")
 }
 
 func magnetScanCtx() context.Context {
@@ -376,6 +379,14 @@ func TestStickyMagnetHealth_StandardStreamMultiLineErrorFrame(t *testing.T) {
 	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(upstream))}
 	_, _ = svc.handleStreamingResponse(ctx, resp, c, &Account{ID: 1}, time.Now(), "model", "model", false)
 	require.False(t, attempt.CleanSuccess(), "标准流多行错误帧不得算成功")
+
+	ctx2, attempt2 := WithStickyMagnetAttempt(magnetScanCtx())
+	MarkStickyMagnetUpstreamEligible(ctx2)
+	MarkStickyMagnetUpstreamSent(ctx2)
+	big := sseMessageStartFrame + "data: {\"type\":\"error\",\"pad\":\"" + strings.Repeat("x", stickyMagnetSSEScanLimit) + "\"}\n\ndata: [DONE]\n\n"
+	resp2 := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(big))}
+	_, _ = svc.handleStreamingResponse(ctx2, resp2, c, &Account{ID: 1}, time.Now(), "model", "model", false)
+	require.False(t, attempt2.CleanSuccess(), "标准流超限错误帧不得算成功")
 }
 
 func TestStickyMagnetHealth_ResendResetsSentMark(t *testing.T) {

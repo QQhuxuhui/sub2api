@@ -91,6 +91,22 @@ type stickyMagnetSSEErrorScanner struct {
 
 // newStickyMagnetSSEErrorScanner returns nil (a no-op scanner) where nothing
 // is recorded, so streams outside the magnet copy nothing.
+// finishEvent checks the event's top-level type. A truncated event is read
+// from its prefix (gjson stops at the first top-level "type"); when the type
+// is not in the prefix the outcome is unknown and the attempt is no clean
+// success.
+func (s *stickyMagnetSSEErrorScanner) finishEvent() {
+	data := strings.TrimSpace(s.data.String())
+	if !s.overflow {
+		observeStickyMagnetStreamData(s.ctx, data)
+		return
+	}
+	typ := gjson.Get(data, "type")
+	if !strings.HasPrefix(data, "{") || !typ.Exists() || typ.String() == "error" {
+		MarkStickyMagnetStreamError(s.ctx)
+	}
+}
+
 func newStickyMagnetSSEErrorScanner(ctx context.Context) *stickyMagnetSSEErrorScanner {
 	if !stickyMagnetSSEScanEnabled(ctx) {
 		return nil
@@ -105,8 +121,8 @@ func (s *stickyMagnetSSEErrorScanner) line(line string) {
 	trimmed := strings.TrimRight(line, "\r\n")
 	switch {
 	case strings.TrimSpace(trimmed) == "":
-		if s.lines > 0 && !s.overflow {
-			observeStickyMagnetStreamData(s.ctx, strings.TrimSpace(s.data.String()))
+		if s.lines > 0 {
+			s.finishEvent()
 		}
 		s.data.Reset()
 		s.lines = 0
@@ -116,13 +132,13 @@ func (s *stickyMagnetSSEErrorScanner) line(line string) {
 			return
 		}
 		part := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(trimmed), "data:"), " ")
-		if s.data.Len()+len(part)+1 > stickyMagnetSSEScanLimit {
-			s.overflow = true
-			s.data.Reset()
-			return
-		}
 		if s.lines > 0 {
-			s.data.WriteByte('\n')
+			part = "\n" + part
+		}
+		if room := stickyMagnetSSEScanLimit - s.data.Len(); len(part) > room {
+			// Keep the bounded prefix: the top-level type is read from it.
+			part = part[:room]
+			s.overflow = true
 		}
 		s.data.WriteString(part)
 		s.lines++
