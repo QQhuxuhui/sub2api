@@ -3322,6 +3322,7 @@
           <label class="input-label">{{ t('common.status') }}</label>
           <Select v-model="form.status" :options="statusOptions" />
         </div>
+        <TempUnschedExemptToggle v-model="tempUnschedExempt" />
 
         <!-- Mixed Scheduling (only for antigravity accounts, read-only in edit mode) -->
         <div v-if="account?.platform === 'antigravity'" class="flex items-center gap-2">
@@ -3477,6 +3478,8 @@ import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
 import GrokModelDiagnosticsPanel from '@/components/account/GrokModelDiagnosticsPanel.vue'
 import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
+import TempUnschedExemptToggle from '@/components/account/TempUnschedExemptToggle.vue'
+import { applyTempUnschedExempt, readTempUnschedExempt } from '@/components/account/tempUnschedExempt'
 import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
 import CnBaseUrlPresets from '@/components/account/CnBaseUrlPresets.vue'
 import {
@@ -4154,6 +4157,9 @@ const upstreamBillingRateSyncEnabled = ref(false)
 const mixedScheduling = ref(false) // For antigravity accounts: enable mixed scheduling
 // 上游ID：直接上游声明请求标识的响应头名，留空不记录。
 const upstreamRequestIdHeader = ref('')
+const tempUnschedExempt = ref(false)
+let tempUnschedExemptNewlyEnabled = false
+
 const readUpstreamRequestIdHeader = (extra: unknown): string => {
   const value = (extra as Record<string, unknown> | undefined)?.upstream_request_id_header
   return typeof value === 'string' ? value : ''
@@ -4737,6 +4743,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
 	mixedScheduling.value = extra?.mixed_scheduling === true
 	allowOverages.value = extra?.allow_overages === true
 	upstreamRequestIdHeader.value = readUpstreamRequestIdHeader(extra)
+	tempUnschedExempt.value = readTempUnschedExempt(extra)
 	openAIImagesUrlToB64JsonEnabled.value = extra?.images_url_to_b64_json === true
 	openAIImageSizeTiers.value = readOpenAIImageSizeTiers(extra)
 	autoPause5hThreshold.value = typeof extra?.auto_pause_5h_threshold === 'number' ? extra.auto_pause_5h_threshold * 100 : null
@@ -5727,6 +5734,12 @@ const submitUpdateAccount = async (accountID: number, updatePayload: Record<stri
   try {
     let updatedAccount = await adminAPI.accounts.update(accountID, withAntigravityConfirmFlag(updatePayload))
     updatedAccount = await persistGrokMediaEligibility(accountID, updatedAccount)
+    if (tempUnschedExemptNewlyEnabled) {
+      // 刚开启「永不临时下线」：顺手清掉已有的临时下线状态(失败不影响保存)。
+      tempUnschedExemptNewlyEnabled = false
+      const cleared = await adminAPI.accounts.resetTempUnschedulable(accountID).then(() => true, () => false)
+      if (cleared) updatedAccount = { ...updatedAccount, temp_unschedulable_until: null }
+    }
     appStore.showSuccess(t('admin.accounts.accountUpdated'))
     emit('updated', updatedAccount)
     handleClose()
@@ -6528,6 +6541,8 @@ const handleSubmit = async () => {
       }
       updatePayload.extra = newExtra
     }
+
+    tempUnschedExemptNewlyEnabled = applyTempUnschedExempt(updatePayload, props.account.extra, tempUnschedExempt.value)
 
     const canContinue = await ensureAntigravityMixedChannelConfirmed(async () => {
       await submitUpdateAccount(accountID, updatePayload)

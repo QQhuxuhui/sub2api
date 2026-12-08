@@ -1220,6 +1220,11 @@ export default {
       mixedSchedulingHint: 'Enable to participate in Anthropic/Gemini group scheduling',
       mixedSchedulingTooltip:
         '!! WARNING !! Antigravity Claude and Anthropic Claude cannot be used in the same context. If you have both Anthropic and Antigravity accounts, enabling this option will cause frequent 400 errors. When enabled, please use the group feature to isolate Antigravity accounts from Anthropic accounts. Make sure you understand this before enabling!!',
+      tempUnschedExempt: {
+        label: 'Never temporarily unschedule',
+        tooltip:
+          'When on, upstream errors, network failures and temp-unschedulable rules never make this account temporarily unschedulable. While it keeps failing it is only moved to the end of the candidate list on this server, and recovers automatically. 429 rate limits and 529 overloads still cool down as usual.'
+      },
       aiCreditsBalance: 'AI Credits',
       allowOverages: 'Allow Overages (AI Credits)',
       allowOveragesTooltip:
