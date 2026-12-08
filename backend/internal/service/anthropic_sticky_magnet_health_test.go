@@ -308,7 +308,7 @@ func TestStickyMagnetHealth_CompareBindApply(t *testing.T) {
 func TestStickyMagnetHealth_StandardStreamErrorFrameIsNoCleanSuccess(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	run := func(upstream string) (*StickyMagnetAttempt, error) {
-		ctx, attempt := WithStickyMagnetAttempt(context.Background())
+		ctx, attempt := WithStickyMagnetAttempt(magnetScanCtx())
 		MarkStickyMagnetUpstreamEligible(ctx)
 		MarkStickyMagnetUpstreamSent(ctx)
 		svc := newMinimalGatewayService()
@@ -330,7 +330,7 @@ func TestStickyMagnetHealth_StandardStreamErrorFrameIsNoCleanSuccess(t *testing.
 func TestStickyMagnetHealth_PassthroughMultiLineErrorFrame(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	run := func(upstream string) *StickyMagnetAttempt {
-		ctx, attempt := WithStickyMagnetAttempt(context.Background())
+		ctx, attempt := WithStickyMagnetAttempt(magnetScanCtx())
 		MarkStickyMagnetUpstreamEligible(ctx)
 		MarkStickyMagnetUpstreamSent(ctx)
 		svc := newMinimalGatewayService()
@@ -343,6 +343,39 @@ func TestStickyMagnetHealth_PassthroughMultiLineErrorFrame(t *testing.T) {
 	}
 	require.False(t, run("data: {\ndata: \"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\ndata: [DONE]\n\n").CleanSuccess(), "多行 data 组成的错误帧不得算成功")
 	require.True(t, run("data: {\"type\":\"message_start\"}\n\ndata: {\"type\":\"message_stop\"}\n\n").CleanSuccess())
+	// 正常事件里某一行恰好是嵌套的 {"type":"error"}：按整帧顶层 type 判断，不误判。
+	nested := "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"input\":\ndata: {\"type\":\"error\"}}}\n\n" +
+		"data: {\"type\":\"message_stop\"}\n\n"
+	require.True(t, run(nested).CleanSuccess(), "嵌套 type:error 不是上游错误")
+	// 超过扫描上限的事件不检查，照常透传。
+	big := "data: {\"type\":\"error\",\"pad\":\"" + strings.Repeat("x", stickyMagnetSSEScanLimit) + "\"}\n\ndata: {\"type\":\"message_stop\"}\n\n"
+	require.True(t, run(big).CleanSuccess())
+}
+
+func magnetScanCtx() context.Context {
+	return WithAnthropicStickyMagnetHealth(context.Background(), &AnthropicStickyMagnetHealth{GroupID: 18})
+}
+
+func TestStickyMagnetHealth_ScannerOffOutsideMagnet(t *testing.T) {
+	ctx, _ := WithStickyMagnetAttempt(context.Background())
+	require.Nil(t, newStickyMagnetSSEErrorScanner(ctx), "磁性未开启的流不做任何拼接")
+	require.Nil(t, newStickyMagnetSSEErrorScanner(magnetScanCtx()), "没有尝试记录时也不拼接")
+	var nilScanner *stickyMagnetSSEErrorScanner
+	nilScanner.line("data: x") // no panic
+}
+
+func TestStickyMagnetHealth_StandardStreamMultiLineErrorFrame(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx, attempt := WithStickyMagnetAttempt(magnetScanCtx())
+	MarkStickyMagnetUpstreamEligible(ctx)
+	MarkStickyMagnetUpstreamSent(ctx)
+	svc := newMinimalGatewayService()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	upstream := sseMessageStartFrame + "data: {\ndata: \"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\ndata: [DONE]\n\n"
+	resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(upstream))}
+	_, _ = svc.handleStreamingResponse(ctx, resp, c, &Account{ID: 1}, time.Now(), "model", "model", false)
+	require.False(t, attempt.CleanSuccess(), "标准流多行错误帧不得算成功")
 }
 
 func TestStickyMagnetHealth_ResendResetsSentMark(t *testing.T) {

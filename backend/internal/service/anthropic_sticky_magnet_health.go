@@ -54,32 +54,77 @@ func observeStickyMagnetPassthroughEvent(ctx context.Context, line string) {
 	}
 }
 
-// stickyMagnetSSEErrorScanner joins the data lines of one SSE event (up to
-// the blank line) so an error frame split over several data lines is seen.
-type stickyMagnetSSEErrorScanner struct {
-	ctx   context.Context
-	data  strings.Builder
-	lines int
+// stickyMagnetSSEScanLimit bounds the data kept per SSE event for the error
+// check; larger events are not checked (error frames are small) and pass
+// through as before.
+const stickyMagnetSSEScanLimit = 64 << 10
+
+// stickyMagnetSSEScanEnabled: the check only matters where outcomes are
+// recorded, i.e. Messages requests of groups with the magnet on.
+func stickyMagnetSSEScanEnabled(ctx context.Context) bool {
+	return stickyMagnetAttemptFromContext(ctx) != nil && anthropicStickyMagnetHealthFromContext(ctx) != nil
 }
 
+// observeStickyMagnetSSEEventLines checks one complete SSE event (all its
+// lines) of the standard stream: the joined data's top-level type.
+func observeStickyMagnetSSEEventLines(ctx context.Context, lines []string) {
+	if !stickyMagnetSSEScanEnabled(ctx) {
+		return
+	}
+	scanner := stickyMagnetSSEErrorScanner{ctx: ctx}
+	for _, line := range lines {
+		scanner.line(line)
+	}
+	scanner.line("")
+}
+
+// stickyMagnetSSEErrorScanner joins the data lines of one SSE event (up to
+// the blank line) and checks the event's top-level type once, so neither an
+// error frame split over several data lines is missed nor a nested
+// {"type":"error"} inside one line of a normal event is taken for an error.
+type stickyMagnetSSEErrorScanner struct {
+	ctx      context.Context
+	data     strings.Builder
+	lines    int
+	overflow bool
+}
+
+// newStickyMagnetSSEErrorScanner returns nil (a no-op scanner) where nothing
+// is recorded, so streams outside the magnet copy nothing.
 func newStickyMagnetSSEErrorScanner(ctx context.Context) *stickyMagnetSSEErrorScanner {
+	if !stickyMagnetSSEScanEnabled(ctx) {
+		return nil
+	}
 	return &stickyMagnetSSEErrorScanner{ctx: ctx}
 }
 
 func (s *stickyMagnetSSEErrorScanner) line(line string) {
+	if s == nil {
+		return
+	}
 	trimmed := strings.TrimRight(line, "\r\n")
 	switch {
 	case strings.TrimSpace(trimmed) == "":
-		if s.lines > 1 {
+		if s.lines > 0 && !s.overflow {
 			observeStickyMagnetStreamData(s.ctx, strings.TrimSpace(s.data.String()))
 		}
 		s.data.Reset()
 		s.lines = 0
-	case strings.HasPrefix(trimmed, "data:"):
+		s.overflow = false
+	case strings.HasPrefix(strings.TrimSpace(trimmed), "data:"):
+		if s.overflow {
+			return
+		}
+		part := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(trimmed), "data:"), " ")
+		if s.data.Len()+len(part)+1 > stickyMagnetSSEScanLimit {
+			s.overflow = true
+			s.data.Reset()
+			return
+		}
 		if s.lines > 0 {
 			s.data.WriteByte('\n')
 		}
-		s.data.WriteString(strings.TrimPrefix(strings.TrimPrefix(trimmed, "data:"), " "))
+		s.data.WriteString(part)
 		s.lines++
 	}
 }
