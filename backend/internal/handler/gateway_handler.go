@@ -687,6 +687,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	defer failoverTracker.finish(c)
 	// 优先级磁性：本请求回流过一次即按换号待遇计费，兜底分组切换不重置。
 	stickyMagnetReturned := false
+	magnetOutcomes := newStickyMagnetOutcomes(reqModel, sessionKey) // 优先级磁性：真实上游成败
+	defer magnetOutcomes.finish(c)
 
 	for {
 		fs := NewFailoverState(h.maxAccountSwitches, hasBoundSession)
@@ -698,7 +700,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			h.anthropicCacheFillService.ScopeFor(c.Request.Context(), currentAPIKey.GroupID, subject.UserID, apiKey.ID, body, h.gatewayService.ResolveAnthropicCacheFillGroupID)))
 		c.Request = c.Request.WithContext(service.WithAnthropicSessionMergeScope(c.Request.Context(),
 			h.anthropicSessionMergeService.ScopeFor(c.Request.Context(), currentAPIKey.GroupID, subject.UserID, apiKey.ID, h.gatewayService.ResolveAnthropicCacheFillGroupID)))
-		c.Request = c.Request.WithContext(service.WithAnthropicStickyMagnetScope(c.Request.Context(), h.anthropicStickyMagnetScope(c, currentAPIKey.GroupID, platform, subject.UserID)))
+		c.Request = c.Request.WithContext(h.withAnthropicStickyMagnet(c, currentAPIKey.GroupID, platform, subject.UserID))
 
 		for {
 			attemptParsedReq, err := parsedReq.CloneForBody(body)
@@ -762,6 +764,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			if rejectSelectedAccountIfModerated(c, account.ID, selectionReleaseFunc(selection), h.anthropicSecurityAuditError) {
 				return
 			}
+			magnetOutcomes.selected(c, account)
 			stickyMagnetReturned = stickyMagnetReturned || service.AnthropicStickyMagnetReturnedFromContext(c.Request.Context())
 			if stickyMagnetReturned { // 优先级磁性回流：沿用换号的缓存计费待遇
 				fs.ForceCacheBilling = true
@@ -969,6 +972,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 			// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
 			writerSizeBeforeForward := c.Writer.Size()
+			requestCtx = magnetOutcomes.attemptContext(requestCtx)
 			if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {
 				result, err = h.antigravityGatewayService.Forward(requestCtx, c, account, attemptBody, hasBoundSession)
 			} else {
@@ -1114,6 +1118,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					// 任何真实内容，新账号的事件可以接在心跳后面。
 					if c.Writer.Size() != writerSizeBeforeForward {
 						if !failoverErr.SafeToFailoverAfterWrite {
+							magnetOutcomes.terminal(c, account, failoverErr)
 							h.handleFailoverExhausted(c, failoverErr, account.Platform, true)
 							return
 						}
@@ -1122,10 +1127,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					failoverTracker.note(failoverErr, account.ID, currentAPIKey.GroupID)
 					ruleSwitch := failoverErr.FailoverRuleID != ""
 					if ruleSwitch && ruleSwitchCount >= service.AnthropicFailoverPolicyFromContext(c.Request.Context()).MaxRuleSwitches() {
+						magnetOutcomes.terminal(c, account, failoverErr)
 						h.handleFailoverExhausted(c, failoverErr, account.Platform, streamStarted)
 						return
 					}
 					action := fs.HandleFailoverError(c.Request.Context(), h.gatewayService, account.ID, account.Platform, account.GetPoolModeRetryCount(), failoverErr)
+					magnetOutcomes.failover(c, account, failoverErr, action, fs)
 					switch action {
 					case FailoverContinue:
 						if ruleSwitch {
@@ -1178,6 +1185,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 				return
 			}
+
+			magnetOutcomes.success(c, account, result)
 
 			// RPM 计数递增（Forward 成功后）
 			// 注意：TOCTOU 竞态是已知且可接受的设计权衡，与 WindowCost 一致的 soft-limit 模式。

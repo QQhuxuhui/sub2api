@@ -18,6 +18,7 @@ import (
 // magnet store, like the real Redis keys.
 type magnetMem struct {
 	*mockGatewayCacheForPlatform
+	*magnetHealthMem
 
 	mu        sync.Mutex
 	bindings  map[string]int64
@@ -39,6 +40,7 @@ func newMagnetMem(bindings map[string]int64) *magnetMem {
 	}
 	return &magnetMem{
 		mockGatewayCacheForPlatform: &mockGatewayCacheForPlatform{},
+		magnetHealthMem:             newMagnetHealthMem(),
 		bindings:                    bindings,
 		cooldown:                    map[string]bool{},
 		observed:                    map[string]bool{},
@@ -137,7 +139,10 @@ func (m *magnetMem) MarkReturnObserved(_ context.Context, _ int64, session strin
 	return true, nil
 }
 
-func (m *magnetMem) CommitReturn(_ context.Context, _ int64, session string, expectedOld, newID int64, _ time.Duration, _ time.Duration) (StickyMagnetCommitResult, error) {
+func (m *magnetMem) CommitReturn(_ context.Context, groupID int64, session string, expectedOld, newID int64, _ time.Duration, _ time.Duration, health StickyMagnetHealthCheck) (StickyMagnetCommitResult, error) {
+	if m.unhealthy(groupID, session, newID, health) {
+		return StickyMagnetCommitUnhealthy, nil
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.commitErr != nil {
@@ -559,4 +564,113 @@ func TestStickyMagnet_UnlimitedAccountOnlyWithoutThreshold(t *testing.T) {
 	f2 := newMagnetFixture(t, map[string]int64{"s": 3})
 	f2.repo.accounts[0].Concurrency = 0
 	require.Equal(t, int64(1), f2.selectAccount(t, f2.ctx(f2.scope(AnthropicStickyMagnetModeApply)), "s", nil).Account.ID, "默认阈值 100% 时照常回流")
+}
+
+// magnetHealthMem mirrors the Redis health scripts in memory.
+type magnetHealthMem struct {
+	hmu       sync.Mutex
+	streak    map[string]int
+	results   map[string][]string // newest first, "f:<ms>" / "s:<ms>"
+	logOnce   map[string]bool
+	healthErr error
+	writes    int
+}
+
+func newMagnetHealthMem() *magnetHealthMem {
+	return &magnetHealthMem{streak: map[string]int{}, results: map[string][]string{}, logOnce: map[string]bool{}}
+}
+
+func magnetStreakKey(accountID int64, model string) string {
+	return fmt.Sprintf("%d:%s", accountID, model)
+}
+func magnetResultsKey(groupID int64, session string, accountID int64) string {
+	return fmt.Sprintf("%d:%s:%d", groupID, session, accountID)
+}
+
+func (h *magnetHealthMem) record(event StickyMagnetHealthEvent, kind string) error {
+	h.hmu.Lock()
+	defer h.hmu.Unlock()
+	if h.healthErr != nil {
+		return h.healthErr
+	}
+	h.writes++
+	k := magnetStreakKey(event.AccountID, event.Model)
+	if kind == "f" {
+		h.streak[k]++
+	} else {
+		delete(h.streak, k)
+	}
+	if event.SessionHash != "" {
+		rk := magnetResultsKey(event.GroupID, event.SessionHash, event.AccountID)
+		list := append([]string{fmt.Sprintf("%s:%d", kind, event.At.UnixMilli())}, h.results[rk]...)
+		if len(list) > event.WindowSize {
+			list = list[:event.WindowSize]
+		}
+		h.results[rk] = list
+	}
+	return nil
+}
+
+func (h *magnetHealthMem) RecordHealthFailure(_ context.Context, event StickyMagnetHealthEvent) error {
+	return h.record(event, "f")
+}
+
+func (h *magnetHealthMem) RecordHealthSuccess(_ context.Context, event StickyMagnetHealthEvent) error {
+	return h.record(event, "s")
+}
+
+func (h *magnetHealthMem) counts(groupID int64, session, model string, accountID int64, windowStart time.Time) StickyMagnetHealthCounts {
+	var c StickyMagnetHealthCounts
+	if model != "" {
+		c.ModelFailures = h.streak[magnetStreakKey(accountID, model)]
+	}
+	if session != "" {
+		for _, it := range h.results[magnetResultsKey(groupID, session, accountID)] {
+			var ms int64
+			fmt.Sscanf(it[2:], "%d", &ms)
+			if ms < windowStart.UnixMilli() {
+				continue
+			}
+			if it[0] == 'f' {
+				c.SessionFailures++
+			} else {
+				c.SessionSuccesses++
+			}
+		}
+	}
+	return c
+}
+
+func (h *magnetHealthMem) ReadHealth(_ context.Context, groupID int64, session, model string, ids []int64, windowStart time.Time) (map[int64]StickyMagnetHealthCounts, error) {
+	h.hmu.Lock()
+	defer h.hmu.Unlock()
+	if h.healthErr != nil {
+		return nil, h.healthErr
+	}
+	out := map[int64]StickyMagnetHealthCounts{}
+	for _, id := range ids {
+		out[id] = h.counts(groupID, session, model, id, windowStart)
+	}
+	return out, nil
+}
+
+func (h *magnetHealthMem) MarkLogOnce(_ context.Context, key string, _ time.Duration) (bool, error) {
+	h.hmu.Lock()
+	defer h.hmu.Unlock()
+	if h.logOnce[key] {
+		return false, nil
+	}
+	h.logOnce[key] = true
+	return true, nil
+}
+
+// unhealthy is the CommitReturn recheck.
+func (h *magnetHealthMem) unhealthy(groupID int64, session string, accountID int64, check StickyMagnetHealthCheck) bool {
+	h.hmu.Lock()
+	defer h.hmu.Unlock()
+	c := h.counts(groupID, session, check.Model, accountID, check.WindowStart)
+	if c.ModelFailures >= check.ModelFailThreshold {
+		return true
+	}
+	return c.SessionFailures >= check.SessionFailMin && c.SessionFailures > c.SessionSuccesses
 }

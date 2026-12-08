@@ -4,6 +4,7 @@ package handler
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -25,6 +26,7 @@ type magnetHandlerMem struct {
 	mu       sync.Mutex
 	bindings map[string]int64
 	cooldown map[string]bool
+	h        *magnetHealthMem
 }
 
 func (m *magnetHandlerMem) GetSessionAccountID(_ context.Context, _ int64, s string) (int64, error) {
@@ -83,7 +85,10 @@ func (m *magnetHandlerMem) InReturnCooldown(_ context.Context, _ int64, s string
 func (m *magnetHandlerMem) MarkReturnObserved(context.Context, int64, string, time.Duration) (bool, error) {
 	return true, nil
 }
-func (m *magnetHandlerMem) CommitReturn(_ context.Context, _ int64, s string, old, id int64, _ time.Duration, _ time.Duration) (service.StickyMagnetCommitResult, error) {
+func (m *magnetHandlerMem) CommitReturn(_ context.Context, gid int64, s string, old, id int64, _ time.Duration, _ time.Duration, health service.StickyMagnetHealthCheck) (service.StickyMagnetCommitResult, error) {
+	if m.health().unhealthy(gid, s, id, health) {
+		return service.StickyMagnetCommitUnhealthy, nil
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cur := m.bindings[s]
@@ -109,7 +114,8 @@ type magnetUpstream struct {
 	calls  []int64
 }
 
-func (u *magnetUpstream) DoWithTLS(_ *http.Request, _ string, accountID int64, _ int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+func (u *magnetUpstream) DoWithTLS(req *http.Request, _ string, accountID int64, _ int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	service.MarkStickyMagnetUpstreamSent(req.Context()) // like the real transport
 	u.mu.Lock()
 	u.calls = append(u.calls, accountID)
 	status := u.status[accountID]
@@ -132,7 +138,21 @@ func ioNopCloser(s string) nopReadCloser { return nopReadCloser{strings.NewReade
 
 const magnetSession = "11111111-2222-3333-4444-555555555555"
 
+type magnetEnv struct {
+	h        *GatewayHandler
+	mem      *magnetHandlerMem
+	upstream *magnetUpstream
+	key      *service.APIKey
+}
+
 func runMagnetMessages(t *testing.T, bound int64, status map[int64]int) (*magnetHandlerMem, *magnetUpstream) {
+	t.Helper()
+	env := newMagnetEnv(t, bound, status)
+	require.Equal(t, http.StatusOK, env.run(t))
+	return env.mem, env.upstream
+}
+
+func newMagnetEnv(t *testing.T, bound int64, status map[int64]int) *magnetEnv {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	groupID := int64(9500)
@@ -173,6 +193,13 @@ func runMagnetMessages(t *testing.T, bound int64, status map[int64]int) (*magnet
 		concurrencyHelper:            NewConcurrencyHelper(service.NewConcurrencyService(&fakeConcurrencyCache{}), SSEPingFormatClaude, 0),
 		anthropicStickyMagnetService: magnet,
 	}
+	key := &service.APIKey{ID: 9503, UserID: 9504, GroupID: &groupID, Group: group, User: &service.User{ID: 9504, Balance: 100}}
+	return &magnetEnv{h: h, mem: mem, upstream: upstream, key: key}
+}
+
+// run sends one Messages request of the session and returns the status.
+func (e *magnetEnv) run(t *testing.T) int {
+	t.Helper()
 	body := `{"model":"claude-sonnet-4.5","max_tokens":16,"stream":false,"metadata":{"user_id":"{\"device_id\":\"d\",\"account_uuid\":\"\",\"session_id\":\"` + magnetSession + `\"}"},"messages":[{"role":"user","content":"hi"}]}`
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -180,13 +207,11 @@ func runMagnetMessages(t *testing.T, bound int64, status map[int64]int) (*magnet
 	t.Cleanup(cancel)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)).WithContext(ctx)
 	c.Request.Header.Set("Content-Type", "application/json")
-	key := &service.APIKey{ID: 9503, UserID: 9504, GroupID: &groupID, Group: group, User: &service.User{ID: 9504, Balance: 100}}
-	c.Set(string(middleware.ContextKeyAPIKey), key)
+	c.Set(string(middleware.ContextKeyAPIKey), e.key)
 	c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 9504})
 
-	h.Messages(c)
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	return mem, upstream
+	e.h.Messages(c)
+	return rec.Code
 }
 
 // magnetAccountRepo absorbs the 529 overload mark so the account stays
@@ -253,4 +278,220 @@ func TestStickyMagnetScopeSkipsForcedPlatform(t *testing.T) {
 
 	var nilHandler *GatewayHandler
 	require.Nil(t, nilHandler.anthropicStickyMagnetScope(c, &groupID, service.PlatformAnthropic, 2))
+}
+
+// magnetHealthMem mirrors the Redis health scripts in memory.
+type magnetHealthMem struct {
+	hmu       sync.Mutex
+	streak    map[string]int
+	results   map[string][]string // newest first, "f:<ms>" / "s:<ms>"
+	logOnce   map[string]bool
+	healthErr error
+	writes    int
+}
+
+func newMagnetHealthMem() *magnetHealthMem {
+	return &magnetHealthMem{streak: map[string]int{}, results: map[string][]string{}, logOnce: map[string]bool{}}
+}
+
+func magnetStreakKey(accountID int64, model string) string {
+	return fmt.Sprintf("%d:%s", accountID, model)
+}
+func magnetResultsKey(groupID int64, session string, accountID int64) string {
+	return fmt.Sprintf("%d:%s:%d", groupID, session, accountID)
+}
+
+func (h *magnetHealthMem) record(event service.StickyMagnetHealthEvent, kind string) error {
+	h.hmu.Lock()
+	defer h.hmu.Unlock()
+	if h.healthErr != nil {
+		return h.healthErr
+	}
+	h.writes++
+	k := magnetStreakKey(event.AccountID, event.Model)
+	if kind == "f" {
+		h.streak[k]++
+	} else {
+		delete(h.streak, k)
+	}
+	if event.SessionHash != "" {
+		rk := magnetResultsKey(event.GroupID, event.SessionHash, event.AccountID)
+		list := append([]string{fmt.Sprintf("%s:%d", kind, event.At.UnixMilli())}, h.results[rk]...)
+		if len(list) > event.WindowSize {
+			list = list[:event.WindowSize]
+		}
+		h.results[rk] = list
+	}
+	return nil
+}
+
+func (h *magnetHealthMem) RecordHealthFailure(_ context.Context, event service.StickyMagnetHealthEvent) error {
+	return h.record(event, "f")
+}
+
+func (h *magnetHealthMem) RecordHealthSuccess(_ context.Context, event service.StickyMagnetHealthEvent) error {
+	return h.record(event, "s")
+}
+
+func (h *magnetHealthMem) counts(groupID int64, session, model string, accountID int64, windowStart time.Time) service.StickyMagnetHealthCounts {
+	var c service.StickyMagnetHealthCounts
+	if model != "" {
+		c.ModelFailures = h.streak[magnetStreakKey(accountID, model)]
+	}
+	if session != "" {
+		for _, it := range h.results[magnetResultsKey(groupID, session, accountID)] {
+			var ms int64
+			fmt.Sscanf(it[2:], "%d", &ms)
+			if ms < windowStart.UnixMilli() {
+				continue
+			}
+			if it[0] == 'f' {
+				c.SessionFailures++
+			} else {
+				c.SessionSuccesses++
+			}
+		}
+	}
+	return c
+}
+
+func (h *magnetHealthMem) ReadHealth(_ context.Context, groupID int64, session, model string, ids []int64, windowStart time.Time) (map[int64]service.StickyMagnetHealthCounts, error) {
+	h.hmu.Lock()
+	defer h.hmu.Unlock()
+	if h.healthErr != nil {
+		return nil, h.healthErr
+	}
+	out := map[int64]service.StickyMagnetHealthCounts{}
+	for _, id := range ids {
+		out[id] = h.counts(groupID, session, model, id, windowStart)
+	}
+	return out, nil
+}
+
+func (h *magnetHealthMem) MarkLogOnce(_ context.Context, key string, _ time.Duration) (bool, error) {
+	h.hmu.Lock()
+	defer h.hmu.Unlock()
+	if h.logOnce[key] {
+		return false, nil
+	}
+	h.logOnce[key] = true
+	return true, nil
+}
+
+// unhealthy is the CommitReturn recheck.
+func (h *magnetHealthMem) unhealthy(groupID int64, session string, accountID int64, check service.StickyMagnetHealthCheck) bool {
+	h.hmu.Lock()
+	defer h.hmu.Unlock()
+	c := h.counts(groupID, session, check.Model, accountID, check.WindowStart)
+	if c.ModelFailures >= check.ModelFailThreshold {
+		return true
+	}
+	return c.SessionFailures >= check.SessionFailMin && c.SessionFailures > c.SessionSuccesses
+}
+
+func (m *magnetHandlerMem) health() *magnetHealthMem {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.h == nil {
+		m.h = newMagnetHealthMem()
+	}
+	return m.h
+}
+func (m *magnetHandlerMem) RecordHealthFailure(ctx context.Context, e service.StickyMagnetHealthEvent) error {
+	return m.health().RecordHealthFailure(ctx, e)
+}
+func (m *magnetHandlerMem) RecordHealthSuccess(ctx context.Context, e service.StickyMagnetHealthEvent) error {
+	return m.health().RecordHealthSuccess(ctx, e)
+}
+func (m *magnetHandlerMem) ReadHealth(ctx context.Context, gid int64, s, model string, ids []int64, ws time.Time) (map[int64]service.StickyMagnetHealthCounts, error) {
+	return m.health().ReadHealth(ctx, gid, s, model, ids, ws)
+}
+func (m *magnetHandlerMem) MarkLogOnce(ctx context.Context, key string, ttl time.Duration) (bool, error) {
+	return m.health().MarkLogOnce(ctx, key, ttl)
+}
+
+// The 12-08 incident: the cheap account keeps failing while staying
+// schedulable. The binding is kept for occasional failures, then given up so
+// later requests stop starting on the failing account.
+func TestGatewayMessagesStickyMagnetLeavesPersistentlyFailingAccount(t *testing.T) {
+	env := newMagnetEnv(t, 9501, map[int64]int{9501: 529})
+	for i := 1; i <= 2; i++ {
+		require.Equal(t, http.StatusOK, env.run(t))
+		require.Equal(t, int64(9501), env.mem.bindings[magnetSession], "第 %d 次失败仍保留", i)
+	}
+	require.Equal(t, http.StatusOK, env.run(t))
+	require.Equal(t, int64(9502), env.mem.bindings[magnetSession], "原号连续失败 3 次后改绑")
+
+	env.upstream.mu.Lock()
+	env.upstream.calls = nil
+	env.upstream.mu.Unlock()
+	require.Equal(t, http.StatusOK, env.run(t))
+	require.Equal(t, []int64{9502}, env.upstream.calls, "之后的请求不再先打失败号，也不回流到它")
+}
+
+func TestGatewayMessagesStickyMagnetRecordsRealOutcomes(t *testing.T) {
+	env := newMagnetEnv(t, 0, nil)
+	require.Equal(t, http.StatusOK, env.run(t))
+	h := env.mem.health()
+	require.Positive(t, h.writes, "真实上游成功应写入健康信号")
+}
+
+func TestStickyMagnetOutcomesPendingSameAccountRetry(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	mem := &magnetHandlerMem{bindings: map[string]int64{}, cooldown: map[string]bool{}}
+	groupID := int64(9600)
+	group := &service.Group{ID: groupID, Hydrated: true, Platform: service.PlatformAnthropic, Status: service.StatusActive}
+	magnet := service.NewAnthropicStickyMagnetService(newMagnetSettingRepo(), mem, nil)
+	_, err := magnet.UpdateConfig(context.Background(), service.AnthropicStickyMagnetConfig{Groups: []service.AnthropicStickyMagnetGroupRule{{GroupID: groupID, Mode: "apply"}}})
+	require.NoError(t, err)
+	resolve := func(context.Context, *int64) *service.Group { return group }
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c.Request = c.Request.WithContext(service.WithAnthropicStickyMagnetHealth(c.Request.Context(), magnet.HealthFor(context.Background(), &groupID, service.PlatformAnthropic, resolve)))
+
+	a := &service.Account{ID: 1, Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey}
+	b := &service.Account{ID: 2, Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey}
+	fs := NewFailoverState(3, true)
+	failErr := &service.UpstreamFailoverError{StatusCode: 503, RetryableOnSameAccount: true}
+	streak := func(id int64) int {
+		got, err := mem.ReadHealth(context.Background(), groupID, "", "m", []int64{id}, time.Now().Add(-time.Hour))
+		require.NoError(t, err)
+		return got[id].ModelFailures
+	}
+	sentAttempt := func(o *stickyMagnetOutcomes) {
+		ctx := o.attemptContext(c.Request.Context())
+		service.MarkStickyMagnetUpstreamSent(ctx)
+		service.MarkStickyMagnetUpstreamEligible(ctx)
+	}
+
+	// 计划同号重试，下一轮实际换到别号：原号结算一次失败。
+	o := newStickyMagnetOutcomes("m", "")
+	sentAttempt(o)
+	o.failover(c, a, failErr, FailoverContinue, fs)
+	require.Zero(t, streak(1), "挂起，暂不结算")
+	o.selected(c, b)
+	require.Equal(t, 1, streak(1))
+
+	// 同号重试后成功：不记失败，记成功。
+	o2 := newStickyMagnetOutcomes("m", "")
+	sentAttempt(o2)
+	o2.failover(c, a, failErr, FailoverContinue, fs)
+	o2.selected(c, a)
+	sentAttempt(o2)
+	o2.success(c, a, &service.ForwardResult{})
+	require.Zero(t, streak(1), "成功清零")
+
+	// 请求结束仍挂起：按失败结算；未真正发出的尝试不计。
+	o3 := newStickyMagnetOutcomes("m", "")
+	sentAttempt(o3)
+	o3.failover(c, a, failErr, FailoverContinue, fs)
+	o3.finish(c)
+	require.Equal(t, 1, streak(1))
+	o4 := newStickyMagnetOutcomes("m", "")
+	o4.attemptContext(c.Request.Context())
+	o4.terminal(c, b, failErr)
+	require.Zero(t, streak(2), "未发往上游不计")
+	sentAttempt(o4)
+	o4.terminal(c, b, &service.UpstreamFailoverError{StatusCode: 503, RequestScopedTransient: true})
+	require.Zero(t, streak(2), "请求级瞬时故障不计")
 }

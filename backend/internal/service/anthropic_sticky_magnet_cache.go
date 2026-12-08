@@ -64,7 +64,7 @@ func (c *stickyMagnetGatewayCache) SetSessionAccountID(ctx context.Context, grou
 	if scope.Mode == AnthropicStickyMagnetModeObserve {
 		if ok && cur > 0 && cur != accountID {
 			if usable, known := scope.accountUsable(ctx, groupID, cur); known && usable {
-				logStickyMagnet(ctx, scope, "would_preserve", "set", sessionHash, cur, accountID)
+				c.logPreserveDecision(ctx, scope, "set", groupID, sessionHash, cur, accountID)
 			}
 		}
 		return c.GatewayCache.SetSessionAccountID(ctx, groupID, sessionHash, accountID, ttl)
@@ -83,11 +83,10 @@ func (c *stickyMagnetGatewayCache) SetSessionAccountID(ctx context.Context, grou
 	if !known {
 		return nil
 	}
-	if usable {
+	if usable && c.preserveDecision(ctx, scope, "set", groupID, sessionHash, cur, accountID) {
 		if _, err := store.CompareAndExpireSticky(ctx, groupID, sessionHash, cur, stickySessionTTL); err != nil {
 			slog.Debug("gateway.sticky_magnet_write_failed", "group_id", groupID, "session", shortSessionHash(sessionHash), "error", err)
 		}
-		logStickyMagnet(ctx, scope, "preserve", "set", sessionHash, cur, accountID)
 		return nil
 	}
 	if _, err := store.CompareAndSetSticky(ctx, groupID, sessionHash, cur, accountID, ttl); err != nil {
@@ -105,7 +104,7 @@ func (c *stickyMagnetGatewayCache) DeleteSessionAccountID(ctx context.Context, g
 	if scope.Mode == AnthropicStickyMagnetModeObserve {
 		if ok && cur > 0 {
 			if usable, known := scope.accountUsable(ctx, groupID, cur); known && usable {
-				logStickyMagnet(ctx, scope, "would_preserve", "clear", sessionHash, cur, 0)
+				c.logPreserveDecision(ctx, scope, "clear", groupID, sessionHash, cur, 0)
 			}
 		}
 		return c.GatewayCache.DeleteSessionAccountID(ctx, groupID, sessionHash)
@@ -122,8 +121,7 @@ func (c *stickyMagnetGatewayCache) DeleteSessionAccountID(ctx context.Context, g
 	if !known {
 		return nil
 	}
-	if usable {
-		logStickyMagnet(ctx, scope, "preserve", "clear", sessionHash, cur, 0)
+	if usable && c.preserveDecision(ctx, scope, "clear", groupID, sessionHash, cur, 0) {
 		return nil
 	}
 	if _, err := scope.store().CompareAndDeleteSticky(ctx, groupID, sessionHash, cur); err != nil {
@@ -145,4 +143,76 @@ func (c *stickyMagnetGatewayCache) RefreshSessionTTL(ctx context.Context, groupI
 		slog.Debug("gateway.sticky_magnet_write_failed", "group_id", groupID, "session", shortSessionHash(sessionHash), "error", err)
 	}
 	return nil
+}
+
+// preserveDecision is the apply-mode check for a still schedulable account:
+// true (logged "preserve") when the binding stays, false (logged
+// "skip_preserve") when the session's recent results there are mostly
+// failures or could not be read.
+func (c *stickyMagnetGatewayCache) preserveDecision(ctx context.Context, scope *AnthropicStickyMagnetScope, reason string, groupID int64, sessionHash string, cur, accountID int64) bool {
+	allowed, counts, checked := stickyMagnetPreserveAllowed(ctx, scope, groupID, sessionHash, cur)
+	if allowed {
+		logStickyMagnet(ctx, scope, "preserve", reason, sessionHash, cur, accountID)
+		return true
+	}
+	if checked {
+		logStickyMagnetHealth(ctx, scope, "skip_preserve", reason, sessionHash, cur, counts)
+	}
+	return false
+}
+
+// logPreserveDecision is the observe-mode counterpart: only logs.
+func (c *stickyMagnetGatewayCache) logPreserveDecision(ctx context.Context, scope *AnthropicStickyMagnetScope, reason string, groupID int64, sessionHash string, cur, accountID int64) {
+	allowed, counts, checked := stickyMagnetPreserveAllowed(ctx, scope, groupID, sessionHash, cur)
+	if allowed {
+		logStickyMagnet(ctx, scope, "would_preserve", reason, sessionHash, cur, accountID)
+		return
+	}
+	if checked {
+		logStickyMagnetHealth(ctx, scope, "would_skip_preserve", reason, sessionHash, cur, counts)
+	}
+}
+
+// CompareAndBindSessionAccountID keeps the compare-and-write capability of
+// the wrapped cache (GatewayStickySessionCompareCache, used by the
+// post-forward binding): without it every wrapped write would fall back to a
+// plain SET and overwrite rebinds made meanwhile. The contract is the inner
+// one: a missing key or a replaceable value is written, accountID only gets
+// its TTL refreshed, any other value is left alone (false).
+func (c *stickyMagnetGatewayCache) CompareAndBindSessionAccountID(ctx context.Context, groupID int64, sessionHash string, accountID int64, replaceableAccountIDs []int64, ttl time.Duration) (bool, error) {
+	inner, hasCompare := c.GatewayCache.(GatewayStickySessionCompareCache)
+	scope := c.scopeFor(ctx, groupID)
+	if !hasCompare {
+		if err := c.SetSessionAccountID(ctx, groupID, sessionHash, accountID, ttl); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	if scope == nil || scope.Mode == AnthropicStickyMagnetModeObserve {
+		return inner.CompareAndBindSessionAccountID(ctx, groupID, sessionHash, accountID, replaceableAccountIDs, ttl)
+	}
+	cur, ok := c.currentBinding(ctx, groupID, sessionHash)
+	if !ok {
+		return false, nil
+	}
+	store := scope.store()
+	// Every write below compares the value read above: a binding changed
+	// since is left alone, as the inner contract requires.
+	switch {
+	case cur == accountID:
+		return store.CompareAndExpireSticky(ctx, groupID, sessionHash, cur, ttl)
+	case cur == 0:
+		return store.CompareAndSetSticky(ctx, groupID, sessionHash, 0, accountID, ttl)
+	case !containsInt64(replaceableAccountIDs, cur):
+		return false, nil
+	}
+	if usable, known := scope.accountUsable(ctx, groupID, cur); known && usable && c.preserveDecision(ctx, scope, "bind", groupID, sessionHash, cur, accountID) {
+		if _, err := store.CompareAndExpireSticky(ctx, groupID, sessionHash, cur, stickySessionTTL); err != nil {
+			slog.Debug("gateway.sticky_magnet_write_failed", "group_id", groupID, "session", shortSessionHash(sessionHash), "error", err)
+		}
+		return false, nil
+	} else if !known {
+		return false, nil
+	}
+	return store.CompareAndSetSticky(ctx, groupID, sessionHash, cur, accountID, ttl)
 }

@@ -1,0 +1,363 @@
+package service
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/tidwall/gjson"
+)
+
+// Health side of the Anthropic sticky magnet. The magnet keeps sessions on,
+// and brings them back to, high priority accounts; it must not do either for
+// an account that keeps failing. Pool mode accounts with custom error codes
+// stay schedulable however often they fail (by design: an occasional error
+// must not cost them traffic), so the magnet reads real upstream outcomes
+// produced by ordinary scheduling instead of the account state. The signals
+// are only read by the magnet: they never change an account's scheduling.
+
+const (
+	// stickyMagnetModelFailThreshold: an account+model with this many
+	// consecutive failed requests (no success in between) is no return target.
+	stickyMagnetModelFailThreshold = 3
+	// stickyMagnetSessionWindowSize / stickyMagnetSessionFailMin: a session's
+	// latest results on an account; at least this many failures and more
+	// failures than successes means the session no longer stays there.
+	stickyMagnetSessionWindowSize = StickyMagnetSessionWindowSize
+	stickyMagnetSessionFailMin    = 3
+	// stickyMagnetHealthTTL: signals expire this long after the last write,
+	// and session results older than this no longer count.
+	stickyMagnetHealthTTL = 15 * time.Minute
+	// stickyMagnetHealthWriteTimeout bounds a signal write made after the
+	// client may have gone.
+	stickyMagnetHealthWriteTimeout = 2 * time.Second
+)
+
+// StickyMagnetSessionWindowSize is the length of a session results list; the
+// store reads the same length.
+const StickyMagnetSessionWindowSize = 6
+
+// observeStickyMagnetPassthroughData / Event mark an upstream error event in
+// a passthrough stream (an error followed by [DONE] still ends "normally").
+func observeStickyMagnetPassthroughData(ctx context.Context, data string) {
+	if strings.HasPrefix(data, "{") && gjson.Get(data, "type").String() == "error" {
+		markStickyMagnetStreamError(ctx)
+	}
+}
+
+func observeStickyMagnetPassthroughEvent(ctx context.Context, line string) {
+	if strings.TrimSpace(strings.TrimPrefix(line, "event:")) == "error" && strings.HasPrefix(line, "event:") {
+		markStickyMagnetStreamError(ctx)
+	}
+}
+
+// StickyMagnetHealthEvent is one real upstream outcome to record.
+type StickyMagnetHealthEvent struct {
+	AccountID int64
+	Model     string
+	// GroupID/SessionHash: the session's results are recorded only when
+	// SessionHash is set (request inside the magnet scope).
+	GroupID     int64
+	SessionHash string
+	At          time.Time
+	TTL         time.Duration
+	WindowSize  int
+}
+
+// StickyMagnetHealthCounts is what ReadHealth returns for one account.
+type StickyMagnetHealthCounts struct {
+	ModelFailures    int
+	SessionFailures  int
+	SessionSuccesses int
+}
+
+// StickyMagnetHealthCheck carries the target recheck into CommitReturn.
+type StickyMagnetHealthCheck struct {
+	Model              string
+	WindowStart        time.Time
+	ModelFailThreshold int
+	SessionWindowSize  int
+	SessionFailMin     int
+}
+
+func (c StickyMagnetHealthCounts) modelTripped() bool {
+	return c.ModelFailures >= stickyMagnetModelFailThreshold
+}
+
+func (c StickyMagnetHealthCounts) sessionTripped() bool {
+	return c.SessionFailures >= stickyMagnetSessionFailMin && c.SessionFailures > c.SessionSuccesses
+}
+
+func stickyMagnetHealthCheck(model string, now time.Time) StickyMagnetHealthCheck {
+	return StickyMagnetHealthCheck{
+		Model:              model,
+		WindowStart:        now.Add(-stickyMagnetHealthTTL),
+		ModelFailThreshold: stickyMagnetModelFailThreshold,
+		SessionWindowSize:  stickyMagnetSessionWindowSize,
+		SessionFailMin:     stickyMagnetSessionFailMin,
+	}
+}
+
+// stickyMagnetHealthEligible: only plain Anthropic accounts give a reliable
+// outcome (mixed Antigravity accounts forward elsewhere; Bedrock streams end
+// without checking message_stop). For the others the magnet acts as off.
+func stickyMagnetHealthEligible(account *Account) bool {
+	return account != nil && account.Platform == PlatformAnthropic && !account.IsBedrock()
+}
+
+// AnthropicStickyMagnetHealth marks a /v1/messages request in a group whose
+// magnet is observe or apply, whoever the user is: account+model signals are
+// collected for all of them. count_tokens never carries it.
+type AnthropicStickyMagnetHealth struct {
+	GroupID int64
+	svc     *AnthropicStickyMagnetService
+}
+
+type anthropicStickyMagnetHealthKey struct{}
+
+// WithAnthropicStickyMagnetHealth stores the marker; nil overrides one set
+// for an earlier group.
+func WithAnthropicStickyMagnetHealth(ctx context.Context, health *AnthropicStickyMagnetHealth) context.Context {
+	return context.WithValue(ctx, anthropicStickyMagnetHealthKey{}, health)
+}
+
+func anthropicStickyMagnetHealthFromContext(ctx context.Context) *AnthropicStickyMagnetHealth {
+	if ctx == nil {
+		return nil
+	}
+	health, _ := ctx.Value(anthropicStickyMagnetHealthKey{}).(*AnthropicStickyMagnetHealth)
+	return health
+}
+
+// HealthFor returns the marker for a Messages request, nil when the magnet is
+// off for the group the scheduler will use.
+func (s *AnthropicStickyMagnetService) HealthFor(ctx context.Context, groupID *int64, platform string, resolveGroup func(context.Context, *int64) *Group) *AnthropicStickyMagnetHealth {
+	gid, _, ok := s.enabledGroup(ctx, groupID, platform, resolveGroup)
+	if !ok {
+		return nil
+	}
+	return &AnthropicStickyMagnetHealth{GroupID: gid, svc: s}
+}
+
+// StickyMagnetAttempt tells, for one Forward call, whether the request really
+// went to the account's upstream and whether that upstream reported an error
+// inside an otherwise normal stream.
+type StickyMagnetAttempt struct {
+	eligible    atomic.Bool
+	sent        atomic.Bool
+	streamError atomic.Bool
+}
+
+type stickyMagnetAttemptKey struct{}
+
+// WithStickyMagnetAttempt starts the record of one Forward call.
+func WithStickyMagnetAttempt(ctx context.Context) (context.Context, *StickyMagnetAttempt) {
+	attempt := &StickyMagnetAttempt{}
+	return context.WithValue(ctx, stickyMagnetAttemptKey{}, attempt), attempt
+}
+
+func stickyMagnetAttemptFromContext(ctx context.Context) *StickyMagnetAttempt {
+	if ctx == nil {
+		return nil
+	}
+	attempt, _ := ctx.Value(stickyMagnetAttemptKey{}).(*StickyMagnetAttempt)
+	return attempt
+}
+
+// MarkStickyMagnetUpstreamEligible: Forward passed the branches answered
+// without the account (Web Search emulation).
+func MarkStickyMagnetUpstreamEligible(ctx context.Context) {
+	if attempt := stickyMagnetAttemptFromContext(ctx); attempt != nil {
+		attempt.eligible.Store(true)
+	}
+}
+
+// MarkStickyMagnetUpstreamSent: the transport holds a client and is about to
+// send; local failures before this point are not the account's.
+func MarkStickyMagnetUpstreamSent(ctx context.Context) {
+	if attempt := stickyMagnetAttemptFromContext(ctx); attempt != nil {
+		attempt.sent.Store(true)
+	}
+}
+
+// markStickyMagnetStreamError: the upstream sent an error event in a stream.
+func markStickyMagnetStreamError(ctx context.Context) {
+	if attempt := stickyMagnetAttemptFromContext(ctx); attempt != nil {
+		attempt.streamError.Store(true)
+	}
+}
+
+// Counts reports whether this attempt's outcome belongs to the account.
+func (a *StickyMagnetAttempt) Counts() bool {
+	return a != nil && a.eligible.Load() && a.sent.Load()
+}
+
+// CleanSuccess reports whether a nil-error Forward was a real success.
+func (a *StickyMagnetAttempt) CleanSuccess() bool {
+	return a.Counts() && !a.streamError.Load()
+}
+
+// recordContext picks the marker, the session scope of the same group and
+// the store; ok is false when nothing is to be recorded.
+func stickyMagnetRecordTargets(ctx context.Context, account *Account) (*AnthropicStickyMagnetHealth, *AnthropicStickyMagnetScope, AnthropicStickyMagnetStore, bool) {
+	health := anthropicStickyMagnetHealthFromContext(ctx)
+	if health == nil || health.svc == nil || health.svc.store == nil || !stickyMagnetHealthEligible(account) {
+		return nil, nil, nil, false
+	}
+	scope := anthropicStickyMagnetScopeFromContext(ctx)
+	if scope != nil && scope.GroupID != health.GroupID {
+		scope = nil
+	}
+	return health, scope, health.svc.store, true
+}
+
+func stickyMagnetHealthEventFor(health *AnthropicStickyMagnetHealth, scope *AnthropicStickyMagnetScope, account *Account, model, sessionHash string) StickyMagnetHealthEvent {
+	event := StickyMagnetHealthEvent{
+		AccountID:  account.ID,
+		Model:      model,
+		GroupID:    health.GroupID,
+		At:         time.Now(),
+		TTL:        stickyMagnetHealthTTL,
+		WindowSize: stickyMagnetSessionWindowSize,
+	}
+	if scope != nil && sessionHash != "" {
+		event.SessionHash = sessionHash
+	}
+	return event
+}
+
+func stickyMagnetWriteContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), stickyMagnetHealthWriteTimeout)
+}
+
+// RecordStickyMagnetFailure records that a request left account after a real
+// upstream failure.
+func RecordStickyMagnetFailure(ctx context.Context, account *Account, model, sessionHash string) {
+	health, scope, store, ok := stickyMagnetRecordTargets(ctx, account)
+	if !ok {
+		return
+	}
+	scope.clearReturnedIf(account.ID)
+	writeCtx, cancel := stickyMagnetWriteContext(ctx)
+	defer cancel()
+	if err := store.RecordHealthFailure(writeCtx, stickyMagnetHealthEventFor(health, scope, account, model, sessionHash)); err != nil {
+		slog.Debug("gateway.sticky_magnet_health_write_failed", "account_id", account.ID, "error", err)
+	}
+}
+
+// RecordStickyMagnetSuccess records a real, normally finished request.
+func RecordStickyMagnetSuccess(ctx context.Context, account *Account, model, sessionHash string) {
+	health, scope, store, ok := stickyMagnetRecordTargets(ctx, account)
+	if !ok {
+		return
+	}
+	writeCtx, cancel := stickyMagnetWriteContext(ctx)
+	defer cancel()
+	if err := store.RecordHealthSuccess(writeCtx, stickyMagnetHealthEventFor(health, scope, account, model, sessionHash)); err != nil {
+		slog.Debug("gateway.sticky_magnet_health_write_failed", "account_id", account.ID, "error", err)
+	}
+}
+
+// sessionResultsTripped reports whether the session's recent results on
+// accountID are mostly failures. ok is false on a read error.
+func (sc *AnthropicStickyMagnetScope) sessionResultsTripped(ctx context.Context, groupID int64, sessionHash string, accountID int64) (StickyMagnetHealthCounts, bool, bool) {
+	store := sc.store()
+	if store == nil {
+		return StickyMagnetHealthCounts{}, false, false
+	}
+	counts, err := store.ReadHealth(ctx, groupID, sessionHash, "", []int64{accountID}, time.Now().Add(-stickyMagnetHealthTTL))
+	if err != nil {
+		return StickyMagnetHealthCounts{}, false, false
+	}
+	c := counts[accountID]
+	return c, c.sessionTripped(), true
+}
+
+// stickyMagnetPreserveAllowed decides, for an account that is still
+// schedulable, whether the binding may stay on it. Outside Messages (no
+// health marker) the earlier behavior is kept. A read error counts as not
+// allowed: the worst case is the magnet being off.
+func stickyMagnetPreserveAllowed(ctx context.Context, scope *AnthropicStickyMagnetScope, groupID int64, sessionHash string, accountID int64) (allowed bool, counts StickyMagnetHealthCounts, checked bool) {
+	health := anthropicStickyMagnetHealthFromContext(ctx)
+	if health == nil || health.GroupID != groupID {
+		return true, StickyMagnetHealthCounts{}, false
+	}
+	counts, tripped, ok := scope.sessionResultsTripped(ctx, groupID, sessionHash, accountID)
+	if !ok {
+		return false, counts, true
+	}
+	return !tripped, counts, true
+}
+
+func logStickyMagnetHealth(ctx context.Context, scope *AnthropicStickyMagnetScope, event, reason, sessionHash string, accountID int64, counts StickyMagnetHealthCounts) {
+	slog.Info("gateway.sticky_magnet",
+		"event", event,
+		"reason", reason,
+		"mode", scope.Mode,
+		"group_id", scope.GroupID,
+		"user_id", scope.UserID,
+		"session", shortSessionHash(sessionHash),
+		"request_id", anthropicCacheFillRequestID(ctx),
+		"account", accountID,
+		"model_failures", counts.ModelFailures,
+		"session_failures", counts.SessionFailures,
+		"session_successes", counts.SessionSuccesses,
+	)
+}
+
+// stickyMagnetFilterReturnCandidates drops return candidates that are not
+// eligible or failed recently, for this model or for this session. ok is
+// false when health could not be read: no return then.
+func (s *GatewayService) stickyMagnetFilterReturnCandidates(ctx context.Context, scope *AnthropicStickyMagnetScope, in *stickyMagnetReturnInput, better []*Account) ([]*Account, bool) {
+	eligible := make([]*Account, 0, len(better))
+	for _, acc := range better {
+		if stickyMagnetHealthEligible(acc) {
+			eligible = append(eligible, acc)
+		}
+	}
+	if len(eligible) == 0 {
+		return nil, true
+	}
+	if anthropicStickyMagnetHealthFromContext(ctx) == nil {
+		// Not a Messages request: no signals are kept for it.
+		return eligible, true
+	}
+	ids := make([]int64, 0, len(eligible))
+	for _, acc := range eligible {
+		ids = append(ids, acc.ID)
+	}
+	counts, err := scope.store().ReadHealth(ctx, scope.GroupID, in.sessionHash, in.requestedModel, ids, time.Now().Add(-stickyMagnetHealthTTL))
+	if err != nil {
+		return nil, false
+	}
+	kept := make([]*Account, 0, len(eligible))
+	var dropped []int64
+	for _, acc := range eligible {
+		c := counts[acc.ID]
+		if c.modelTripped() || c.sessionTripped() {
+			dropped = append(dropped, acc.ID)
+			continue
+		}
+		kept = append(kept, acc)
+	}
+	if len(dropped) > 0 {
+		event := "skip_return"
+		if scope.Mode == AnthropicStickyMagnetModeObserve {
+			event = "would_skip_return"
+		}
+		key := fmt.Sprintf("sticky_magnet_skiplog:%d:%s", scope.GroupID, in.sessionHash)
+		if marked, err := scope.store().MarkLogOnce(ctx, key, scope.Cooldown); err == nil && marked {
+			for _, id := range dropped {
+				reason := "healthy_left"
+				if len(kept) == 0 {
+					reason = "none_left"
+				}
+				logStickyMagnetHealth(ctx, scope, event, reason, in.sessionHash, id, counts[id])
+			}
+		}
+	}
+	return kept, true
+}

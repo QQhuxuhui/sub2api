@@ -211,6 +211,7 @@ func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *A
 	if account != nil && s.shouldEmulateWebSearch(ctx, account, parsed.GroupID, parsed.Body.Bytes()) {
 		return s.handleWebSearchEmulation(ctx, c, account, parsed)
 	}
+	MarkStickyMagnetUpstreamEligible(ctx) // 优先级磁性：之后的成败属于该账号
 
 	// 缓存断点兜底（分组开关，见 gateway_anthropic_cache_fill.go）
 	cacheFill := s.beginAnthropicCacheFill(ctx, c, account)

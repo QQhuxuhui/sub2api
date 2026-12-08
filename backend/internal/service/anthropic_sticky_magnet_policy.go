@@ -173,6 +173,9 @@ const (
 	StickyMagnetCommitCooldown
 	// StickyMagnetCommitConflict: the binding is no longer the expected account; nothing changed.
 	StickyMagnetCommitConflict
+	// StickyMagnetCommitUnhealthy: the target failed recently (health recheck
+	// in the same script); nothing changed.
+	StickyMagnetCommitUnhealthy
 )
 
 // AnthropicStickyMagnetStore holds the atomic operations on sticky bindings
@@ -188,8 +191,19 @@ type AnthropicStickyMagnetStore interface {
 	InReturnCooldown(ctx context.Context, groupID int64, sessionHash string) (bool, error)
 	// MarkReturnObserved sets the observe-mode marker; false when it already exists.
 	MarkReturnObserved(ctx context.Context, groupID int64, sessionHash string, ttl time.Duration) (bool, error)
-	// CommitReturn moves the binding from expectedOld to newID and starts the cooldown.
-	CommitReturn(ctx context.Context, groupID int64, sessionHash string, expectedOld, newID int64, stickyTTL, cooldown time.Duration) (StickyMagnetCommitResult, error)
+	// CommitReturn moves the binding from expectedOld to newID and starts the
+	// cooldown, after rechecking newID's health in the same atomic step.
+	CommitReturn(ctx context.Context, groupID int64, sessionHash string, expectedOld, newID int64, stickyTTL, cooldown time.Duration, health StickyMagnetHealthCheck) (StickyMagnetCommitResult, error)
+
+	// RecordHealthFailure / RecordHealthSuccess record one real upstream
+	// outcome: the account+model streak always, the session's recent results
+	// on the account when sessionHash is set.
+	RecordHealthFailure(ctx context.Context, event StickyMagnetHealthEvent) error
+	RecordHealthSuccess(ctx context.Context, event StickyMagnetHealthEvent) error
+	// ReadHealth reads both signals for each account.
+	ReadHealth(ctx context.Context, groupID int64, sessionHash, model string, accountIDs []int64, windowStart time.Time) (map[int64]StickyMagnetHealthCounts, error)
+	// MarkLogOnce sets a marker; false when it already exists.
+	MarkLogOnce(ctx context.Context, key string, ttl time.Duration) (bool, error)
 }
 
 // stickyMagnetUsabilityLookup reports whether an account is still schedulable
@@ -249,6 +263,20 @@ func (sc *AnthropicStickyMagnetScope) returnedTarget() int64 {
 func (sc *AnthropicStickyMagnetScope) markReturned(accountID int64) {
 	sc.mu.Lock()
 	sc.returnedTo = accountID
+	sc.mu.Unlock()
+}
+
+// clearReturnedIf stops this request from treating accountID as its return
+// target once it failed there (a cleared exclusion set must not bring it
+// back). The billing fact is kept by the handler.
+func (sc *AnthropicStickyMagnetScope) clearReturnedIf(accountID int64) {
+	if sc == nil {
+		return
+	}
+	sc.mu.Lock()
+	if sc.returnedTo == accountID {
+		sc.returnedTo = 0
+	}
 	sc.mu.Unlock()
 }
 
@@ -324,33 +352,47 @@ func NewAnthropicStickyMagnetService(settings SettingRepository, store Anthropic
 // group to the group the scheduler will actually use. Both the target
 // platform and that group's platform must be anthropic.
 func (s *AnthropicStickyMagnetService) ScopeFor(ctx context.Context, groupID *int64, platform string, userID int64, resolveGroup func(context.Context, *int64) *Group, lookup func(context.Context, int64, int64) (bool, bool)) *AnthropicStickyMagnetScope {
-	if s == nil || s.settings == nil || s.store == nil || groupID == nil || userID <= 0 || platform != PlatformAnthropic {
+	if userID <= 0 {
 		return nil
 	}
-	snapshot := s.currentSnapshot(ctx)
-	if snapshot == nil || !snapshot.anyEnabled {
-		return nil
-	}
-	if resolveGroup == nil {
-		return nil
-	}
-	group := resolveGroup(ctx, groupID)
-	if group == nil || group.ID <= 0 || group.Platform != PlatformAnthropic {
-		return nil
-	}
-	matcher, ok := snapshot.groups[group.ID]
-	if !ok || matcher.mode == AnthropicStickyMagnetModeOff || !matcher.matches(userID) {
+	gid, matcher, ok := s.enabledGroup(ctx, groupID, platform, resolveGroup)
+	if !ok || !matcher.matches(userID) {
 		return nil
 	}
 	return &AnthropicStickyMagnetScope{
 		Mode:      matcher.mode,
-		GroupID:   group.ID,
+		GroupID:   gid,
 		UserID:    userID,
 		Cooldown:  matcher.cooldown,
 		Threshold: matcher.threshold,
 		svc:       s,
 		lookup:    lookup,
 	}
+}
+
+// enabledGroup resolves the scheduling group and returns its rule when the
+// feature is observe or apply for it, whoever the user is.
+func (s *AnthropicStickyMagnetService) enabledGroup(ctx context.Context, groupID *int64, platform string, resolveGroup func(context.Context, *int64) *Group) (int64, anthropicStickyMagnetGroupMatcher, bool) {
+	var none anthropicStickyMagnetGroupMatcher
+	if s == nil || s.settings == nil || s.store == nil || groupID == nil || platform != PlatformAnthropic {
+		return 0, none, false
+	}
+	snapshot := s.currentSnapshot(ctx)
+	if snapshot == nil || !snapshot.anyEnabled {
+		return 0, none, false
+	}
+	if resolveGroup == nil {
+		return 0, none, false
+	}
+	group := resolveGroup(ctx, groupID)
+	if group == nil || group.ID <= 0 || group.Platform != PlatformAnthropic {
+		return 0, none, false
+	}
+	matcher, ok := snapshot.groups[group.ID]
+	if !ok || matcher.mode == AnthropicStickyMagnetModeOff {
+		return 0, none, false
+	}
+	return group.ID, matcher, true
 }
 
 func (s *AnthropicStickyMagnetService) currentSnapshot(ctx context.Context) *anthropicStickyMagnetSnapshot {

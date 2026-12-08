@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"log/slog"
+	"time"
 )
 
 // Scheduler side of the Anthropic sticky magnet (policy in
@@ -44,9 +45,11 @@ func logStickyMagnetReturn(ctx context.Context, scope *AnthropicStickyMagnetScop
 }
 
 // stickyMagnetAccountStateUsable is the "still schedulable" test of the
-// preserve rule: the account as a whole, not this request's model.
+// preserve rule: the account as a whole, not this request's model. Accounts
+// without a reliable health signal are never kept or targeted (magnet off
+// for them).
 func stickyMagnetAccountStateUsable(account *Account) bool {
-	return account != nil && account.IsSchedulable() && !shouldClearStickySession(account, "")
+	return stickyMagnetHealthEligible(account) && account.IsSchedulable() && !shouldClearStickySession(account, "")
 }
 
 // anthropicStickyMagnetScopeForGroup returns the scope when it governs this
@@ -212,6 +215,10 @@ func (s *GatewayService) anthropicStickyMagnetTryReturn(ctx context.Context, in 
 	if len(better) == 0 {
 		return nil
 	}
+	better, healthKnown := s.stickyMagnetFilterReturnCandidates(ctx, scope, &in, better)
+	if !healthKnown || len(better) == 0 {
+		return nil
+	}
 
 	gid := scope.GroupID
 	if scope.Mode == AnthropicStickyMagnetModeApply {
@@ -299,7 +306,7 @@ func (s *GatewayService) anthropicStickyMagnetTryReturn(ctx context.Context, in 
 			release()
 			return nil
 		}
-		result, err := store.CommitReturn(ctx, gid, in.sessionHash, sticky.ID, target.account.ID, stickySessionTTL, scope.Cooldown)
+		result, err := store.CommitReturn(ctx, gid, in.sessionHash, sticky.ID, target.account.ID, stickySessionTTL, scope.Cooldown, stickyMagnetHealthCheck(in.requestedModel, time.Now()))
 		if err != nil {
 			release()
 			logStickyMagnetReturn(ctx, scope, "return_lost", "store_error", &in, sticky, target)
@@ -319,8 +326,11 @@ func (s *GatewayService) anthropicStickyMagnetTryReturn(ctx context.Context, in 
 			// concurrent winner may be using it; an unused one expires.
 			release()
 			reason := "conflict"
-			if result == StickyMagnetCommitCooldown {
+			switch result {
+			case StickyMagnetCommitCooldown:
 				reason = "cooldown"
+			case StickyMagnetCommitUnhealthy:
+				reason = "unhealthy"
 			}
 			logStickyMagnetReturn(ctx, scope, "return_lost", reason, &in, sticky, target)
 			return nil

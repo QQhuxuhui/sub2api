@@ -214,6 +214,7 @@ func (s *httpUpstreamService) Do(req *http.Request, proxyURL string, accountID i
 	if err != nil {
 		return nil, err
 	}
+	service.MarkStickyMagnetUpstreamSent(req.Context()) // 优先级磁性：本地准备完成，真正发往上游
 
 	// 执行请求
 	client := s.httpClientForUpstreamRequest(entry.client, req)
@@ -276,6 +277,7 @@ func (s *httpUpstreamService) DoWithTLS(req *http.Request, proxyURL string, acco
 		slog.Debug("tls_fingerprint_acquire_client_failed", "account_id", accountID, "error", err)
 		return nil, err
 	}
+	service.MarkStickyMagnetUpstreamSent(req.Context()) // 优先级磁性：本地准备完成，真正发往上游
 
 	client := s.httpClientForUpstreamRequest(entry.client, req)
 	client = httpClientWithGrokAccessDeniedFallback(client)

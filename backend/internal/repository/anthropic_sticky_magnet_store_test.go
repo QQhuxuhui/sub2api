@@ -67,21 +67,21 @@ func TestStickyMagnetStoreCommitReturn(t *testing.T) {
 	ctx := context.Background()
 	_, _ = store.CompareAndSetSticky(ctx, 18, "s", 0, 1166, time.Hour)
 
-	r, err := store.CommitReturn(ctx, 18, "s", 1161, 1158, time.Hour, 10*time.Minute)
+	r, err := store.CommitReturn(ctx, 18, "s", 1161, 1158, time.Hour, 10*time.Minute, service.StickyMagnetHealthCheck{Model: "m", WindowStart: time.Now().Add(-15 * time.Minute), ModelFailThreshold: 3, SessionWindowSize: 6, SessionFailMin: 3})
 	require.NoError(t, err)
 	require.Equal(t, service.StickyMagnetCommitConflict, r)
 
-	r, err = store.CommitReturn(ctx, 18, "s", 1166, 1158, time.Hour, 10*time.Minute)
+	r, err = store.CommitReturn(ctx, 18, "s", 1166, 1158, time.Hour, 10*time.Minute, service.StickyMagnetHealthCheck{Model: "m", WindowStart: time.Now().Add(-15 * time.Minute), ModelFailThreshold: 3, SessionWindowSize: 6, SessionFailMin: 3})
 	require.NoError(t, err)
 	require.Equal(t, service.StickyMagnetCommitOK, r)
 	require.Equal(t, 10*time.Minute, mr.TTL(stickyMagnetCooldownKey(18, "s")))
 	in, _ := store.InReturnCooldown(ctx, 18, "s")
 	require.True(t, in)
 
-	r, _ = store.CommitReturn(ctx, 18, "s", 1166, 1158, time.Hour, 10*time.Minute)
+	r, _ = store.CommitReturn(ctx, 18, "s", 1166, 1158, time.Hour, 10*time.Minute, service.StickyMagnetHealthCheck{Model: "m", WindowStart: time.Now().Add(-15 * time.Minute), ModelFailThreshold: 3, SessionWindowSize: 6, SessionFailMin: 3})
 	require.Equal(t, service.StickyMagnetCommitAlready, r, "已是目标先于冷却判断")
 
-	r, _ = store.CommitReturn(ctx, 18, "s", 1158, 1156, time.Hour, 10*time.Minute)
+	r, _ = store.CommitReturn(ctx, 18, "s", 1158, 1156, time.Hour, 10*time.Minute, service.StickyMagnetHealthCheck{Model: "m", WindowStart: time.Now().Add(-15 * time.Minute), ModelFailThreshold: 3, SessionWindowSize: 6, SessionFailMin: 3})
 	require.Equal(t, service.StickyMagnetCommitCooldown, r)
 }
 
@@ -95,4 +95,89 @@ func TestStickyMagnetStoreMarkObserved(t *testing.T) {
 	require.False(t, ok)
 	in, _ := store.InReturnCooldown(ctx, 18, "s")
 	require.False(t, in, "观察键不影响 apply 冷却")
+}
+
+func stickyMagnetTestCheck(model string) service.StickyMagnetHealthCheck {
+	return service.StickyMagnetHealthCheck{Model: model, WindowStart: time.Now().Add(-15 * time.Minute), ModelFailThreshold: 3, SessionWindowSize: service.StickyMagnetSessionWindowSize, SessionFailMin: 3}
+}
+
+func stickyMagnetTestEvent(acc int64, model, session string, at time.Time) service.StickyMagnetHealthEvent {
+	return service.StickyMagnetHealthEvent{AccountID: acc, Model: model, GroupID: 18, SessionHash: session, At: at, TTL: 15 * time.Minute, WindowSize: service.StickyMagnetSessionWindowSize}
+}
+
+func TestStickyMagnetStoreHealthStreakAndWindow(t *testing.T) {
+	mr, store, _ := newStickyMagnetStoreForTest(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	for i := 0; i < 3; i++ {
+		require.NoError(t, store.RecordHealthFailure(ctx, stickyMagnetTestEvent(1158, "opus", "", now)))
+	}
+	c, err := store.ReadHealth(ctx, 18, "", "opus", []int64{1158, 1161}, now.Add(-15*time.Minute))
+	require.NoError(t, err)
+	require.Equal(t, 3, c[1158].ModelFailures)
+	require.Zero(t, c[1161].ModelFailures)
+	require.Equal(t, 15*time.Minute, mr.TTL(stickyMagnetModelFailKey(1158, "opus")))
+	require.False(t, mr.Exists(stickyMagnetSessionResultsKey(18, "", 1158)), "无会话时不写会话结果")
+
+	require.NoError(t, store.RecordHealthSuccess(ctx, stickyMagnetTestEvent(1158, "opus", "", now)))
+	c, _ = store.ReadHealth(ctx, 18, "", "opus", []int64{1158}, now.Add(-15*time.Minute))
+	require.Zero(t, c[1158].ModelFailures, "成功清零连续失败")
+
+	// 会话结果：只留最近 6 条，窗口外的不计。
+	old := now.Add(-20 * time.Minute)
+	require.NoError(t, store.RecordHealthFailure(ctx, stickyMagnetTestEvent(1158, "opus", "s", old)))
+	for _, r := range "ssfffff" {
+		if r == 'f' {
+			require.NoError(t, store.RecordHealthFailure(ctx, stickyMagnetTestEvent(1158, "opus", "s", now)))
+		} else {
+			require.NoError(t, store.RecordHealthSuccess(ctx, stickyMagnetTestEvent(1158, "opus", "s", now)))
+		}
+	}
+	list, _ := mr.List(stickyMagnetSessionResultsKey(18, "s", 1158))
+	require.Len(t, list, 6)
+	c, _ = store.ReadHealth(ctx, 18, "s", "", []int64{1158}, now.Add(-15*time.Minute))
+	require.Equal(t, 5, c[1158].SessionFailures)
+	require.Equal(t, 1, c[1158].SessionSuccesses)
+
+	ok, err := store.MarkLogOnce(ctx, "k", time.Minute)
+	require.NoError(t, err)
+	require.True(t, ok)
+	ok, _ = store.MarkLogOnce(ctx, "k", time.Minute)
+	require.False(t, ok)
+}
+
+func TestStickyMagnetStoreCommitReturnRechecksHealth(t *testing.T) {
+	_, store, _ := newStickyMagnetStoreForTest(t)
+	ctx := context.Background()
+	now := time.Now()
+	_, _ = store.CompareAndSetSticky(ctx, 18, "s", 0, 1166, time.Hour)
+
+	// 过滤时只有 2 次，提交前变 3 次：提交内复核拦住。
+	for i := 0; i < 3; i++ {
+		require.NoError(t, store.RecordHealthFailure(ctx, stickyMagnetTestEvent(1158, "opus", "", now)))
+	}
+	r, err := store.CommitReturn(ctx, 18, "s", 1166, 1158, time.Hour, 10*time.Minute, stickyMagnetTestCheck("opus"))
+	require.NoError(t, err)
+	require.Equal(t, service.StickyMagnetCommitUnhealthy, r)
+	in, _ := store.InReturnCooldown(ctx, 18, "s")
+	require.False(t, in, "不健康不启动冷却")
+
+	// already 分支同样复核。
+	_, _ = store.CompareAndSetSticky(ctx, 18, "s", 1166, 1158, time.Hour)
+	r, _ = store.CommitReturn(ctx, 18, "s", 1166, 1158, time.Hour, 10*time.Minute, stickyMagnetTestCheck("opus"))
+	require.Equal(t, service.StickyMagnetCommitUnhealthy, r)
+
+	// 会话在目标上失败占多数同样拦住。
+	_, _ = store.CompareAndSetSticky(ctx, 18, "t", 0, 1166, time.Hour)
+	for i := 0; i < 3; i++ {
+		require.NoError(t, store.RecordHealthFailure(ctx, stickyMagnetTestEvent(1156, "haiku", "t", now)))
+	}
+	require.NoError(t, store.RecordHealthSuccess(ctx, stickyMagnetTestEvent(1156, "haiku", "", now)))
+	r, _ = store.CommitReturn(ctx, 18, "t", 1166, 1156, time.Hour, 10*time.Minute, stickyMagnetTestCheck("opus"))
+	require.Equal(t, service.StickyMagnetCommitUnhealthy, r)
+
+	// 健康目标照常提交。
+	r, _ = store.CommitReturn(ctx, 18, "t", 1166, 1161, time.Hour, 10*time.Minute, stickyMagnetTestCheck("opus"))
+	require.Equal(t, service.StickyMagnetCommitOK, r)
 }
