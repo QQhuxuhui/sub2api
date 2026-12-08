@@ -44,13 +44,43 @@ const StickyMagnetSessionWindowSize = 6
 // a stream (an error frame followed by [DONE] still ends "normally").
 func observeStickyMagnetStreamData(ctx context.Context, data string) {
 	if strings.HasPrefix(data, "{") && gjson.Get(data, "type").String() == "error" {
-		markStickyMagnetStreamError(ctx)
+		MarkStickyMagnetStreamError(ctx)
 	}
 }
 
 func observeStickyMagnetPassthroughEvent(ctx context.Context, line string) {
 	if strings.TrimSpace(strings.TrimPrefix(line, "event:")) == "error" && strings.HasPrefix(line, "event:") {
-		markStickyMagnetStreamError(ctx)
+		MarkStickyMagnetStreamError(ctx)
+	}
+}
+
+// stickyMagnetSSEErrorScanner joins the data lines of one SSE event (up to
+// the blank line) so an error frame split over several data lines is seen.
+type stickyMagnetSSEErrorScanner struct {
+	ctx   context.Context
+	data  strings.Builder
+	lines int
+}
+
+func newStickyMagnetSSEErrorScanner(ctx context.Context) *stickyMagnetSSEErrorScanner {
+	return &stickyMagnetSSEErrorScanner{ctx: ctx}
+}
+
+func (s *stickyMagnetSSEErrorScanner) line(line string) {
+	trimmed := strings.TrimRight(line, "\r\n")
+	switch {
+	case strings.TrimSpace(trimmed) == "":
+		if s.lines > 1 {
+			observeStickyMagnetStreamData(s.ctx, strings.TrimSpace(s.data.String()))
+		}
+		s.data.Reset()
+		s.lines = 0
+	case strings.HasPrefix(trimmed, "data:"):
+		if s.lines > 0 {
+			s.data.WriteByte('\n')
+		}
+		s.data.WriteString(strings.TrimPrefix(strings.TrimPrefix(trimmed, "data:"), " "))
+		s.lines++
 	}
 }
 
@@ -135,11 +165,31 @@ func anthropicStickyMagnetHealthFromContext(ctx context.Context) *AnthropicStick
 // HealthFor returns the marker for a Messages request, nil when the magnet is
 // off for the group the scheduler will use.
 func (s *AnthropicStickyMagnetService) HealthFor(ctx context.Context, groupID *int64, platform string, resolveGroup func(context.Context, *int64) *Group) *AnthropicStickyMagnetHealth {
-	gid, _, ok := s.enabledGroup(ctx, groupID, platform, resolveGroup)
+	_, health := s.MessagesScopeFor(ctx, groupID, platform, 0, resolveGroup, nil)
+	return health
+}
+
+// MessagesScopeFor resolves the scheduling group once and derives both the
+// health marker (any user) and the scope (listed users) from that one
+// result, so a request never carries a scope without its health marker.
+func (s *AnthropicStickyMagnetService) MessagesScopeFor(ctx context.Context, groupID *int64, platform string, userID int64, resolveGroup func(context.Context, *int64) *Group, lookup func(context.Context, int64, int64) (bool, bool)) (*AnthropicStickyMagnetScope, *AnthropicStickyMagnetHealth) {
+	gid, matcher, ok := s.enabledGroup(ctx, groupID, platform, resolveGroup)
 	if !ok {
-		return nil
+		return nil, nil
 	}
-	return &AnthropicStickyMagnetHealth{GroupID: gid, svc: s}
+	health := &AnthropicStickyMagnetHealth{GroupID: gid, svc: s}
+	if userID <= 0 || !matcher.matches(userID) {
+		return nil, health
+	}
+	return &AnthropicStickyMagnetScope{
+		Mode:      matcher.mode,
+		GroupID:   gid,
+		UserID:    userID,
+		Cooldown:  matcher.cooldown,
+		Threshold: matcher.threshold,
+		svc:       s,
+		lookup:    lookup,
+	}, health
 }
 
 // StickyMagnetAttempt tells, for one Forward call, whether the request really
@@ -175,6 +225,15 @@ func MarkStickyMagnetUpstreamEligible(ctx context.Context) {
 	}
 }
 
+// BeginStickyMagnetUpstreamSend: a new HTTP send starts; until it holds a
+// client it has not reached the account (a resend inside one Forward must
+// not inherit the previous send's mark).
+func BeginStickyMagnetUpstreamSend(ctx context.Context) {
+	if attempt := stickyMagnetAttemptFromContext(ctx); attempt != nil {
+		attempt.sent.Store(false)
+	}
+}
+
 // MarkStickyMagnetUpstreamSent: the transport holds a client and is about to
 // send; local failures before this point are not the account's.
 func MarkStickyMagnetUpstreamSent(ctx context.Context) {
@@ -183,8 +242,8 @@ func MarkStickyMagnetUpstreamSent(ctx context.Context) {
 	}
 }
 
-// markStickyMagnetStreamError: the upstream sent an error event in a stream.
-func markStickyMagnetStreamError(ctx context.Context) {
+// MarkStickyMagnetStreamError: the upstream sent an error event in a stream.
+func MarkStickyMagnetStreamError(ctx context.Context) {
 	if attempt := stickyMagnetAttemptFromContext(ctx); attempt != nil {
 		attempt.streamError.Store(true)
 	}

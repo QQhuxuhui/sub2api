@@ -41,11 +41,15 @@ func (h *GatewayHandler) anthropicStickyMagnetCountTokensScope(c *gin.Context, a
 // request, the magnet scope (listed users) and the health marker (every
 // request of a group with the magnet on). Both nil override an earlier group.
 func (h *GatewayHandler) withAnthropicStickyMagnet(c *gin.Context, groupID *int64, platform string, userID int64) context.Context {
-	ctx := service.WithAnthropicStickyMagnetScope(c.Request.Context(), h.anthropicStickyMagnetScope(c, groupID, platform, userID))
-	var health *service.AnthropicStickyMagnetHealth
+	var (
+		scope  *service.AnthropicStickyMagnetScope
+		health *service.AnthropicStickyMagnetHealth
+	)
 	if h != nil && h.anthropicStickyMagnetService != nil && h.gatewayService != nil {
-		health = h.anthropicStickyMagnetService.HealthFor(c.Request.Context(), groupID, platform, h.gatewayService.ResolveAnthropicStickyMagnetGroup)
+		scope, health = h.anthropicStickyMagnetService.MessagesScopeFor(c.Request.Context(), groupID, platform, userID,
+			h.gatewayService.ResolveAnthropicStickyMagnetGroup, h.gatewayService.AnthropicStickyMagnetAccountUsable)
 	}
+	ctx := service.WithAnthropicStickyMagnetScope(c.Request.Context(), scope)
 	return service.WithAnthropicStickyMagnetHealth(ctx, health)
 }
 
@@ -122,9 +126,14 @@ func (o *stickyMagnetOutcomes) failover(c *gin.Context, account *service.Account
 }
 
 // success: Forward returned without error.
+// A nil-error Forward that is no clean success (error frame in the stream,
+// client gone) leaves a pending failure of the account to be settled.
 func (o *stickyMagnetOutcomes) success(c *gin.Context, account *service.Account, result *service.ForwardResult) {
+	if result == nil || result.ClientDisconnect || !o.attempt.CleanSuccess() {
+		return
+	}
 	delete(o.pending, account.ID)
-	if o.succeeded || result == nil || result.ClientDisconnect || !o.attempt.CleanSuccess() {
+	if o.succeeded {
 		return
 	}
 	o.succeeded = true

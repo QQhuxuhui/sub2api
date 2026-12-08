@@ -495,3 +495,35 @@ func TestStickyMagnetOutcomesPendingSameAccountRetry(t *testing.T) {
 	o4.terminal(c, b, &service.UpstreamFailoverError{StatusCode: 503, RequestScopedTransient: true})
 	require.Zero(t, streak(2), "请求级瞬时故障不计")
 }
+
+func TestStickyMagnetOutcomesKeepPendingWhenRetryIsNoCleanSuccess(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	mem := &magnetHandlerMem{bindings: map[string]int64{}, cooldown: map[string]bool{}}
+	groupID := int64(9700)
+	group := &service.Group{ID: groupID, Hydrated: true, Platform: service.PlatformAnthropic, Status: service.StatusActive}
+	magnet := service.NewAnthropicStickyMagnetService(newMagnetSettingRepo(), mem, nil)
+	_, err := magnet.UpdateConfig(context.Background(), service.AnthropicStickyMagnetConfig{Groups: []service.AnthropicStickyMagnetGroupRule{{GroupID: groupID, Mode: "apply"}}})
+	require.NoError(t, err)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c.Request = c.Request.WithContext(service.WithAnthropicStickyMagnetHealth(c.Request.Context(),
+		magnet.HealthFor(context.Background(), &groupID, service.PlatformAnthropic, func(context.Context, *int64) *service.Group { return group })))
+	a := &service.Account{ID: 1, Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey}
+
+	o := newStickyMagnetOutcomes("m", "")
+	ctx := o.attemptContext(c.Request.Context())
+	service.MarkStickyMagnetUpstreamEligible(ctx)
+	service.MarkStickyMagnetUpstreamSent(ctx)
+	o.failover(c, a, &service.UpstreamFailoverError{StatusCode: 503, RetryableOnSameAccount: true}, FailoverContinue, NewFailoverState(3, true))
+	o.selected(c, a)
+	// 同号重试：流里收到 error 帧后又 [DONE]，Forward 无错误但不是干净成功。
+	retryCtx := o.attemptContext(c.Request.Context())
+	service.MarkStickyMagnetUpstreamEligible(retryCtx)
+	service.MarkStickyMagnetUpstreamSent(retryCtx)
+	service.MarkStickyMagnetStreamError(retryCtx)
+	o.success(c, a, &service.ForwardResult{})
+	o.finish(c)
+	got, err := mem.ReadHealth(context.Background(), groupID, "", "m", []int64{1}, time.Now().Add(-time.Hour))
+	require.NoError(t, err)
+	require.Equal(t, 1, got[1].ModelFailures, "首次 503 的失败应在请求结束时结算")
+}

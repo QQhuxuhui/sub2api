@@ -326,3 +326,63 @@ func TestStickyMagnetHealth_StandardStreamErrorFrameIsNoCleanSuccess(t *testing.
 	require.NoError(t, err)
 	require.True(t, attempt.CleanSuccess())
 }
+
+func TestStickyMagnetHealth_PassthroughMultiLineErrorFrame(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	run := func(upstream string) *StickyMagnetAttempt {
+		ctx, attempt := WithStickyMagnetAttempt(context.Background())
+		MarkStickyMagnetUpstreamEligible(ctx)
+		MarkStickyMagnetUpstreamSent(ctx)
+		svc := newMinimalGatewayService()
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(upstream))}
+		_, _ = svc.handleStreamingResponseAnthropicAPIKeyPassthrough(ctx, resp, c, &Account{ID: 1}, time.Now(), "model")
+		return attempt
+	}
+	require.False(t, run("data: {\ndata: \"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\ndata: [DONE]\n\n").CleanSuccess(), "多行 data 组成的错误帧不得算成功")
+	require.True(t, run("data: {\"type\":\"message_start\"}\n\ndata: {\"type\":\"message_stop\"}\n\n").CleanSuccess())
+}
+
+func TestStickyMagnetHealth_ResendResetsSentMark(t *testing.T) {
+	ctx, attempt := WithStickyMagnetAttempt(context.Background())
+	MarkStickyMagnetUpstreamEligible(ctx)
+	MarkStickyMagnetUpstreamSent(ctx)
+	require.True(t, attempt.Counts())
+	BeginStickyMagnetUpstreamSend(ctx) // 内部重发，本地拿客户端失败
+	require.False(t, attempt.Counts(), "重发未真正发出时不得沿用上一次的已发出标记")
+}
+
+func TestStickyMagnetHealth_MessagesScopeAlwaysWithHealth(t *testing.T) {
+	svc := NewAnthropicStickyMagnetService(newFailoverSettingRepo(), newMagnetMem(nil), nil)
+	_, err := svc.UpdateConfig(context.Background(), AnthropicStickyMagnetConfig{Groups: []AnthropicStickyMagnetGroupRule{{GroupID: 18, Mode: "apply", UserIDs: []int64{148}}}})
+	require.NoError(t, err)
+	gid := int64(18)
+	resolve := func(context.Context, *int64) *Group { return &Group{ID: 18, Platform: PlatformAnthropic} }
+	scope, health := svc.MessagesScopeFor(context.Background(), &gid, PlatformAnthropic, 148, resolve, nil)
+	require.NotNil(t, scope)
+	require.NotNil(t, health)
+	scope, health = svc.MessagesScopeFor(context.Background(), &gid, PlatformAnthropic, 2, resolve, nil)
+	require.Nil(t, scope, "名单外无作用域")
+	require.NotNil(t, health, "名单外仍采集账号信号")
+	calls := 0
+	flaky := func(context.Context, *int64) *Group {
+		calls++
+		if calls == 1 {
+			return nil
+		}
+		return &Group{ID: 18, Platform: PlatformAnthropic}
+	}
+	scope, health = svc.MessagesScopeFor(context.Background(), &gid, PlatformAnthropic, 148, flaky, nil)
+	require.Nil(t, scope)
+	require.Nil(t, health)
+	require.Equal(t, 1, calls, "只解析一次分组")
+}
+
+func TestStickyMagnetHealth_CountTokensKeepsIneligibleBinding(t *testing.T) {
+	f := newMagnetFixture(t, map[string]int64{"s": 1})
+	f.repo.accounts[0].Type = AccountTypeBedrock
+	f.failoverFrom(t, f.ctx(f.scope(AnthropicStickyMagnetModeApply)), 1)
+	require.Equal(t, int64(1), f.mem.binding("s"), "count_tokens（无 health）保持原有保留行为")
+}

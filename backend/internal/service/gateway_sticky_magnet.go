@@ -45,11 +45,19 @@ func logStickyMagnetReturn(ctx context.Context, scope *AnthropicStickyMagnetScop
 }
 
 // stickyMagnetAccountStateUsable is the "still schedulable" test of the
-// preserve rule: the account as a whole, not this request's model. Accounts
-// without a reliable health signal are never kept or targeted (magnet off
-// for them).
+// preserve rule: the account as a whole, not this request's model.
 func stickyMagnetAccountStateUsable(account *Account) bool {
-	return stickyMagnetHealthEligible(account) && account.IsSchedulable() && !shouldClearStickySession(account, "")
+	return account != nil && account.IsSchedulable() && !shouldClearStickySession(account, "")
+}
+
+// stickyMagnetAccountUsableFor adds, for Messages requests (health marker),
+// that the account gives a reliable health signal: others are never kept or
+// targeted there (magnet off for them). count_tokens keeps the state test.
+func stickyMagnetAccountUsableFor(ctx context.Context, account *Account) bool {
+	if !stickyMagnetAccountStateUsable(account) {
+		return false
+	}
+	return anthropicStickyMagnetHealthFromContext(ctx) == nil || stickyMagnetHealthEligible(account)
 }
 
 // anthropicStickyMagnetScopeForGroup returns the scope when it governs this
@@ -79,7 +87,7 @@ func (s *GatewayService) anthropicStickyMagnetObserve(ctx context.Context, group
 	}
 	obs := stickyMagnetObservation{set: true, groupID: scope.GroupID, accountID: stickyAccountID}
 	if account, ok := accountByID[stickyAccountID]; ok && stickyAccountID > 0 {
-		obs.usable = stickyMagnetAccountStateUsable(account)
+		obs.usable = stickyMagnetAccountUsableFor(ctx, account)
 		obs.priority = account.Priority
 	}
 	scope.setObservation(obs)
@@ -149,7 +157,7 @@ func (s *GatewayService) stickyMagnetLayer2Eligible(ctx context.Context, acc *Ac
 // stickyMagnetRecheckHydrated repeats, on the account newSelectionResult
 // loaded again, the conditions that made it a return target.
 func (s *GatewayService) stickyMagnetRecheckHydrated(ctx context.Context, acc *Account, sticky *Account, in *stickyMagnetReturnInput) bool {
-	if !stickyMagnetAccountStateUsable(acc) || acc.Priority >= sticky.Priority {
+	if !stickyMagnetAccountUsableFor(ctx, acc) || acc.Priority >= sticky.Priority {
 		return false
 	}
 	// Without a scheduler snapshot the account is the one from the group's
@@ -182,7 +190,7 @@ func (s *GatewayService) anthropicStickyMagnetTryReturn(ctx context.Context, in 
 		return nil
 	}
 	sticky, ok := in.accountByID[in.stickyAccountID]
-	if !ok || !stickyMagnetAccountStateUsable(sticky) {
+	if !ok || !stickyMagnetAccountUsableFor(ctx, sticky) {
 		return nil
 	}
 	if gatewayProfitControlGateActive(ctx) || s.concurrencyService == nil {
@@ -417,7 +425,7 @@ func (s *GatewayService) AnthropicStickyMagnetAccountUsable(ctx context.Context,
 		return false, true
 	}
 	gid := groupID
-	if !stickyMagnetAccountStateUsable(account) || !s.isAccountInGroup(account, &gid) {
+	if !stickyMagnetAccountUsableFor(ctx, account) || !s.isAccountInGroup(account, &gid) {
 		return false, true
 	}
 	return true, true
