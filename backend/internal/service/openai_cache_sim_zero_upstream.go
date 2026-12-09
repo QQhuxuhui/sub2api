@@ -94,12 +94,20 @@ func openAICacheSimSuccessTerminal(data []byte, sseFrame bool, eventType, buffer
 		t = strings.TrimSpace(t)
 		return t == "response.completed" || t == "response.done"
 	}
+	// The response body carrying the usage: the event's response, or the
+	// frame itself when it has no response wrapper.
+	body := func() gjson.Result {
+		if resp := root.Get("response"); resp.IsObject() {
+			return resp
+		}
+		return root
+	}
 	if typ := root.Get("type"); typ.Exists() {
-		return successType(typ.String()) && statusOK(root.Get("response"))
+		return successType(typ.String()) && statusOK(body())
 	}
 	if sseFrame || eventType != "" {
 		// A streamed frame is final only when its event says so.
-		return successType(eventType) && statusOK(root.Get("response"))
+		return successType(eventType) && statusOK(body())
 	}
 	if buffered != "" && !successType(buffered) {
 		return false

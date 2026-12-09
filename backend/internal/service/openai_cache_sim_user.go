@@ -584,6 +584,10 @@ func (r *openAICacheSimRequest) simulateUserZero(total, cached, creation int, re
 	plan := r.user
 	ceiling := openAICacheSimUserCeilingZero(plan.Config, plan.HistoryRatio, responsesShape, total, cached, creation, zeroOK)
 	r.reachable = max(cached, ceiling)
+	if zeroOK && cached == 0 && ceiling == 0 {
+		// Nothing to lift: do not wait on Redis; the record counts it.
+		return 0
+	}
 	store := r.userStore
 	if store == nil {
 		return cached

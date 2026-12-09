@@ -382,3 +382,29 @@ func TestOpenAICacheSimBoostZero_AccountUpdateKeepsSwitch(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, (&Account{Platform: PlatformOpenAI, Extra: normalized}).OpenAICacheSimBoostZeroUpstream(), "explicit false wins")
 }
+
+func TestOpenAICacheSimUser_DoneFrameStatusWithoutWrapper(t *testing.T) {
+	for _, status := range []string{"incomplete", "cancelled"} {
+		c, store, state := zeroSimContext(t, 0.95)
+		rw := zeroRewrite(c, simTestAccount(boostZeroExtra(true)))
+		line := `data: {"status":"` + status + `","usage":{"input_tokens":10000}}`
+		require.Equal(t, line, rw.applySSELineEvent(line, "response.done"))
+		require.False(t, state.Decided())
+		require.Zero(t, store.decides)
+	}
+	require.True(t, openAICacheSimSuccessTerminal([]byte(`{"status":"completed","usage":{"input_tokens":1}}`), true, "response.done", ""))
+}
+
+func TestOpenAICacheSimBoostZero_NothingReachableSkipsRedis(t *testing.T) {
+	c, store, _ := zeroSimContext(t, 0) // new conversation: nothing to lift
+	account := simTestAccount(boostZeroExtra(true))
+	out := zeroRewrite(c, account).applyJSON([]byte(webGPTCompleted))
+	require.JSONEq(t, webGPTCompleted, string(out))
+	require.Zero(t, store.decides, "no Redis wait on the response path")
+
+	repo := &openAIRecordUsageLogRepoStub{inserted: true}
+	svc := newOpenAIRecordUsageServiceForTest(repo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	require.NoError(t, svc.RecordUsage(c.Request.Context(), &OpenAIRecordUsageInput{Result: &OpenAIForwardResult{RequestID: "z3", Model: "gpt-5.4", UpstreamModel: "gpt-5.4", Usage: OpenAIUsage{InputTokens: 10000, OutputTokens: 7}}, APIKey: &APIKey{ID: 10, UserID: 20}, User: &User{ID: 20}, Account: account}))
+	require.Zero(t, repo.lastLog.CacheReadTokens)
+	require.Equal(t, 1, store.counts, "the record counts the request once")
+}
