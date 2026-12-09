@@ -147,29 +147,45 @@ func (c *stickyMagnetGatewayCache) RefreshSessionTTL(ctx context.Context, groupI
 
 // preserveDecision is the apply-mode check for a still schedulable account:
 // true (logged "preserve") when the binding stays, false (logged
-// "skip_preserve") when the session's recent results there are mostly
-// failures or could not be read.
+// "skip_preserve") when the session's or the account's recent results are
+// mostly failures, or could not be read.
 func (c *stickyMagnetGatewayCache) preserveDecision(ctx context.Context, scope *AnthropicStickyMagnetScope, reason string, groupID int64, sessionHash string, cur, accountID int64) bool {
-	allowed, counts, checked := stickyMagnetPreserveAllowed(ctx, scope, groupID, sessionHash, cur)
-	if allowed {
-		logStickyMagnet(ctx, scope, "preserve", reason, sessionHash, cur, accountID)
-		return true
-	}
-	if checked {
-		logStickyMagnetHealth(ctx, scope, "skip_preserve", reason, sessionHash, cur, counts)
-	}
-	return false
+	check := stickyMagnetPreserveAllowed(ctx, scope, groupID, sessionHash, cur)
+	logStickyMagnetPreserveCheck(ctx, scope, "preserve", "skip_preserve", reason, sessionHash, cur, accountID, check)
+	return check.allowed
 }
 
 // logPreserveDecision is the observe-mode counterpart: only logs.
 func (c *stickyMagnetGatewayCache) logPreserveDecision(ctx context.Context, scope *AnthropicStickyMagnetScope, reason string, groupID int64, sessionHash string, cur, accountID int64) {
-	allowed, counts, checked := stickyMagnetPreserveAllowed(ctx, scope, groupID, sessionHash, cur)
-	if allowed {
-		logStickyMagnet(ctx, scope, "would_preserve", reason, sessionHash, cur, accountID)
-		return
-	}
-	if checked {
-		logStickyMagnetHealth(ctx, scope, "would_skip_preserve", reason, sessionHash, cur, counts)
+	check := stickyMagnetPreserveAllowed(ctx, scope, groupID, sessionHash, cur)
+	logStickyMagnetPreserveCheck(ctx, scope, "would_preserve", "would_skip_preserve", reason, sessionHash, cur, accountID, check)
+}
+
+// logStickyMagnetPreserveCheck logs a preserve decision with the counts it
+// was made on: the kept event says whether a health check ran at all.
+func logStickyMagnetPreserveCheck(ctx context.Context, scope *AnthropicStickyMagnetScope, keptEvent, skipEvent, reason, sessionHash string, cur, accountID int64, check stickyMagnetPreserveCheck) {
+	switch {
+	case check.allowed:
+		slog.Info("gateway.sticky_magnet",
+			"event", keptEvent,
+			"reason", reason,
+			"mode", scope.Mode,
+			"group_id", scope.GroupID,
+			"user_id", scope.UserID,
+			"session", shortSessionHash(sessionHash),
+			"request_id", anthropicCacheFillRequestID(ctx),
+			"from_account", cur,
+			"to_account", accountID,
+			"health_checked", check.checked,
+			"session_failures", check.counts.SessionFailures,
+			"session_successes", check.counts.SessionSuccesses,
+			"account_failures", check.counts.AccountFailures,
+			"account_successes", check.counts.AccountSuccesses,
+		)
+	case check.readErr:
+		logStickyMagnetHealth(ctx, scope, skipEvent, reason, sessionHash, cur, StickyMagnetHealthCounts{}, "read_error")
+	case check.checked:
+		logStickyMagnetHealth(ctx, scope, skipEvent, reason, sessionHash, cur, check.counts, check.counts.trippedRules(false))
 	}
 }
 

@@ -27,7 +27,7 @@ func logStickyMagnet(ctx context.Context, scope *AnthropicStickyMagnetScope, eve
 }
 
 func logStickyMagnetReturn(ctx context.Context, scope *AnthropicStickyMagnetScope, event, reason string, in *stickyMagnetReturnInput, sticky *Account, target accountWithLoad) {
-	slog.Info("gateway.sticky_magnet",
+	attrs := []any{
 		"event", event,
 		"reason", reason,
 		"mode", scope.Mode,
@@ -41,7 +41,13 @@ func logStickyMagnetReturn(ctx context.Context, scope *AnthropicStickyMagnetScop
 		"to_account", target.account.ID,
 		"to_priority", target.account.Priority,
 		"to_load", target.loadInfo.LoadRate,
-	)
+	}
+	// The target's counts as the candidate filter read them (Messages only).
+	if in.health != nil {
+		c := in.health[target.account.ID]
+		attrs = append(attrs, "to_account_failures", c.AccountFailures, "to_account_successes", c.AccountSuccesses)
+	}
+	slog.Info("gateway.sticky_magnet", attrs...)
 }
 
 // stickyMagnetAccountStateUsable is the "still schedulable" test of the
@@ -112,6 +118,8 @@ type stickyMagnetReturnInput struct {
 	isChannelRestricted func(*Account) bool
 	preferOAuth         bool
 	preferSoonestReset  bool
+	// health: what the candidate filter read, nil outside Messages.
+	health map[int64]StickyMagnetHealthCounts
 }
 
 func (in *stickyMagnetReturnInput) excluded(accountID int64) bool {
@@ -223,7 +231,8 @@ func (s *GatewayService) anthropicStickyMagnetTryReturn(ctx context.Context, in 
 	if len(better) == 0 {
 		return nil
 	}
-	better, healthKnown := s.stickyMagnetFilterReturnCandidates(ctx, scope, &in, better)
+	better, health, healthKnown := s.stickyMagnetFilterReturnCandidates(ctx, scope, &in, better)
+	in.health = health
 	if !healthKnown || len(better) == 0 {
 		return nil
 	}

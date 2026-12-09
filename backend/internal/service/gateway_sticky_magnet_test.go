@@ -571,13 +571,15 @@ type magnetHealthMem struct {
 	hmu       sync.Mutex
 	streak    map[string]int
 	results   map[string][]string // newest first, "f:<ms>" / "s:<ms>"
+	accounts  map[int64][]string  // account results, same format
+	logErr    error
 	logOnce   map[string]bool
 	healthErr error
 	writes    int
 }
 
 func newMagnetHealthMem() *magnetHealthMem {
-	return &magnetHealthMem{streak: map[string]int{}, results: map[string][]string{}, logOnce: map[string]bool{}}
+	return &magnetHealthMem{streak: map[string]int{}, results: map[string][]string{}, accounts: map[int64][]string{}, logOnce: map[string]bool{}}
 }
 
 func magnetStreakKey(accountID int64, model string) string {
@@ -599,6 +601,13 @@ func (h *magnetHealthMem) record(event StickyMagnetHealthEvent, kind string) err
 		h.streak[k]++
 	} else {
 		delete(h.streak, k)
+	}
+	if event.AccountWindowSize > 0 {
+		list := append([]string{fmt.Sprintf("%s:%d", kind, event.At.UnixMilli())}, h.accounts[event.AccountID]...)
+		if len(list) > event.AccountWindowSize {
+			list = list[:event.AccountWindowSize]
+		}
+		h.accounts[event.AccountID] = list
 	}
 	if event.SessionHash != "" {
 		rk := magnetResultsKey(event.GroupID, event.SessionHash, event.AccountID)
@@ -625,20 +634,26 @@ func (h *magnetHealthMem) counts(groupID int64, session, model string, accountID
 		c.ModelFailures = h.streak[magnetStreakKey(accountID, model)]
 	}
 	if session != "" {
-		for _, it := range h.results[magnetResultsKey(groupID, session, accountID)] {
-			var ms int64
-			fmt.Sscanf(it[2:], "%d", &ms)
-			if ms < windowStart.UnixMilli() {
-				continue
-			}
-			if it[0] == 'f' {
-				c.SessionFailures++
-			} else {
-				c.SessionSuccesses++
-			}
+		c.SessionFailures, c.SessionSuccesses = magnetCountResults(h.results[magnetResultsKey(groupID, session, accountID)], windowStart)
+	}
+	c.AccountFailures, c.AccountSuccesses = magnetCountResults(h.accounts[accountID], windowStart)
+	return c
+}
+
+func magnetCountResults(list []string, windowStart time.Time) (f, s int) {
+	for _, it := range list {
+		var ms int64
+		fmt.Sscanf(it[2:], "%d", &ms)
+		if ms < windowStart.UnixMilli() {
+			continue
+		}
+		if it[0] == 'f' {
+			f++
+		} else {
+			s++
 		}
 	}
-	return c
+	return f, s
 }
 
 func (h *magnetHealthMem) ReadHealth(_ context.Context, groupID int64, session, model string, ids []int64, windowStart time.Time) (map[int64]StickyMagnetHealthCounts, error) {
@@ -657,6 +672,9 @@ func (h *magnetHealthMem) ReadHealth(_ context.Context, groupID int64, session, 
 func (h *magnetHealthMem) MarkLogOnce(_ context.Context, key string, _ time.Duration) (bool, error) {
 	h.hmu.Lock()
 	defer h.hmu.Unlock()
+	if h.logErr != nil {
+		return false, h.logErr
+	}
 	if h.logOnce[key] {
 		return false, nil
 	}
@@ -672,5 +690,12 @@ func (h *magnetHealthMem) unhealthy(groupID int64, session string, accountID int
 	if c.ModelFailures >= check.ModelFailThreshold {
 		return true
 	}
-	return c.SessionFailures >= check.SessionFailMin && c.SessionFailures > c.SessionSuccesses
+	if c.SessionFailures >= check.SessionFailMin && c.SessionFailures > c.SessionSuccesses {
+		return true
+	}
+	if check.AccountWindowSize <= 0 || check.AccountMinSamples <= 0 {
+		return false
+	}
+	n := c.AccountFailures + c.AccountSuccesses
+	return n >= check.AccountMinSamples && c.AccountFailures*100 >= n*StickyMagnetAccountFailPercent
 }

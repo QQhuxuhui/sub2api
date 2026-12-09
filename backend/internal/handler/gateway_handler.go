@@ -689,6 +689,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	stickyMagnetReturned := false
 	magnetOutcomes := newStickyMagnetOutcomes(reqModel, sessionKey) // 优先级磁性：真实上游成败
 	defer magnetOutcomes.finish(c)
+	c.Request = c.Request.WithContext(service.WithStickyMagnetRequestMarks(c.Request.Context())) // 优先级磁性：请求级日志去重
 
 	for {
 		fs := NewFailoverState(h.maxAccountSwitches, hasBoundSession)

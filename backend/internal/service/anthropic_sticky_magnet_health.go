@@ -34,7 +34,29 @@ const (
 	// stickyMagnetHealthWriteTimeout bounds a signal write made after the
 	// client may have gone.
 	stickyMagnetHealthWriteTimeout = 2 * time.Second
+	// stickyMagnetAccountMinSamples / StickyMagnetAccountFailPercent: an
+	// account whose latest results (all models, all magnet groups, within
+	// stickyMagnetHealthTTL) hold at least this many entries with at least
+	// this share of failures is neither kept nor a return target. Unlike the
+	// model streak it is not reset by an occasional success, and unlike the
+	// session results it needs no history of the deciding session.
+	stickyMagnetAccountMinSamples = 10
 )
+
+// StickyMagnetAccountFailPercent is the failure share (percent) of the
+// account rule; the store's CommitReturn script receives it.
+const StickyMagnetAccountFailPercent = 75
+
+// StickyMagnetAccountWindowSize is the length of an account results list;
+// the store reads and trims to the same length.
+const StickyMagnetAccountWindowSize = 64
+
+// stickyMagnetAccountWindowTripped is the account rule; the store's
+// CommitReturn script repeats it (f*100 >= n*percent, integers only).
+func stickyMagnetAccountWindowTripped(failures, successes, minSamples int) bool {
+	n := failures + successes
+	return minSamples > 0 && n >= minSamples && failures*100 >= n*StickyMagnetAccountFailPercent
+}
 
 // StickyMagnetSessionWindowSize is the length of a session results list; the
 // store reads the same length.
@@ -161,6 +183,9 @@ type StickyMagnetHealthEvent struct {
 	At          time.Time
 	TTL         time.Duration
 	WindowSize  int
+	// AccountWindowSize: length of the account results list; 0 leaves it
+	// unwritten.
+	AccountWindowSize int
 }
 
 // StickyMagnetHealthCounts is what ReadHealth returns for one account.
@@ -168,6 +193,8 @@ type StickyMagnetHealthCounts struct {
 	ModelFailures    int
 	SessionFailures  int
 	SessionSuccesses int
+	AccountFailures  int
+	AccountSuccesses int
 }
 
 // StickyMagnetHealthCheck carries the target recheck into CommitReturn.
@@ -177,6 +204,11 @@ type StickyMagnetHealthCheck struct {
 	ModelFailThreshold int
 	SessionWindowSize  int
 	SessionFailMin     int
+	// AccountWindowSize / AccountMinSamples: the account rule is checked only
+	// when both are positive (a check built without them keeps the earlier
+	// behavior).
+	AccountWindowSize int
+	AccountMinSamples int
 }
 
 func (c StickyMagnetHealthCounts) modelTripped() bool {
@@ -187,6 +219,26 @@ func (c StickyMagnetHealthCounts) sessionTripped() bool {
 	return c.SessionFailures >= stickyMagnetSessionFailMin && c.SessionFailures > c.SessionSuccesses
 }
 
+func (c StickyMagnetHealthCounts) accountTripped() bool {
+	return stickyMagnetAccountWindowTripped(c.AccountFailures, c.AccountSuccesses, stickyMagnetAccountMinSamples)
+}
+
+// trippedRules names the rules that fire, comma separated ("" for none);
+// withModel adds the model streak (return side only).
+func (c StickyMagnetHealthCounts) trippedRules(withModel bool) string {
+	var rules []string
+	if withModel && c.modelTripped() {
+		rules = append(rules, "model")
+	}
+	if c.sessionTripped() {
+		rules = append(rules, "session")
+	}
+	if c.accountTripped() {
+		rules = append(rules, "account")
+	}
+	return strings.Join(rules, ",")
+}
+
 func stickyMagnetHealthCheck(model string, now time.Time) StickyMagnetHealthCheck {
 	return StickyMagnetHealthCheck{
 		Model:              model,
@@ -194,6 +246,8 @@ func stickyMagnetHealthCheck(model string, now time.Time) StickyMagnetHealthChec
 		ModelFailThreshold: stickyMagnetModelFailThreshold,
 		SessionWindowSize:  stickyMagnetSessionWindowSize,
 		SessionFailMin:     stickyMagnetSessionFailMin,
+		AccountWindowSize:  StickyMagnetAccountWindowSize,
+		AccountMinSamples:  stickyMagnetAccountMinSamples,
 	}
 }
 
@@ -347,6 +401,8 @@ func stickyMagnetHealthEventFor(health *AnthropicStickyMagnetHealth, scope *Anth
 		At:         time.Now(),
 		TTL:        stickyMagnetHealthTTL,
 		WindowSize: stickyMagnetSessionWindowSize,
+
+		AccountWindowSize: StickyMagnetAccountWindowSize,
 	}
 	if scope != nil && sessionHash != "" {
 		event.SessionHash = sessionHash
@@ -386,38 +442,46 @@ func RecordStickyMagnetSuccess(ctx context.Context, account *Account, model, ses
 	}
 }
 
-// sessionResultsTripped reports whether the session's recent results on
-// accountID are mostly failures. ok is false on a read error.
-func (sc *AnthropicStickyMagnetScope) sessionResultsTripped(ctx context.Context, groupID int64, sessionHash string, accountID int64) (StickyMagnetHealthCounts, bool, bool) {
-	store := sc.store()
-	if store == nil {
-		return StickyMagnetHealthCounts{}, false, false
-	}
-	counts, err := store.ReadHealth(ctx, groupID, sessionHash, "", []int64{accountID}, time.Now().Add(-stickyMagnetHealthTTL))
-	if err != nil {
-		return StickyMagnetHealthCounts{}, false, false
-	}
-	c := counts[accountID]
-	return c, c.sessionTripped(), true
+// stickyMagnetPreserveCheck is the outcome of the preserve health check.
+// checked is false where no check applies (no health marker: count_tokens,
+// another group); readErr marks counts that could not be read.
+type stickyMagnetPreserveCheck struct {
+	allowed bool
+	checked bool
+	readErr bool
+	counts  StickyMagnetHealthCounts
 }
 
 // stickyMagnetPreserveAllowed decides, for an account that is still
-// schedulable, whether the binding may stay on it. Outside Messages (no
-// health marker) the earlier behavior is kept. A read error counts as not
-// allowed: the worst case is the magnet being off.
-func stickyMagnetPreserveAllowed(ctx context.Context, scope *AnthropicStickyMagnetScope, groupID int64, sessionHash string, accountID int64) (allowed bool, counts StickyMagnetHealthCounts, checked bool) {
+// schedulable, whether the binding may stay on it: not when the session's
+// recent results there are mostly failures (D11) or when the account's
+// recent results, all models together, are (account rule). The model streak
+// is not read here: an account failing only one model (haiku 501) must keep
+// the session. Outside Messages (no health marker) the earlier behavior is
+// kept. A read error counts as not allowed: the worst case is the magnet
+// being off.
+func stickyMagnetPreserveAllowed(ctx context.Context, scope *AnthropicStickyMagnetScope, groupID int64, sessionHash string, accountID int64) stickyMagnetPreserveCheck {
 	health := anthropicStickyMagnetHealthFromContext(ctx)
 	if health == nil || health.GroupID != groupID {
-		return true, StickyMagnetHealthCounts{}, false
+		return stickyMagnetPreserveCheck{allowed: true}
 	}
-	counts, tripped, ok := scope.sessionResultsTripped(ctx, groupID, sessionHash, accountID)
-	if !ok {
-		return false, counts, true
+	store := scope.store()
+	if store == nil {
+		return stickyMagnetPreserveCheck{checked: true, readErr: true}
 	}
-	return !tripped, counts, true
+	counts, err := store.ReadHealth(ctx, groupID, sessionHash, "", []int64{accountID}, time.Now().Add(-stickyMagnetHealthTTL))
+	if err != nil {
+		return stickyMagnetPreserveCheck{checked: true, readErr: true}
+	}
+	c := counts[accountID]
+	return stickyMagnetPreserveCheck{
+		allowed: !c.sessionTripped() && !c.accountTripped(),
+		checked: true,
+		counts:  c,
+	}
 }
 
-func logStickyMagnetHealth(ctx context.Context, scope *AnthropicStickyMagnetScope, event, reason, sessionHash string, accountID int64, counts StickyMagnetHealthCounts) {
+func logStickyMagnetHealth(ctx context.Context, scope *AnthropicStickyMagnetScope, event, reason, sessionHash string, accountID int64, counts StickyMagnetHealthCounts, tripped string) {
 	slog.Info("gateway.sticky_magnet",
 		"event", event,
 		"reason", reason,
@@ -427,16 +491,64 @@ func logStickyMagnetHealth(ctx context.Context, scope *AnthropicStickyMagnetScop
 		"session", shortSessionHash(sessionHash),
 		"request_id", anthropicCacheFillRequestID(ctx),
 		"account", accountID,
+		"tripped", tripped,
 		"model_failures", counts.ModelFailures,
 		"session_failures", counts.SessionFailures,
 		"session_successes", counts.SessionSuccesses,
+		"account_failures", counts.AccountFailures,
+		"account_successes", counts.AccountSuccesses,
 	)
 }
 
+// stickyMagnetRequestMarks lives for one inbound request, across scheduling
+// retries and fallback groups (the scope is rebuilt per group).
+type stickyMagnetRequestMarks struct {
+	returnReadErrLogged atomic.Bool
+}
+
+type stickyMagnetRequestMarksKey struct{}
+
+// WithStickyMagnetRequestMarks installs the per-request marks; the handler
+// calls it once before its scheduling loop.
+func WithStickyMagnetRequestMarks(ctx context.Context) context.Context {
+	return context.WithValue(ctx, stickyMagnetRequestMarksKey{}, &stickyMagnetRequestMarks{})
+}
+
+func stickyMagnetRequestMarksFromContext(ctx context.Context) *stickyMagnetRequestMarks {
+	if ctx == nil {
+		return nil
+	}
+	marks, _ := ctx.Value(stickyMagnetRequestMarksKey{}).(*stickyMagnetRequestMarks)
+	return marks
+}
+
+// logStickyMagnetReturnReadError reports that health could not be read for
+// the return candidates (no return then). Deduplicated per session like the
+// other skip logs; when that store call fails too (Redis down), per request.
+func logStickyMagnetReturnReadError(ctx context.Context, scope *AnthropicStickyMagnetScope, sessionHash string) {
+	key := fmt.Sprintf("sticky_magnet_readerr:%d:%s", scope.GroupID, sessionHash)
+	marked, err := scope.store().MarkLogOnce(ctx, key, scope.Cooldown)
+	if err == nil && !marked {
+		return
+	}
+	if err != nil {
+		if marks := stickyMagnetRequestMarksFromContext(ctx); marks != nil && !marks.returnReadErrLogged.CompareAndSwap(false, true) {
+			return
+		}
+	}
+	event := "skip_return"
+	if scope.Mode == AnthropicStickyMagnetModeObserve {
+		event = "would_skip_return"
+	}
+	logStickyMagnetHealth(ctx, scope, event, "read_error", sessionHash, 0, StickyMagnetHealthCounts{}, "read_error")
+}
+
 // stickyMagnetFilterReturnCandidates drops return candidates that are not
-// eligible or failed recently, for this model or for this session. ok is
-// false when health could not be read: no return then.
-func (s *GatewayService) stickyMagnetFilterReturnCandidates(ctx context.Context, scope *AnthropicStickyMagnetScope, in *stickyMagnetReturnInput, better []*Account) ([]*Account, bool) {
+// eligible or failed recently: for this model, for this session or as an
+// account. It also returns the counts read (nil outside Messages) so the
+// return log can show the chosen target's. ok is false when health could not
+// be read: no return then.
+func (s *GatewayService) stickyMagnetFilterReturnCandidates(ctx context.Context, scope *AnthropicStickyMagnetScope, in *stickyMagnetReturnInput, better []*Account) ([]*Account, map[int64]StickyMagnetHealthCounts, bool) {
 	eligible := make([]*Account, 0, len(better))
 	for _, acc := range better {
 		if stickyMagnetHealthEligible(acc) {
@@ -444,11 +556,11 @@ func (s *GatewayService) stickyMagnetFilterReturnCandidates(ctx context.Context,
 		}
 	}
 	if len(eligible) == 0 {
-		return nil, true
+		return nil, nil, true
 	}
 	if anthropicStickyMagnetHealthFromContext(ctx) == nil {
 		// Not a Messages request: no signals are kept for it.
-		return eligible, true
+		return eligible, nil, true
 	}
 	ids := make([]int64, 0, len(eligible))
 	for _, acc := range eligible {
@@ -456,13 +568,14 @@ func (s *GatewayService) stickyMagnetFilterReturnCandidates(ctx context.Context,
 	}
 	counts, err := scope.store().ReadHealth(ctx, scope.GroupID, in.sessionHash, in.requestedModel, ids, time.Now().Add(-stickyMagnetHealthTTL))
 	if err != nil {
-		return nil, false
+		logStickyMagnetReturnReadError(ctx, scope, in.sessionHash)
+		return nil, nil, false
 	}
 	kept := make([]*Account, 0, len(eligible))
 	var dropped []int64
 	for _, acc := range eligible {
 		c := counts[acc.ID]
-		if c.modelTripped() || c.sessionTripped() {
+		if c.modelTripped() || c.sessionTripped() || c.accountTripped() {
 			dropped = append(dropped, acc.ID)
 			continue
 		}
@@ -480,9 +593,9 @@ func (s *GatewayService) stickyMagnetFilterReturnCandidates(ctx context.Context,
 				if len(kept) == 0 {
 					reason = "none_left"
 				}
-				logStickyMagnetHealth(ctx, scope, event, reason, in.sessionHash, id, counts[id])
+				logStickyMagnetHealth(ctx, scope, event, reason, in.sessionHash, id, counts[id], counts[id].trippedRules(true))
 			}
 		}
 	}
-	return kept, true
+	return kept, counts, true
 }

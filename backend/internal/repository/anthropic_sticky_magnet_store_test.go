@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -179,5 +180,94 @@ func TestStickyMagnetStoreCommitReturnRechecksHealth(t *testing.T) {
 
 	// 健康目标照常提交。
 	r, _ = store.CommitReturn(ctx, 18, "t", 1166, 1161, time.Hour, 10*time.Minute, stickyMagnetTestCheck("opus"))
+	require.Equal(t, service.StickyMagnetCommitOK, r)
+}
+
+func stickyMagnetAccountTestEvent(acc int64, model, session string, at time.Time) service.StickyMagnetHealthEvent {
+	e := stickyMagnetTestEvent(acc, model, session, at)
+	e.AccountWindowSize = service.StickyMagnetAccountWindowSize
+	return e
+}
+
+func stickyMagnetRecordSeq(t *testing.T, store service.AnthropicStickyMagnetStore, acc int64, model, session, seq string, at time.Time) {
+	t.Helper()
+	for _, r := range seq {
+		if r == 'f' {
+			require.NoError(t, store.RecordHealthFailure(context.Background(), stickyMagnetAccountTestEvent(acc, model, session, at)))
+		} else {
+			require.NoError(t, store.RecordHealthSuccess(context.Background(), stickyMagnetAccountTestEvent(acc, model, session, at)))
+		}
+	}
+}
+
+func TestStickyMagnetStoreAccountWindow(t *testing.T) {
+	mr, store, _ := newStickyMagnetStoreForTest(t)
+	ctx := context.Background()
+	now := time.Now()
+
+	// 无会话、两个模型：都写进账号窗口，不写会话结果。
+	stickyMagnetRecordSeq(t, store, 1209, "haiku", "", "fffff", now)
+	stickyMagnetRecordSeq(t, store, 1209, "opus", "", "ffffs", now)
+	require.Equal(t, 15*time.Minute, mr.TTL(stickyMagnetAccountResultsKey(1209)))
+	require.False(t, mr.Exists(stickyMagnetSessionResultsKey(18, "", 1209)))
+	c, err := store.ReadHealth(ctx, 18, "s", "opus", []int64{1209, 1161}, now.Add(-15*time.Minute))
+	require.NoError(t, err)
+	require.Equal(t, 9, c[1209].AccountFailures)
+	require.Equal(t, 1, c[1209].AccountSuccesses)
+	require.Zero(t, c[1209].ModelFailures, "opus 连败被成功清零")
+	require.Zero(t, c[1161].AccountFailures+c[1161].AccountSuccesses)
+
+	// 有会话时三键都写。
+	stickyMagnetRecordSeq(t, store, 1209, "opus", "s", "f", now)
+	c, _ = store.ReadHealth(ctx, 18, "s", "", []int64{1209}, now.Add(-15*time.Minute))
+	require.Equal(t, 10, c[1209].AccountFailures)
+	require.Equal(t, 1, c[1209].SessionFailures)
+
+	// 只留最近 64 条；窗口外的不计。
+	stickyMagnetRecordSeq(t, store, 1158, "opus", "", strings.Repeat("f", 70), now.Add(-20*time.Minute))
+	stickyMagnetRecordSeq(t, store, 1158, "opus", "", "sss", now)
+	list, _ := mr.List(stickyMagnetAccountResultsKey(1158))
+	require.Len(t, list, service.StickyMagnetAccountWindowSize)
+	c, _ = store.ReadHealth(ctx, 18, "", "", []int64{1158}, now.Add(-15*time.Minute))
+	require.Zero(t, c[1158].AccountFailures)
+	require.Equal(t, 3, c[1158].AccountSuccesses)
+
+	// AccountWindowSize 为 0 的事件不写账号窗口（兼容旧调用）。
+	require.NoError(t, store.RecordHealthFailure(ctx, stickyMagnetTestEvent(1156, "opus", "", now)))
+	require.False(t, mr.Exists(stickyMagnetAccountResultsKey(1156)))
+}
+
+func TestStickyMagnetStoreCommitReturnRechecksAccountWindow(t *testing.T) {
+	_, store, _ := newStickyMagnetStoreForTest(t)
+	ctx := context.Background()
+	now := time.Now()
+	check := stickyMagnetTestCheck("opus")
+	check.AccountWindowSize = service.StickyMagnetAccountWindowSize
+	check.AccountMinSamples = 10
+
+	// 9 败 3 成 = 75%（连败已清零）：复核不健康，绑定与冷却都不动。
+	_, _ = store.CompareAndSetSticky(ctx, 18, "s", 0, 1166, time.Hour)
+	stickyMagnetRecordSeq(t, store, 1158, "opus", "", "fffsfffsfffs", now)
+	r, err := store.CommitReturn(ctx, 18, "s", 1166, 1158, time.Hour, 10*time.Minute, check)
+	require.NoError(t, err)
+	require.Equal(t, service.StickyMagnetCommitUnhealthy, r)
+	in, _ := store.InReturnCooldown(ctx, 18, "s")
+	require.False(t, in)
+
+	// 旧构造（账号字段零值）不做账号复核。
+	r, _ = store.CommitReturn(ctx, 18, "s", 1166, 1158, time.Hour, 10*time.Minute, stickyMagnetTestCheck("opus"))
+	require.Equal(t, service.StickyMagnetCommitOK, r)
+
+	// 再成功一次 9/13 < 75%：可回流。
+	_, _ = store.CompareAndSetSticky(ctx, 18, "t", 0, 1166, time.Hour)
+	stickyMagnetRecordSeq(t, store, 1158, "opus", "", "s", now)
+	r, _ = store.CommitReturn(ctx, 18, "t", 1166, 1158, time.Hour, 10*time.Minute, check)
+	require.Equal(t, service.StickyMagnetCommitOK, r)
+
+	// 样本 9 全败不触发。
+	_, _ = store.CompareAndSetSticky(ctx, 18, "u", 0, 1166, time.Hour)
+	stickyMagnetRecordSeq(t, store, 1159, "opus2", "", strings.Repeat("f", 9), now)
+	stickyMagnetRecordSeq(t, store, 1159, "opus3", "", "", now)
+	r, _ = store.CommitReturn(ctx, 18, "u", 1166, 1159, time.Hour, 10*time.Minute, check)
 	require.Equal(t, service.StickyMagnetCommitOK, r)
 }
