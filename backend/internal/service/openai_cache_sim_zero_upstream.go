@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
 
@@ -41,7 +42,7 @@ func parseOpenAICacheSimBoostZeroUpstream(raw map[string]any) (bool, error) {
 		return false, nil
 	}
 	v, exists := raw[openAICacheSimBoostZeroUpstreamKey]
-	if !exists || v == nil {
+	if !exists {
 		return false, nil
 	}
 	b, ok := v.(bool)
@@ -71,6 +72,14 @@ func (a *Account) OpenAICacheSimBoostZeroUpstream() bool {
 // alike whether it is delivered as an SSE event (with type) or as the inner
 // response a buffered SSE-to-JSON conversion keeps (without type).
 func openAICacheSimSuccessTerminalPayload(data []byte) bool {
+	return openAICacheSimSuccessTerminal(data, "", "")
+}
+
+// openAICacheSimSuccessTerminal is openAICacheSimSuccessTerminalPayload with
+// what the transport knows about a payload without a type: eventType is the
+// SSE event line's type of a streamed frame; buffered is the terminal event
+// type a buffered SSE-to-JSON conversion took the payload from.
+func openAICacheSimSuccessTerminal(data []byte, eventType, buffered string) bool {
 	root := gjson.ParseBytes(data)
 	if !root.IsObject() {
 		return false
@@ -79,13 +88,18 @@ func openAICacheSimSuccessTerminalPayload(data []byte) bool {
 		status := resp.Get("status")
 		return !status.Exists() || status.Type == gjson.Null || strings.TrimSpace(status.String()) == "completed"
 	}
+	successType := func(t string) bool {
+		t = strings.TrimSpace(t)
+		return t == "response.completed" || t == "response.done"
+	}
 	if typ := root.Get("type"); typ.Exists() {
-		switch typ.String() {
-		case "response.completed", "response.done":
-			return statusOK(root.Get("response"))
-		default:
-			return false
-		}
+		return successType(typ.String()) && statusOK(root.Get("response"))
+	}
+	if eventType != "" {
+		return successType(eventType) && statusOK(root.Get("response"))
+	}
+	if buffered != "" && !successType(buffered) {
+		return false
 	}
 	if obj := root.Get("object"); obj.Exists() && obj.String() != "response" {
 		return false
@@ -94,6 +108,48 @@ func openAICacheSimSuccessTerminalPayload(data []byte) bool {
 		return false
 	}
 	return root.Get("usage").IsObject() && statusOK(root)
+}
+
+// openAICacheSimBufferedTerminalKey marks, on the gin context, the terminal
+// event type a buffered SSE-to-JSON conversion took its response from.
+const openAICacheSimBufferedTerminalKey = "openai_cache_sim_buffered_terminal"
+
+// markOpenAICacheSimBufferedTerminal records the terminal event type of a
+// buffered SSE-to-JSON conversion before its body is rewritten: the inner
+// response it keeps carries no type, and may carry no status either.
+func markOpenAICacheSimBufferedTerminal(c *gin.Context, completed bool, terminalType string) {
+	if c == nil {
+		return
+	}
+	if completed {
+		terminalType = "response.completed"
+	}
+	if strings.TrimSpace(terminalType) == "" {
+		terminalType = "unknown"
+	}
+	c.Set(openAICacheSimBufferedTerminalKey, terminalType)
+}
+
+func openAICacheSimBufferedTerminalFrom(c *gin.Context) string {
+	if c == nil {
+		return ""
+	}
+	return c.GetString(openAICacheSimBufferedTerminalKey)
+}
+
+// successTerminal judges a payload with what this request's transport knows.
+func (r *openAICacheSimRequest) successTerminal(data []byte) bool {
+	return openAICacheSimSuccessTerminal(data, r.sseEventType, r.bufferedTerminal)
+}
+
+// applySSELineEvent is applySSELine with the frame's SSE event type, for
+// upstreams that name the event only on its event: line.
+func (r openAIResponseModelRewrite) applySSELineEvent(line, eventType string) string {
+	if r.cacheSim != nil {
+		r.cacheSim.sseEventType = strings.TrimSpace(eventType)
+		defer func() { r.cacheSim.sseEventType = "" }()
+	}
+	return r.applySSELine(line)
 }
 
 // openAICacheSimUserUsageGate decides, for one OpenAI-shaped usage of a

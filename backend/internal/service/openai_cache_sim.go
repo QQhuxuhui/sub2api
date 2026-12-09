@@ -109,6 +109,10 @@ type openAICacheSimRequest struct {
 	// boostZero: the account lets the by-user simulation lift zero cache
 	// reads (see openai_cache_sim_zero_upstream.go).
 	boostZero bool
+	// sseEventType / bufferedTerminal tell successTerminal what the
+	// transport knows about a payload without a type.
+	sseEventType     string
+	bufferedTerminal string
 }
 
 // openAICacheSimForRequest 在账号开了模拟且请求 context 带状态时返回模拟器，否则 nil。
@@ -136,6 +140,8 @@ func openAICacheSimForRequest(c *gin.Context, account *Account) *openAICacheSimR
 			user:      user,
 			userStore: currentOpenAICacheSimUserStore(),
 			boostZero: account.OpenAICacheSimBoostZeroUpstream(),
+
+			bufferedTerminal: openAICacheSimBufferedTerminalFrom(c),
 		}
 	}
 	if !cfg.Enabled && smooth == nil {
@@ -268,7 +274,7 @@ func (r *openAICacheSimRequest) applyJSON(data []byte, anthropicShape bool) []by
 	}
 	// By-user requests decide only on a successful final usage
 	// (openai_cache_sim_zero_upstream.go).
-	success := r.user != nil && openAICacheSimSuccessTerminalPayload(data)
+	success := r.user != nil && r.successTerminal(data)
 	committed := false
 	for _, prefix := range openAICacheSimUsagePrefixes {
 		usage := gjson.GetBytes(updated, prefix)

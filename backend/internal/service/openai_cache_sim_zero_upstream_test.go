@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"fmt"
+	"net/http/httptest"
 	"strconv"
 	"testing"
 
@@ -18,13 +20,19 @@ func boostZeroExtra(enabled bool) map[string]any {
 // zeroSimContext is a gin context of a by-user request with history share ratio.
 func zeroSimContext(t *testing.T, ratio float64) (*gin.Context, *memCacheSimUserStore, *cachesim.State) {
 	t.Helper()
+	c, _, store, state := zeroSimContextRec(t, ratio)
+	return c, store, state
+}
+
+func zeroSimContextRec(t *testing.T, ratio float64) (*gin.Context, *httptest.ResponseRecorder, *memCacheSimUserStore, *cachesim.State) {
+	t.Helper()
 	store := &memCacheSimUserStore{}
 	SetOpenAICacheSimUserStore(store)
 	t.Cleanup(func() { SetOpenAICacheSimUserStore(nil) })
-	c, _ := newRewriteTestContext(t, "gpt-5.4")
+	c, rec := newRewriteTestContext(t, "gpt-5.4")
 	state := cachesim.New()
 	c.Request = c.Request.WithContext(WithOpenAICacheSimUserPlan(cachesim.WithState(c.Request.Context(), state), activeUserPlan(ratio)))
-	return c, store, state
+	return c, rec, store, state
 }
 
 func zeroRewrite(c *gin.Context, account *Account) openAIResponseModelRewrite {
@@ -225,4 +233,74 @@ func TestOpenAICacheSimBoostZero_AccountSimulationUnchanged(t *testing.T) {
 	extra := map[string]any{openAICacheSimulationKey: map[string]any{"enabled": true, "lo": 85, "hi": 85, openAICacheSimBoostZeroUpstreamKey: true}}
 	out := zeroRewrite(c, simTestAccount(extra)).applyJSON([]byte(webGPTCompleted))
 	require.JSONEq(t, webGPTCompleted, string(out))
+}
+
+// The buffered SSE-to-JSON conversions keep only the inner response: an
+// incomplete or cancelled one without a status must not be lifted, a
+// completed one must, on both the normal and the passthrough path.
+func TestOpenAICacheSimBoostZero_SSEToJSONUsesTheTerminalType(t *testing.T) {
+	cases := []struct {
+		event string
+		lift  bool
+	}{
+		{"response.completed", true},
+		{"response.incomplete", false},
+		{"response.cancelled", false},
+	}
+	for _, passthrough := range []bool{false, true} {
+		for _, tc := range cases {
+			t.Run(fmt.Sprint(passthrough, tc.event), func(t *testing.T) {
+				c, rec, store, _ := zeroSimContextRec(t, 0.95)
+				account := simTestAccount(boostZeroExtra(true))
+				body := "event: " + tc.event + "\ndata: " + `{"type":"` + tc.event + `","response":{"id":"r1","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}],"usage":{"input_tokens":10000,"output_tokens":7}}}` + "\n\n"
+				svc := newRewriteTestService()
+				resp := newRewriteTestUpstreamResponse("text/event-stream", body)
+				var err error
+				if passthrough {
+					_, err = svc.handlePassthroughSSEToJSON(resp, c, account, []byte(body), "gpt-5.4", "gpt-5.4")
+				} else {
+					_, err = svc.handleSSEToJSON(resp, c, account, []byte(body), "gpt-5.4", "gpt-5.4")
+				}
+				require.NoError(t, err)
+				out := rec.Body.String()
+				cached := gjson.Get(out, "usage.input_tokens_details.cached_tokens")
+				if tc.lift {
+					require.GreaterOrEqual(t, cached.Int(), int64(1024), out)
+					require.Equal(t, 1, store.decides)
+				} else {
+					require.False(t, cached.Exists(), out)
+					require.Zero(t, store.decides, "no Redis count from the rewrite")
+				}
+			})
+		}
+	}
+}
+
+// An upstream that names the event only on its event: line.
+func TestOpenAICacheSimUser_EventLineOnlyTerminal(t *testing.T) {
+	t.Run("lift from zero", func(t *testing.T) {
+		c, _, _ := zeroSimContext(t, 0.95)
+		rw := zeroRewrite(c, simTestAccount(boostZeroExtra(true)))
+		line := rw.applySSELineEvent(`data: {"response":{"status":"completed","usage":{"input_tokens":10000}}}`, "response.completed")
+		require.GreaterOrEqual(t, gjson.Get(line[len("data: "):], "response.usage.input_tokens_details.cached_tokens").Int(), int64(1024))
+	})
+	t.Run("positive cache still lifted", func(t *testing.T) {
+		c, _, _ := zeroSimContext(t, 0.95)
+		rw := zeroRewrite(c, simTestAccount(map[string]any{}))
+		line := rw.applySSELineEvent(`data: {"response":{"status":"completed","usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":2000}}}}`, "response.completed")
+		require.Greater(t, gjson.Get(line[len("data: "):], "response.usage.input_tokens_details.cached_tokens").Int(), int64(2000))
+	})
+	t.Run("intermediate event not decided", func(t *testing.T) {
+		c, store, state := zeroSimContext(t, 0.95)
+		rw := zeroRewrite(c, simTestAccount(boostZeroExtra(true)))
+		line := `data: {"response":{"usage":{"input_tokens":10000}}}`
+		require.Equal(t, line, rw.applySSELineEvent(line, "response.in_progress"))
+		require.False(t, state.Decided())
+		require.Zero(t, store.decides)
+	})
+}
+
+func TestOpenAICacheSimBoostZero_NullRejected(t *testing.T) {
+	null := map[string]any{openAICacheSimulationKey: map[string]any{openAICacheSimBoostZeroUpstreamKey: nil}}
+	require.Error(t, ValidateOpenAICacheSimulationExtra(PlatformOpenAI, null))
 }
