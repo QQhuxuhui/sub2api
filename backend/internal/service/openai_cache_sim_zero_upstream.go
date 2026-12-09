@@ -2,6 +2,7 @@ package service
 
 import (
 	"fmt"
+	"maps"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -132,6 +133,16 @@ func markOpenAICacheSimBufferedTerminal(c *gin.Context, completed bool, terminal
 	c.Set(openAICacheSimBufferedTerminalKey, terminalType)
 }
 
+// openAICacheSimBufferedTerminalType is the terminal type to record: only a
+// response actually taken out as one JSON carries it; when the SSE body is
+// returned as is, frames without a type are not trusted as final.
+func openAICacheSimBufferedTerminalType(extracted bool, terminalType string) string {
+	if !extracted {
+		return ""
+	}
+	return terminalType
+}
+
 func openAICacheSimBufferedTerminalFrom(c *gin.Context) string {
 	if c == nil {
 		return ""
@@ -142,6 +153,27 @@ func openAICacheSimBufferedTerminalFrom(c *gin.Context) string {
 // successTerminal judges a payload with what this request's transport knows.
 func (r *openAICacheSimRequest) successTerminal(data []byte) bool {
 	return openAICacheSimSuccessTerminal(data, r.sseFrame, r.sseEventType, r.bufferedTerminal)
+}
+
+// preserveOpenAICacheSimBoostZeroUpstream keeps the account's switch when an
+// account update sends an openai_cache_simulation object without it (an
+// editor that does not know the key); an explicit value still wins.
+func preserveOpenAICacheSimBoostZeroUpstream(account *Account, normalized map[string]any) {
+	if account == nil || normalized == nil {
+		return
+	}
+	obj, ok := normalized[openAICacheSimulationKey].(map[string]any)
+	if !ok {
+		return
+	}
+	if _, provided := obj[openAICacheSimBoostZeroUpstreamKey]; provided {
+		return
+	}
+	if account.OpenAICacheSimBoostZeroUpstream() {
+		obj = maps.Clone(obj)
+		obj[openAICacheSimBoostZeroUpstreamKey] = true
+		normalized[openAICacheSimulationKey] = obj
+	}
 }
 
 // openAICacheSimSelectedCached mirrors the cache-read field applyUsageAt reads
@@ -161,14 +193,31 @@ func openAICacheSimSelectedCached(usage gjson.Result) int {
 	return 0
 }
 
-// openAICacheSimFrameHasReadConflict reports whether any usage of a payload
-// reads differently in the rewrite and in billing. Such a frame must not
-// take a request's first decision: billing may take its numbers from the
-// conflicting usage while the decision came from another one.
+// openAICacheSimFrameHasReadConflict reports whether a payload's usages
+// disagree: one reads differently in the rewrite and in billing, or two
+// usages differ in total input, cache reads or cache writes. Such a frame
+// must not take a request's first decision: the decision would be reused on
+// a usage it was not made for, and billing may read another one.
 func openAICacheSimFrameHasReadConflict(data []byte) bool {
+	type key struct{ total, cached, creation int64 }
+	var first *key
 	for _, prefix := range openAICacheSimUsagePrefixes {
 		usage := gjson.GetBytes(data, prefix)
-		if usage.IsObject() && openAICacheSimSelectedCached(usage) != openAICacheReadTokensFromUsage(usage) {
+		if !usage.IsObject() {
+			continue
+		}
+		cached := openAICacheSimSelectedCached(usage)
+		if cached != openAICacheReadTokensFromUsage(usage) {
+			return true
+		}
+		total := usage.Get("input_tokens")
+		if !total.Exists() {
+			total = usage.Get("prompt_tokens")
+		}
+		k := key{total.Int(), int64(cached), int64(openAICacheCreationTokensFromUsage(usage))}
+		if first == nil {
+			first = &k
+		} else if *first != k {
 			return true
 		}
 	}

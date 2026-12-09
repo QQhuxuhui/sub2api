@@ -450,6 +450,8 @@ func normalizeOpenAILongContextBillingUpdateExtra(account *Account, input *Updat
 		if current := cloneOpenAICacheSimulationExtra(account); current != nil {
 			normalized[openAICacheSimulationKey] = current
 		}
+	} else {
+		preserveOpenAICacheSimBoostZeroUpstream(account, normalized)
 	}
 	// 「不支持加密参数」标记同理：账号编辑表单不认识这个键。
 	if _, provided := input.Extra[OpenAINoEncryptedArgsExtraKey]; !provided {

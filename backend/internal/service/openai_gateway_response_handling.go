@@ -1900,10 +1900,11 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 		return nil, s.writeOpenAINonStreamingProtocolError(resp, c, msg)
 	}
 	finalResponse, ok := extractCodexFinalResponse(bodyText)
-	markOpenAICacheSimBufferedTerminal(c, ok, terminalType)
+	completedResponse := ok
 	if !ok && terminalOK {
 		finalResponse, ok = extractOpenAINonCompletedTerminalResponse(terminalType, terminalPayload)
 	}
+	markOpenAICacheSimBufferedTerminal(c, completedResponse, openAICacheSimBufferedTerminalType(ok, terminalType))
 
 	usage := s.parseSSEUsageFromBody(bodyText)
 	if ok {

@@ -327,3 +327,58 @@ func TestOpenAICacheSimBoostZero_NullRejected(t *testing.T) {
 	null := map[string]any{openAICacheSimulationKey: map[string]any{openAICacheSimBoostZeroUpstreamKey: nil}}
 	require.Error(t, ValidateOpenAICacheSimulationExtra(PlatformOpenAI, null))
 }
+
+func TestOpenAICacheSimBoostZero_FrameWithDifferingUsagesDoesNotDecide(t *testing.T) {
+	c, store, state := zeroSimContext(t, 0.95)
+	// Cache writes kept (strip off): the two usages differ in what may be lifted.
+	extra := boostZeroExtra(true)
+	extra[openAIStripCacheCreationKey] = false
+	data := `{"type":"response.completed","usage":{"input_tokens":10000},"response":{"usage":{"input_tokens":10000,"cache_creation_input_tokens":9500}}}`
+	out := zeroRewrite(c, simTestAccount(extra)).applyJSON([]byte(data))
+	require.JSONEq(t, data, string(out))
+	require.False(t, state.Decided())
+	require.Zero(t, store.decides)
+
+	// Two identical usages still decide once and show the same value.
+	c, store, _ = zeroSimContext(t, 0.95)
+	data = `{"type":"response.completed","usage":{"input_tokens":10000},"response":{"usage":{"input_tokens":10000}}}`
+	out = zeroRewrite(c, simTestAccount(boostZeroExtra(true))).applyJSON([]byte(data))
+	top := gjson.GetBytes(out, "usage.input_tokens_details.cached_tokens").Int()
+	require.GreaterOrEqual(t, top, int64(1024))
+	require.Equal(t, top, gjson.GetBytes(out, "response.usage.input_tokens_details.cached_tokens").Int())
+	require.Equal(t, 1, store.decides)
+}
+
+// When the buffered conversion takes no single response out, the SSE body is
+// returned as is and its frames without a type are not trusted as final.
+func TestOpenAICacheSimBoostZero_SSEBodyFallbackDoesNotDecideOnProgress(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		t.Run(fmt.Sprint(passthrough), func(t *testing.T) {
+			c, _, store, _ := zeroSimContextRec(t, 0.95)
+			account := simTestAccount(boostZeroExtra(true))
+			body := "event: response.in_progress\ndata: {\"usage\":{\"input_tokens\":10000}}\n\nevent: response.completed\ndata: {\"usage\":{\"input_tokens\":12000}}\n\n"
+			svc := newRewriteTestService()
+			resp := newRewriteTestUpstreamResponse("text/event-stream", body)
+			if passthrough {
+				_, _ = svc.handlePassthroughSSEToJSON(resp, c, account, []byte(body), "gpt-5.4", "gpt-5.4")
+			} else {
+				_, _ = svc.handleSSEToJSON(resp, c, account, []byte(body), "gpt-5.4", "gpt-5.4")
+			}
+			require.Zero(t, store.decides)
+		})
+	}
+}
+
+func TestOpenAICacheSimBoostZero_AccountUpdateKeepsSwitch(t *testing.T) {
+	account := &Account{ID: 7, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Extra: boostZeroExtra(false)}
+	legacy := map[string]any{openAICacheSimulationKey: map[string]any{"enabled": true, "lo": 82, "hi": 88, "half_life_minutes": 60, "cap": 95}}
+	normalized, err := normalizeOpenAILongContextBillingUpdateExtra(account, &UpdateAccountInput{Extra: legacy})
+	require.NoError(t, err)
+	require.True(t, (&Account{Platform: PlatformOpenAI, Extra: normalized}).OpenAICacheSimBoostZeroUpstream(), "an editor without the key keeps it")
+	require.True(t, (&Account{Platform: PlatformOpenAI, Extra: normalized}).OpenAICacheSimulation().Enabled)
+
+	explicit := map[string]any{openAICacheSimulationKey: map[string]any{"enabled": true, openAICacheSimBoostZeroUpstreamKey: false}}
+	normalized, err = normalizeOpenAILongContextBillingUpdateExtra(account, &UpdateAccountInput{Extra: explicit})
+	require.NoError(t, err)
+	require.False(t, (&Account{Platform: PlatformOpenAI, Extra: normalized}).OpenAICacheSimBoostZeroUpstream(), "explicit false wins")
+}
