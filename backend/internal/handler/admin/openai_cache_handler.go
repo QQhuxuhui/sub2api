@@ -94,6 +94,8 @@ type UpdateSimulationRequest struct {
 	Hi              float64 `json:"hi"`
 	HalfLifeMinutes float64 `json:"half_life_minutes"`
 	Cap             float64 `json:"cap"`
+	// BoostZeroUpstream: nil keeps the account's current value.
+	BoostZeroUpstream *bool `json:"boost_zero_upstream"`
 }
 
 // UpdateSimulation PUT /admin/openai-cache/accounts/:id/simulation
@@ -125,13 +127,20 @@ func (h *OpenAICacheHandler) UpdateSimulation(c *gin.Context) {
 			"spark shadow accounts inherit cache simulation from the parent account"))
 		return
 	}
+	// The inner object is replaced as a whole: carry the lift-from-zero
+	// switch over when the request leaves it out.
+	boostZero := account.OpenAICacheSimBoostZeroUpstream()
+	if req.BoostZeroUpstream != nil {
+		boostZero = *req.BoostZeroUpstream
+	}
 	updates := map[string]any{
 		service.OpenAICacheSimulationExtraKey: map[string]any{
-			"enabled":           req.Enabled,
-			"lo":                req.Lo,
-			"hi":                req.Hi,
-			"half_life_minutes": req.HalfLifeMinutes,
-			"cap":               req.Cap,
+			"enabled":             req.Enabled,
+			"lo":                  req.Lo,
+			"hi":                  req.Hi,
+			"half_life_minutes":   req.HalfLifeMinutes,
+			"cap":                 req.Cap,
+			"boost_zero_upstream": boostZero,
 		},
 	}
 	if err := service.ValidateOpenAICacheSimulationExtra(account.Platform, updates); err != nil {
@@ -147,5 +156,5 @@ func (h *OpenAICacheHandler) UpdateSimulation(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
-	response.Success(c, service.NewOpenAICacheSimConfigView(updated.OpenAICacheSimulation()))
+	response.Success(c, service.NewOpenAICacheSimAccountConfigView(updated))
 }

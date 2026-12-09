@@ -1,0 +1,118 @@
+package service
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/tidwall/gjson"
+)
+
+// Lifting from zero ("boost_zero_upstream").
+//
+// Some upstreams never report a prompt cache at all (for example a ChatGPT
+// web reverse proxy: its usage has no input_tokens_details). The by-user
+// simulation only lifts requests that already carry cache reads, so on such
+// an account it never acts. An account may opt in to let the by-user
+// simulation lift a continued Responses conversation from zero, bounded by
+// the request's own history share like any other lift. The switch lives in
+// the account's openai_cache_simulation object and is read from the account
+// the request was sent to; it is independent of that object's "enabled".
+//
+// Two rules keep the client, billing and the Redis windows consistent:
+//   - A by-user decision is only taken on a response's successful final
+//     usage. A dropped attempt (an intermediate or failed frame before a
+//     retry on another account) must not fix the decision the retried
+//     attempt then reuses (the State is one per HTTP request).
+//   - A usage is only touched when the cache reads the rewrite reads equal
+//     the ones billing reads (openAICacheReadTokensFromUsage).
+
+const (
+	openAICacheSimBoostZeroUpstreamKey = "boost_zero_upstream"
+	// openAICacheSimZeroMinLift: a real prompt cache hit is never smaller
+	// than the minimum cacheable prefix, so a lift from zero is either 0 or
+	// at least this.
+	openAICacheSimZeroMinLift = openAICacheSimMinPromptTokens
+)
+
+// parseOpenAICacheSimBoostZeroUpstream reads the switch from the
+// openai_cache_simulation object: absent means false.
+func parseOpenAICacheSimBoostZeroUpstream(raw map[string]any) (bool, error) {
+	if raw == nil {
+		return false, nil
+	}
+	v, exists := raw[openAICacheSimBoostZeroUpstreamKey]
+	if !exists || v == nil {
+		return false, nil
+	}
+	b, ok := v.(bool)
+	if !ok {
+		return false, fmt.Errorf("%s must be a boolean", openAICacheSimBoostZeroUpstreamKey)
+	}
+	return b, nil
+}
+
+// OpenAICacheSimBoostZeroUpstream reports whether the account lets the
+// by-user simulation lift its zero cache reads. It does not depend on the
+// account's own simulation switch.
+func (a *Account) OpenAICacheSimBoostZeroUpstream() bool {
+	if a == nil || !a.IsOpenAI() || a.Extra == nil {
+		return false
+	}
+	raw, ok := a.Extra[openAICacheSimulationKey].(map[string]any)
+	if !ok {
+		return false
+	}
+	b, err := parseOpenAICacheSimBoostZeroUpstream(raw)
+	return err == nil && b
+}
+
+// openAICacheSimSuccessTerminalPayload reports whether a payload carries a
+// response's successful final usage. The same upstream completion is judged
+// alike whether it is delivered as an SSE event (with type) or as the inner
+// response a buffered SSE-to-JSON conversion keeps (without type).
+func openAICacheSimSuccessTerminalPayload(data []byte) bool {
+	root := gjson.ParseBytes(data)
+	if !root.IsObject() {
+		return false
+	}
+	statusOK := func(resp gjson.Result) bool {
+		status := resp.Get("status")
+		return !status.Exists() || status.Type == gjson.Null || strings.TrimSpace(status.String()) == "completed"
+	}
+	if typ := root.Get("type"); typ.Exists() {
+		switch typ.String() {
+		case "response.completed", "response.done":
+			return statusOK(root.Get("response"))
+		default:
+			return false
+		}
+	}
+	if obj := root.Get("object"); obj.Exists() && obj.String() != "response" {
+		return false
+	}
+	if errField := root.Get("error"); errField.Exists() && errField.Type != gjson.Null {
+		return false
+	}
+	return root.Get("usage").IsObject() && statusOK(root)
+}
+
+// openAICacheSimUserUsageGate decides, for one OpenAI-shaped usage of a
+// by-user request, whether the rewrite may decide on it and whether it may
+// lift from zero. selected is the cache-read value the rewrite read.
+//
+// hold: leave the usage as it is (no decision, no Redis count).
+func (r *openAICacheSimRequest) openAICacheSimUserUsageGate(usage gjson.Result, selected int, success bool) (hold, zeroOK bool) {
+	if r == nil || r.user == nil {
+		return false, false
+	}
+	billed := openAICacheReadTokensFromUsage(usage)
+	if billed != selected {
+		// The rewrite and billing disagree on the raw cache reads: changing
+		// this usage could show the client something billing never saw.
+		return true, false
+	}
+	if !r.state.Decided() && !success {
+		return true, false
+	}
+	return false, success && r.boostZero && billed == 0
+}

@@ -139,3 +139,47 @@ func TestOpenAICacheUpdateSimulation_Rejects(t *testing.T) {
 		require.Nil(t, svc.lastExtra)
 	})
 }
+
+func TestOpenAICacheUpdateSimulation_BoostZeroUpstream(t *testing.T) {
+	newAccount := func() *service.Account {
+		return &service.Account{ID: 7, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+			Extra: map[string]any{"openai_cache_simulation": map[string]any{"enabled": false, "boost_zero_upstream": true}}}
+	}
+	decode := func(t *testing.T, w *httptest.ResponseRecorder) bool {
+		var resp struct {
+			Data struct {
+				BoostZeroUpstream bool `json:"boost_zero_upstream"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &resp))
+		return resp.Data.BoostZeroUpstream
+	}
+
+	t.Run("omitted keeps the current value", func(t *testing.T) {
+		account := newAccount()
+		r, svc := newOpenAICacheSimRouter(account)
+		w := putSimulation(t, r, "7", `{"enabled":true,"lo":80,"hi":88,"half_life_minutes":60,"cap":90}`)
+		require.Equal(t, 200, w.Code, w.Body.String())
+		sim := svc.lastExtra["openai_cache_simulation"].(map[string]any)
+		require.Equal(t, true, sim["boost_zero_upstream"])
+		require.True(t, decode(t, w))
+		require.True(t, account.OpenAICacheSimBoostZeroUpstream())
+	})
+	t.Run("explicit false turns it off", func(t *testing.T) {
+		account := newAccount()
+		r, _ := newOpenAICacheSimRouter(account)
+		w := putSimulation(t, r, "7", `{"enabled":false,"lo":80,"hi":88,"half_life_minutes":60,"cap":90,"boost_zero_upstream":false}`)
+		require.Equal(t, 200, w.Code, w.Body.String())
+		require.False(t, decode(t, w))
+		require.False(t, account.OpenAICacheSimBoostZeroUpstream())
+	})
+	t.Run("explicit true on a fresh account", func(t *testing.T) {
+		account := &service.Account{ID: 7, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey}
+		r, _ := newOpenAICacheSimRouter(account)
+		w := putSimulation(t, r, "7", `{"enabled":false,"lo":80,"hi":88,"half_life_minutes":60,"cap":90,"boost_zero_upstream":true}`)
+		require.Equal(t, 200, w.Code, w.Body.String())
+		require.True(t, decode(t, w))
+		require.True(t, account.OpenAICacheSimBoostZeroUpstream())
+		require.False(t, account.OpenAICacheSimulation().Enabled)
+	})
+}

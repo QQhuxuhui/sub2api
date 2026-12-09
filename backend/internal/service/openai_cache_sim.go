@@ -106,6 +106,9 @@ type openAICacheSimRequest struct {
 	userStore   OpenAICacheSimUserStore
 	reachable   int
 	userCounted bool
+	// boostZero: the account lets the by-user simulation lift zero cache
+	// reads (see openai_cache_sim_zero_upstream.go).
+	boostZero bool
 }
 
 // openAICacheSimForRequest 在账号开了模拟且请求 context 带状态时返回模拟器，否则 nil。
@@ -132,6 +135,7 @@ func openAICacheSimForRequest(c *gin.Context, account *Account) *openAICacheSimR
 			smooth:    smooth,
 			user:      user,
 			userStore: currentOpenAICacheSimUserStore(),
+			boostZero: account.OpenAICacheSimBoostZeroUpstream(),
 		}
 	}
 	if !cfg.Enabled && smooth == nil {
@@ -154,7 +158,8 @@ func openAICacheSimForRequest(c *gin.Context, account *Account) *openAICacheSimR
 // decide 做出（或复用）这一笔的决策。窗口读取失败时保守地不加码。
 // responsesShape reports the usage is in the Responses shape; only then may
 // the by-user simulation lift it (the account simulation ignores it).
-func (r *openAICacheSimRequest) decide(rawTotal, rawCached, rawCreation int, responsesShape bool) int {
+// zeroOK lets the by-user simulation lift a zero (see openAICacheSimUserUsageGate).
+func (r *openAICacheSimRequest) decide(rawTotal, rawCached, rawCreation int, responsesShape, zeroOK bool) int {
 	if r == nil {
 		return rawCached
 	}
@@ -162,7 +167,7 @@ func (r *openAICacheSimRequest) decide(rawTotal, rawCached, rawCreation int, res
 		decided := false
 		sim := r.state.Decide(rawTotal, rawCached, func(total, cached int) int {
 			decided = true
-			return r.simulateUser(total, cached, rawCreation, responsesShape)
+			return r.simulateUserZero(total, cached, rawCreation, responsesShape, zeroOK)
 		})
 		if decided {
 			r.state.SetUserResult(r.reachable, r.userCounted)
@@ -218,11 +223,16 @@ func (r *openAICacheSimRequest) commitShown(total, shown int) {
 
 // apply 把一个 usage 的 (total, cached) 映射为模拟值：未决策时先决策。
 func (r *openAICacheSimRequest) apply(total, cached, creation int, responsesShape bool) (int, bool) {
+	return r.applyZero(total, cached, creation, responsesShape, false)
+}
+
+// applyZero is apply with the by-user lift-from-zero permission of this usage.
+func (r *openAICacheSimRequest) applyZero(total, cached, creation int, responsesShape, zeroOK bool) (int, bool) {
 	if r == nil || total <= 0 || r.state.Excluded() {
 		return cached, false
 	}
 	if !r.state.Decided() {
-		sim := r.decide(total, cached, creation, responsesShape)
+		sim := r.decide(total, cached, creation, responsesShape, zeroOK)
 		return sim, sim != cached
 	}
 	return r.state.Apply(total, cached)
@@ -256,6 +266,9 @@ func (r *openAICacheSimRequest) applyJSON(data []byte, anthropicShape bool) []by
 			commitPrefix = "response.usage"
 		}
 	}
+	// By-user requests decide only on a successful final usage
+	// (openai_cache_sim_zero_upstream.go).
+	success := r.user != nil && openAICacheSimSuccessTerminalPayload(data)
 	committed := false
 	for _, prefix := range openAICacheSimUsagePrefixes {
 		usage := gjson.GetBytes(updated, prefix)
@@ -263,7 +276,7 @@ func (r *openAICacheSimRequest) applyJSON(data []byte, anthropicShape bool) []by
 			continue
 		}
 		commit := final && !committed && (commitPrefix == "" || commitPrefix == prefix)
-		updated = r.applyUsageAt(updated, prefix, usage, anthropicShape, final, commit)
+		updated = r.applyUsageAtWith(updated, prefix, usage, anthropicShape, final, commit, success)
 		committed = committed || commit
 	}
 	return updated
@@ -292,6 +305,12 @@ func openAICacheSimTerminalPayload(data []byte) bool {
 // fillMissing lets smoothing decide on a final usage without a cache-read
 // field; commit records the usage as the smoothing baseline.
 func (r *openAICacheSimRequest) applyUsageAt(data []byte, prefix string, usage gjson.Result, anthropicShape, fillMissing, commit bool) []byte {
+	return r.applyUsageAtWith(data, prefix, usage, anthropicShape, fillMissing, commit, false)
+}
+
+// applyUsageAtWith is applyUsageAt; success reports the payload carries a
+// successful final usage, which by-user requests need to decide on.
+func (r *openAICacheSimRequest) applyUsageAtWith(data []byte, prefix string, usage gjson.Result, anthropicShape, fillMissing, commit, success bool) []byte {
 	setInt := func(doc []byte, path string, v int) []byte {
 		if next, err := sjson.SetBytes(doc, path, v); err == nil {
 			return next
@@ -343,8 +362,11 @@ func (r *openAICacheSimRequest) applyUsageAt(data []byte, prefix string, usage g
 			break
 		}
 	}
+	// A by-user lift from zero may also fill in a missing cache-read field,
+	// on a successful final usage only.
+	zeroFill := success && r.user != nil && r.boostZero
 	if cachedField == "" {
-		if !fillMissing {
+		if !fillMissing && !zeroFill {
 			return data
 		}
 		// The cached count lives under the total's details object.
@@ -356,7 +378,10 @@ func (r *openAICacheSimRequest) applyUsageAt(data []byte, prefix string, usage g
 	}
 	cached := int(usage.Get(cachedField).Int())
 	responsesShape := totalField == "input_tokens" && !usage.Get("prompt_tokens").Exists() && !usage.Get("cache_read_input_tokens").Exists()
-	sim, changed := r.apply(total, cached, openAICacheCreationTokensFromUsage(usage), responsesShape)
+	sim, changed := cached, false
+	if hold, zeroOK := r.openAICacheSimUserUsageGate(usage, cached, success); !hold {
+		sim, changed = r.applyZero(total, cached, openAICacheCreationTokensFromUsage(usage), responsesShape, zeroOK)
+	}
 	if commit {
 		r.commitShown(total, sim)
 	}

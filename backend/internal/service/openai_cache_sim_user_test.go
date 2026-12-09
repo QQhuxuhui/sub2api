@@ -40,7 +40,7 @@ func (m *memCacheSimUserStore) DecideAndCount(_ context.Context, in OpenAICacheS
 	defer m.mu.Unlock()
 	m.decides++
 	w := m.get(in.UserID)
-	sim := openAICacheSimUserDecide(*w, in.Total, in.Cached, in.Ceiling, in.LoBP, in.HiBP, in.TargetBP)
+	sim := openAICacheSimUserDecideMin(*w, in.Total, in.Cached, in.Ceiling, in.LoBP, in.HiBP, in.TargetBP, in.MinLift)
 	w.WT += float64(in.Total)
 	w.WC += float64(sim)
 	w.HT += int64(in.Total)

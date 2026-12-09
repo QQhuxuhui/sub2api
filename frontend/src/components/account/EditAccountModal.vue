@@ -2676,6 +2676,32 @@
             <input v-model.number="openAICacheSimCap" type="number" min="50" max="100" step="1" class="input" data-testid="openai-cache-simulation-cap" />
           </div>
         </div>
+        <div class="mt-3 flex items-center justify-between gap-4">
+          <div>
+            <label class="input-label mb-0">{{ t('admin.accounts.openai.cacheSimulationBoostZero') }}</label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.accounts.openai.cacheSimulationBoostZeroDesc') }}
+            </p>
+          </div>
+          <button
+            type="button"
+            data-testid="openai-cache-simulation-boost-zero"
+            role="switch"
+            :aria-checked="openAICacheSimBoostZero"
+            @click="openAICacheSimBoostZero = !openAICacheSimBoostZero"
+            :class="[
+              'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
+              openAICacheSimBoostZero ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
+            ]"
+          >
+            <span
+              :class="[
+                'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
+                openAICacheSimBoostZero ? 'translate-x-5' : 'translate-x-0'
+              ]"
+            />
+          </button>
+        </div>
       </div>
 
       <div
@@ -4320,6 +4346,8 @@ const openAICacheSimLo = ref(82)
 const openAICacheSimHi = ref(88)
 const openAICacheSimHalfLife = ref(60)
 const openAICacheSimCap = ref(95)
+// 上游无缓存也模拟（账号级，默认关，与 enabled 独立）：extra.openai_cache_simulation.boost_zero_upstream
+const openAICacheSimBoostZero = ref(false)
 const readNumber = (v: unknown, fallback: number): number => (typeof v === 'number' && Number.isFinite(v) ? v : fallback)
 // OpenAI 订阅档位（Plus / Pro 20x / Pro 5x / Business Standard / Business Premium / Free）手动覆盖值,
 // 存于 credentials.plan_type;'' 表示清空/自动识别
@@ -4876,6 +4904,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     openAICacheSimHi.value = readNumber(cacheSim.hi, 88)
     openAICacheSimHalfLife.value = readNumber(cacheSim.half_life_minutes, 60)
     openAICacheSimCap.value = readNumber(cacheSim.cap, 95)
+    openAICacheSimBoostZero.value = cacheSim.boost_zero_upstream === true
     // plan_type 手动覆盖仅 OAuth 有实际调度语义(IsOpenAIChatGPTSubscription 要求 oauth),故只对 oauth 回填
     editPlanType.value = newAccount.type === 'oauth'
       ? readPlanType(newAccount.credentials as Record<string, unknown> | undefined)
@@ -6453,7 +6482,8 @@ const handleSubmit = async () => {
           lo: openAICacheSimLo.value,
           hi: openAICacheSimHi.value,
           half_life_minutes: openAICacheSimHalfLife.value,
-          cap: openAICacheSimCap.value
+          cap: openAICacheSimCap.value,
+          boost_zero_upstream: openAICacheSimBoostZero.value
         }
       }
       if (openAICompactMode.value === 'auto') {

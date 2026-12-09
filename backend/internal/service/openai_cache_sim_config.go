@@ -172,6 +172,12 @@ func ValidateOpenAICacheSimulationExtra(platform string, extra map[string]any) e
 			"openai_cache_simulation: "+err.Error(),
 		)
 	}
+	if _, err := parseOpenAICacheSimBoostZeroUpstream(obj); err != nil {
+		return infraerrors.BadRequest(
+			"OPENAI_CACHE_SIMULATION_INVALID",
+			"openai_cache_simulation: "+err.Error(),
+		)
+	}
 	return nil
 }
 

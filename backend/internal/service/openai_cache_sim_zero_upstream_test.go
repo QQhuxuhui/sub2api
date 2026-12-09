@@ -1,0 +1,228 @@
+package service
+
+import (
+	"context"
+	"strconv"
+	"testing"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/cachesim"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+func boostZeroExtra(enabled bool) map[string]any {
+	return map[string]any{openAICacheSimulationKey: map[string]any{"enabled": enabled, openAICacheSimBoostZeroUpstreamKey: true}}
+}
+
+// zeroSimContext is a gin context of a by-user request with history share ratio.
+func zeroSimContext(t *testing.T, ratio float64) (*gin.Context, *memCacheSimUserStore, *cachesim.State) {
+	t.Helper()
+	store := &memCacheSimUserStore{}
+	SetOpenAICacheSimUserStore(store)
+	t.Cleanup(func() { SetOpenAICacheSimUserStore(nil) })
+	c, _ := newRewriteTestContext(t, "gpt-5.4")
+	state := cachesim.New()
+	c.Request = c.Request.WithContext(WithOpenAICacheSimUserPlan(cachesim.WithState(c.Request.Context(), state), activeUserPlan(ratio)))
+	return c, store, state
+}
+
+func zeroRewrite(c *gin.Context, account *Account) openAIResponseModelRewrite {
+	return newOpenAIResponseModelRewrite(c, account, "gpt-5.4", "gpt-5.4")
+}
+
+// web-gpt style: no input_tokens_details at all.
+const webGPTCompleted = `{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10000,"output_tokens":7,"total_tokens":10007}}}`
+
+func TestOpenAICacheSimBoostZero_Config(t *testing.T) {
+	require.False(t, simTestAccount(nil).OpenAICacheSimBoostZeroUpstream())
+	require.False(t, simTestAccount(simEnabledExtra(80, 90)).OpenAICacheSimBoostZeroUpstream())
+	require.True(t, simTestAccount(boostZeroExtra(false)).OpenAICacheSimBoostZeroUpstream(), "independent of enabled")
+	require.False(t, (&Account{Platform: PlatformAnthropic, Extra: boostZeroExtra(true)}).OpenAICacheSimBoostZeroUpstream())
+	bad := map[string]any{openAICacheSimulationKey: map[string]any{openAICacheSimBoostZeroUpstreamKey: "yes"}}
+	require.False(t, simTestAccount(bad).OpenAICacheSimBoostZeroUpstream())
+	require.Error(t, ValidateOpenAICacheSimulationExtra(PlatformOpenAI, bad))
+	require.NoError(t, ValidateOpenAICacheSimulationExtra(PlatformOpenAI, boostZeroExtra(true)))
+	// The account's own simulation settings are unaffected by the extra key.
+	require.False(t, simTestAccount(boostZeroExtra(false)).OpenAICacheSimulation().Enabled)
+}
+
+func TestOpenAICacheSimUserCeilingZero(t *testing.T) {
+	cfg := userSimConfig(82, 88)
+	require.Zero(t, openAICacheSimUserCeilingZero(cfg, 0.9, true, 10000, 0, 0, false), "no permission")
+	require.Equal(t, 8960, openAICacheSimUserCeilingZero(cfg, 0.9, true, 10000, 0, 0, true))
+	require.Zero(t, openAICacheSimUserCeilingZero(cfg, 0, true, 10000, 0, 0, true), "new conversation")
+	require.Zero(t, openAICacheSimUserCeilingZero(cfg, 0.9, false, 10000, 0, 0, true), "not Responses shape")
+	require.Zero(t, openAICacheSimUserCeilingZero(cfg, 0.9, true, 1000, 0, 0, true), "under 1024")
+	require.Zero(t, openAICacheSimUserCeilingZero(cfg, 0.5, true, 1500, 0, 0, true), "ceiling under the minimum lift")
+	require.Equal(t, 8960, openAICacheSimUserCeilingZero(cfg, 0.9, true, 10000, 2000, 0, false), "cached>0 unchanged")
+	require.Equal(t, openAICacheSimUserCeiling(cfg, 0.9, true, 10000, 2000, 0), openAICacheSimUserCeilingZero(cfg, 0.9, true, 10000, 2000, 0, true))
+}
+
+func TestOpenAICacheSimUserDecideMin(t *testing.T) {
+	bp := openAICacheSimBasisPoints
+	win := OpenAICacheSimUserWindow{WT: 100000, WC: 85000, HT: 100000, HC: 85000}
+	require.Equal(t, 640, openAICacheSimUserDecideMin(win, 2000, 0, 1792, bp(82), bp(88), bp(84), 0))
+	require.Zero(t, openAICacheSimUserDecideMin(win, 2000, 0, 1792, bp(82), bp(88), bp(84), 1024), "lift from zero below the minimum")
+	require.Equal(t, 640, openAICacheSimUserDecideMin(win, 2000, 256, 1792, bp(82), bp(88), bp(84), 1024), "minimum only applies from zero")
+	require.Equal(t, 8448, openAICacheSimUserDecideMin(OpenAICacheSimUserWindow{}, 10000, 0, 9000, bp(82), bp(88), bp(85), 1024))
+}
+
+func TestOpenAICacheSimSuccessTerminalPayload(t *testing.T) {
+	cases := map[string]bool{
+		webGPTCompleted: true,
+		`{"type":"response.completed","response":{"usage":{"input_tokens":1}}}`:                        true,
+		`{"type":"response.done","response":{"status":"completed","usage":{"input_tokens":1}}}`:        true,
+		`{"type":"response.done","response":{"status":"incomplete","usage":{"input_tokens":1}}}`:       false,
+		`{"type":"response.in_progress","response":{"usage":{"input_tokens":1}}}`:                      false,
+		`{"type":"response.failed","response":{"status":"failed","usage":{"input_tokens":1}}}`:         false,
+		`{"type":"response.incomplete","response":{"status":"incomplete","usage":{"input_tokens":1}}}`: false,
+		`{"type":"error","error":{"message":"x"}}`:                                                     false,
+		`{"object":"response","status":"completed","usage":{"input_tokens":1}}`:                        true,
+		`{"status":"completed","usage":{"input_tokens":1}}`:                                            true,
+		`{"usage":{"input_tokens":1}}`:                                                                 true,
+		`{"object":"response","status":"cancelled","usage":{"input_tokens":1}}`:                        false,
+		`{"object":"response","status":"failed","error":{"code":"x"},"usage":{"input_tokens":1}}`:      false,
+		`{"object":"chat.completion","usage":{"prompt_tokens":1}}`:                                     false,
+		`{"object":"response","status":"completed"}`:                                                   false,
+	}
+	for payload, want := range cases {
+		require.Equal(t, want, openAICacheSimSuccessTerminalPayload([]byte(payload)), payload)
+	}
+}
+
+func TestOpenAICacheSimBoostZero_LiftsWebGPTAndRecordAgrees(t *testing.T) {
+	c, store, _ := zeroSimContext(t, 0.95)
+	account := simTestAccount(boostZeroExtra(false))
+	out := zeroRewrite(c, account).applyJSON([]byte(webGPTCompleted))
+	shown := int(gjson.GetBytes(out, "response.usage.input_tokens_details.cached_tokens").Int())
+	require.GreaterOrEqual(t, shown, 1024)
+	require.LessOrEqual(t, shown, 9472)
+	require.Zero(t, shown%128)
+	require.Equal(t, int64(10000), gjson.GetBytes(out, "response.usage.input_tokens").Int(), "total unchanged")
+	require.Equal(t, 1, store.decides)
+
+	repo := &openAIRecordUsageLogRepoStub{inserted: true}
+	svc := newOpenAIRecordUsageServiceForTest(repo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	require.NoError(t, svc.RecordUsage(c.Request.Context(), &OpenAIRecordUsageInput{Result: &OpenAIForwardResult{RequestID: "z1", Model: "gpt-5.4", UpstreamModel: "gpt-5.4", Usage: OpenAIUsage{InputTokens: 10000, OutputTokens: 7}}, APIKey: &APIKey{ID: 10, UserID: 20}, User: &User{ID: 20}, Account: account}))
+	require.Equal(t, shown, repo.lastLog.CacheReadTokens, "client and billing agree")
+	require.NotNil(t, repo.lastLog.RawCacheReadTokens)
+	require.Zero(t, *repo.lastLog.RawCacheReadTokens)
+	require.NotNil(t, repo.lastLog.CacheSimReachableTokens)
+	require.Equal(t, 9472, *repo.lastLog.CacheSimReachableTokens)
+	require.Zero(t, store.counts, "the decision already counted the request")
+}
+
+func TestOpenAICacheSimBoostZero_NotLifted(t *testing.T) {
+	t.Run("switch off", func(t *testing.T) {
+		c, store, _ := zeroSimContext(t, 0.95)
+		out := zeroRewrite(c, simTestAccount(simEnabledExtra(85, 85))).applyJSON([]byte(webGPTCompleted))
+		require.JSONEq(t, webGPTCompleted, string(out))
+		require.Zero(t, store.decides, "a usage without cache reads is not decided on")
+	})
+	t.Run("new conversation", func(t *testing.T) {
+		c, _, _ := zeroSimContext(t, 0)
+		out := zeroRewrite(c, simTestAccount(boostZeroExtra(true))).applyJSON([]byte(webGPTCompleted))
+		require.False(t, gjson.GetBytes(out, "response.usage.input_tokens_details.cached_tokens").Exists())
+	})
+	t.Run("explicit zero kept when nothing reachable", func(t *testing.T) {
+		c, _, _ := zeroSimContext(t, 0.05)
+		data := `{"type":"response.completed","response":{"usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":0}}}}`
+		out := zeroRewrite(c, simTestAccount(boostZeroExtra(true))).applyJSON([]byte(data))
+		require.Equal(t, int64(0), gjson.GetBytes(out, "response.usage.input_tokens_details.cached_tokens").Int())
+	})
+	t.Run("incomplete response", func(t *testing.T) {
+		c, store, _ := zeroSimContext(t, 0.95)
+		data := `{"type":"response.incomplete","response":{"status":"incomplete","usage":{"input_tokens":10000}}}`
+		out := zeroRewrite(c, simTestAccount(boostZeroExtra(true))).applyJSON([]byte(data))
+		require.JSONEq(t, data, string(out))
+		require.Zero(t, store.decides)
+	})
+	t.Run("billing reads a positive alias", func(t *testing.T) {
+		c, store, _ := zeroSimContext(t, 0.95)
+		data := `{"type":"response.completed","response":{"usage":{"input_tokens":10000,"cached_tokens":0,"prompt_cache_hit_tokens":2048}}}`
+		out := zeroRewrite(c, simTestAccount(boostZeroExtra(true))).applyJSON([]byte(data))
+		require.JSONEq(t, data, string(out))
+		require.Zero(t, store.decides)
+		data = `{"type":"response.completed","response":{"usage":{"input_tokens":10000,"prompt_cache_hit_tokens":2048}}}`
+		out = zeroRewrite(c, simTestAccount(boostZeroExtra(true))).applyJSON([]byte(data))
+		require.JSONEq(t, data, string(out), "no cache-read field is filled in")
+	})
+}
+
+func TestOpenAICacheSimBoostZero_NonStreamingShapes(t *testing.T) {
+	for _, data := range []string{
+		`{"object":"response","status":"completed","usage":{"input_tokens":10000,"output_tokens":7}}`,
+		`{"status":"completed","usage":{"input_tokens":10000,"output_tokens":7}}`, // SSE-to-JSON keeps the inner response
+		`{"usage":{"input_tokens":10000,"output_tokens":7}}`,
+	} {
+		c, _, _ := zeroSimContext(t, 0.95)
+		out := zeroRewrite(c, simTestAccount(boostZeroExtra(true))).applyJSON([]byte(data))
+		require.GreaterOrEqual(t, gjson.GetBytes(out, "usage.input_tokens_details.cached_tokens").Int(), int64(1024), data)
+	}
+}
+
+func TestOpenAICacheSimBoostZero_StreamAndBufferedAgree(t *testing.T) {
+	// The same completion (inner response without status) delivered as an SSE
+	// event and as the inner response of a buffered conversion.
+	c1, _, _ := zeroSimContext(t, 0.95)
+	streamed := zeroRewrite(c1, simTestAccount(boostZeroExtra(true))).applySSELine(`data: {"type":"response.completed","response":{"usage":{"input_tokens":10000}}}`)
+	require.Contains(t, streamed, `"cached_tokens":`)
+	c2, _, _ := zeroSimContext(t, 0.95)
+	buffered := zeroRewrite(c2, simTestAccount(boostZeroExtra(true))).applyJSON([]byte(`{"usage":{"input_tokens":10000}}`))
+	require.True(t, gjson.GetBytes(buffered, "usage.input_tokens_details.cached_tokens").Exists())
+}
+
+func TestOpenAICacheSimUser_DecidesOnlyOnSuccessfulFinalUsage(t *testing.T) {
+	c, store, state := zeroSimContext(t, 0.95)
+	rw := zeroRewrite(c, simTestAccount(boostZeroExtra(true)))
+	mid := `data: {"type":"response.in_progress","response":{"usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":2000}}}}`
+	require.Equal(t, mid, rw.applySSELine(mid), "an intermediate usage stays as it is, even with cache reads")
+	require.False(t, state.Decided())
+	require.Zero(t, store.decides)
+	final := rw.applySSELine(`data: {"type":"response.completed","response":{"usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":2000}}}}`)
+	require.True(t, state.Decided())
+	require.Greater(t, gjson.Get(final[len("data: "):], "response.usage.input_tokens_details.cached_tokens").Int(), int64(2000))
+	require.Equal(t, 1, store.decides)
+}
+
+func TestOpenAICacheSimBoostZero_FailoverUsesTheSuccessfulAttempt(t *testing.T) {
+	for _, total := range []int{10000, 12000} {
+		c, store, state := zeroSimContext(t, 0.95)
+		// First attempt: an account without the switch streams an
+		// intermediate usage and then fails.
+		first := zeroRewrite(c, simTestAccount(map[string]any{}))
+		first.applySSELine(`data: {"type":"response.in_progress","response":{"usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":0}}}}`)
+		failed := `data: {"type":"response.failed","response":{"status":"failed","usage":{"input_tokens":10000,"input_tokens_details":{"cached_tokens":0}}}}`
+		require.Equal(t, failed, first.applySSELine(failed))
+		require.False(t, state.Decided(), "a dropped attempt fixes nothing")
+		require.Zero(t, store.decides)
+		// Retry on the account with the switch succeeds.
+		second := zeroRewrite(c, simTestAccount(boostZeroExtra(true)))
+		data := `{"type":"response.completed","response":{"usage":{"input_tokens":` + strconv.Itoa(total) + `,"output_tokens":3}}}`
+		out := second.applyJSON([]byte(data))
+		require.GreaterOrEqual(t, gjson.GetBytes(out, "response.usage.input_tokens_details.cached_tokens").Int(), int64(1024), "total %d", total)
+		require.Equal(t, 1, store.decides)
+		w := store.get(20)
+		require.Equal(t, int64(total), w.HT, "the window counts only the successful attempt")
+	}
+}
+
+func TestOpenAICacheSimBoostZero_TwoUsagesJudgedApart(t *testing.T) {
+	c, _, _ := zeroSimContext(t, 0.95)
+	data := `{"type":"response.completed","usage":{"input_tokens":10000},"response":{"usage":{"input_tokens":10000,"cached_tokens":0,"prompt_cache_hit_tokens":2048}}}`
+	out := zeroRewrite(c, simTestAccount(boostZeroExtra(true))).applyJSON([]byte(data))
+	require.GreaterOrEqual(t, gjson.GetBytes(out, "usage.input_tokens_details.cached_tokens").Int(), int64(1024))
+	require.Equal(t, gjson.Get(data, "response.usage").Raw, gjson.GetBytes(out, "response.usage").Raw, "the usage billing reads differently is left alone")
+}
+
+func TestOpenAICacheSimBoostZero_AccountSimulationUnchanged(t *testing.T) {
+	// Without a by-user plan the account simulation does not lift from zero.
+	SetOpenAICacheSimWindowStore(&memCacheSimStore{})
+	t.Cleanup(func() { SetOpenAICacheSimWindowStore(nil) })
+	c, _ := newRewriteTestContext(t, "gpt-5.4")
+	c.Request = c.Request.WithContext(cachesim.WithState(context.Background(), cachesim.New()))
+	extra := map[string]any{openAICacheSimulationKey: map[string]any{"enabled": true, "lo": 85, "hi": 85, openAICacheSimBoostZeroUpstreamKey: true}}
+	out := zeroRewrite(c, simTestAccount(extra)).applyJSON([]byte(webGPTCompleted))
+	require.JSONEq(t, webGPTCompleted, string(out))
+}

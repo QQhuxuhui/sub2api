@@ -1022,8 +1022,29 @@ describe('EditAccountModal', () => {
       lo: 80,
       hi: 90,
       half_life_minutes: 60,
-      cap: 95
+      cap: 95,
+      boost_zero_upstream: false
     })
+  })
+
+  it('loads and saves the cache-simulation boost-zero switch independently of enabled', async () => {
+    const account = buildAccount()
+    account.extra = { openai_cache_simulation: { enabled: false, lo: 82, hi: 88, half_life_minutes: 60, cap: 95, boost_zero_upstream: true } }
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset()
+    checkMixedChannelRiskMock.mockResolvedValue({ has_risk: false })
+    updateAccountMock.mockResolvedValue(account)
+
+    const wrapper = mountModal(account)
+    const boost = wrapper.get('[data-testid="openai-cache-simulation-boost-zero"]')
+    expect(boost.attributes('aria-checked')).toBe('true')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai_cache_simulation).toMatchObject({ enabled: false, boost_zero_upstream: true })
+
+    updateAccountMock.mockClear()
+    await boost.trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai_cache_simulation?.boost_zero_upstream).toBe(false)
   })
 
   it('loads an enabled OpenAI cache-simulation config and rejects an inverted range', async () => {

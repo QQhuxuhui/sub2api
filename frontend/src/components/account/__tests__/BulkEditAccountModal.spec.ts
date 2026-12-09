@@ -426,6 +426,25 @@ describe('BulkEditAccountModal', () => {
     })
   })
 
+  it('OpenAI 批量编辑缓存模拟时提交「上游无缓存也模拟」开关', async () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['apikey']
+    })
+
+    await wrapper.get('#bulk-edit-openai-cache-simulation-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-edit-openai-cache-simulation-boost-zero"]').trigger('click')
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledTimes(1)
+    expect(adminAPI.accounts.bulkUpdate).toHaveBeenCalledWith([1, 2], {
+      extra: {
+        openai_cache_simulation: { enabled: false, lo: 82, hi: 88, half_life_minutes: 60, cap: 95, boost_zero_upstream: true }
+      }
+    })
+  })
+
   it('OpenAI 支持类型展示长上下文设置，混合平台隐藏全部新增设置', () => {
     for (const selectedTypes of [['oauth'], ['setup-token'], ['apikey'], ['oauth', 'setup-token', 'apikey']]) {
       const wrapper = mountModal({

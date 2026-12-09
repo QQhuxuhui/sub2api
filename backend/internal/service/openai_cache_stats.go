@@ -156,10 +156,23 @@ type OpenAICacheSimConfigView struct {
 	Hi              float64 `json:"hi"`
 	HalfLifeMinutes int     `json:"half_life_minutes"`
 	Cap             float64 `json:"cap"`
+	// BoostZeroUpstream is the account's lift-from-zero switch (account
+	// views only; user and global views leave it false).
+	BoostZeroUpstream bool `json:"boost_zero_upstream"`
 }
 
 // NewOpenAICacheSimConfigView 把账号级配置转成对外形态（handler 返回用）。
-func NewOpenAICacheSimConfigView(cfg OpenAICacheSimConfig) OpenAICacheSimConfigView { return openAICacheSimConfigView(cfg) }
+func NewOpenAICacheSimConfigView(cfg OpenAICacheSimConfig) OpenAICacheSimConfigView {
+	return openAICacheSimConfigView(cfg)
+}
+
+// NewOpenAICacheSimAccountConfigView is the account's configuration view,
+// with its lift-from-zero switch.
+func NewOpenAICacheSimAccountConfigView(account *Account) OpenAICacheSimConfigView {
+	view := openAICacheSimConfigView(account.OpenAICacheSimulation())
+	view.BoostZeroUpstream = account.OpenAICacheSimBoostZeroUpstream()
+	return view
+}
 
 func openAICacheSimConfigView(cfg OpenAICacheSimConfig) OpenAICacheSimConfigView {
 	return OpenAICacheSimConfigView{Enabled: cfg.Enabled, Lo: cfg.Lo, Hi: cfg.Hi, HalfLifeMinutes: cfg.HalfLifeMinutes, Cap: cfg.Cap}
@@ -426,7 +439,7 @@ func (s *OpenAICacheStatsService) ListAccounts(ctx context.Context, startTime, e
 			TempUnschedulableReason: account.TempUnschedulableReason,
 			ExpiresAt:               account.ExpiresAt,
 			LastUsedAt:              account.LastUsedAt,
-			Simulation:              openAICacheSimConfigView(cfg),
+			Simulation:              NewOpenAICacheSimAccountConfigView(account),
 			All:                     openAICacheRateView(u.All),
 			Text:                    openAICacheRateView(u.Text),
 			Requests:                u.All.Requests,

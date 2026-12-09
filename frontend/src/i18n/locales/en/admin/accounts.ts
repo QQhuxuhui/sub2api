@@ -673,6 +673,8 @@ export default {
         cacheSimulationHi: 'Range high %',
         cacheSimulationHalfLife: 'Window half-life (minutes)',
         cacheSimulationCap: 'Per-request cap %',
+        cacheSimulationBoostZero: 'Simulate without upstream cache',
+        cacheSimulationBoostZeroDesc: 'When the upstream reports no cache, the by-user simulation may lift continued turns from zero',
         cacheSimulationRangeInvalid: 'Cache simulation low bound must not exceed the high bound',
         responsesWebsocketsV2: 'Responses WebSocket v2',
         responsesWebsocketsV2Desc:

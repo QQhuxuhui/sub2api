@@ -798,6 +798,8 @@ export default {
         cacheSimulationHi: '区间上限 %',
         cacheSimulationHalfLife: '窗口半衰期（分钟）',
         cacheSimulationCap: '单笔上限 %',
+        cacheSimulationBoostZero: '上游无缓存也模拟',
+        cacheSimulationBoostZeroDesc: '上游不报缓存时，按用户级模拟给续轮从 0 加码',
         cacheSimulationRangeInvalid: '缓存模拟区间下限不能大于上限',
         responsesWebsocketsV2: 'Responses WebSocket v2',
         responsesWebsocketsV2Desc:

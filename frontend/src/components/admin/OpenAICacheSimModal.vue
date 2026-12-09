@@ -25,6 +25,30 @@
           />
         </button>
       </div>
+      <div class="flex items-center justify-between gap-4">
+        <div>
+          <label class="input-label mb-0">{{ t('admin.accounts.openai.cacheSimulationBoostZero') }}</label>
+          <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.openai.cacheSimulationBoostZeroDesc') }}</p>
+        </div>
+        <button
+          type="button"
+          data-testid="openai-cache-sim-modal-boost-zero"
+          role="switch"
+          :aria-checked="form.boost_zero_upstream"
+          @click="form.boost_zero_upstream = !form.boost_zero_upstream"
+          :class="[
+            'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
+            form.boost_zero_upstream ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
+          ]"
+        >
+          <span
+            :class="[
+              'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
+              form.boost_zero_upstream ? 'translate-x-5' : 'translate-x-0'
+            ]"
+          />
+        </button>
+      </div>
       <div class="grid grid-cols-2 gap-3 md:grid-cols-4">
         <div>
           <label class="input-label text-xs">{{ t('admin.accounts.openai.cacheSimulationLo') }}</label>
@@ -81,7 +105,7 @@ const { t } = useI18n()
 const appStore = useAppStore()
 
 const saving = ref(false)
-const form = reactive({ enabled: false, lo: 82, hi: 88, half_life_minutes: 60, cap: 95 })
+const form = reactive({ enabled: false, lo: 82, hi: 88, half_life_minutes: 60, cap: 95, boost_zero_upstream: false })
 
 watch(
   () => [props.show, props.account] as const,
@@ -95,6 +119,7 @@ watch(
     form.hi = sim.hi
     form.half_life_minutes = sim.half_life_minutes
     form.cap = sim.cap
+    form.boost_zero_upstream = sim.boost_zero_upstream === true
   },
   { immediate: true }
 )
@@ -112,7 +137,8 @@ const handleSave = async () => {
       lo: form.lo,
       hi: form.hi,
       half_life_minutes: form.half_life_minutes,
-      cap: form.cap
+      cap: form.cap,
+      boost_zero_upstream: form.boost_zero_upstream
     })
     appStore.showSuccess(t('admin.openaiCache.simModal.saved'))
     emit('saved', props.account.account_id, config)

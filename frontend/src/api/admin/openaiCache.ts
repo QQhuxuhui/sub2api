@@ -27,6 +27,8 @@ export interface OpenAICacheSimConfigView {
   hi: number
   half_life_minutes: number
   cap: number
+  /** 账号级「上游无缓存也模拟」开关（仅账号视图带） */
+  boost_zero_upstream?: boolean
 }
 
 export interface OpenAICacheWindowView {
@@ -115,6 +117,8 @@ export interface OpenAICacheSimUpdateRequest {
   hi: number
   half_life_minutes: number
   cap: number
+  /** 仅账号快捷接口使用；省略时后端保留原值 */
+  boost_zero_upstream?: boolean
 }
 
 /**

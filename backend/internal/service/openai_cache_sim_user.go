@@ -457,12 +457,23 @@ func openAICacheSimUserLimit(cfg OpenAICacheSimConfig, total, creation int) int 
 
 // openAICacheSimUserCeiling is the request's real upper bound (0 = no lift).
 func openAICacheSimUserCeiling(cfg OpenAICacheSimConfig, ratio float64, responsesShape bool, total, cached, creation int) int {
-	if !responsesShape || ratio <= 0 || cached <= 0 || total < openAICacheSimMinPromptTokens {
+	return openAICacheSimUserCeilingZero(cfg, ratio, responsesShape, total, cached, creation, false)
+}
+
+// openAICacheSimUserCeilingZero is openAICacheSimUserCeiling; zeroOK lets a
+// request without cache reads have a ceiling (lift from zero), which is then
+// either 0 or at least openAICacheSimZeroMinLift.
+func openAICacheSimUserCeilingZero(cfg OpenAICacheSimConfig, ratio float64, responsesShape bool, total, cached, creation int, zeroOK bool) int {
+	if !responsesShape || ratio <= 0 || cached < 0 || (cached == 0 && !zeroOK) || total < openAICacheSimMinPromptTokens {
 		return 0
 	}
 	history := int(float64(total) * ratio)
 	history = history / openAICacheSimGranularity * openAICacheSimGranularity
-	return min(history, openAICacheSimUserLimit(cfg, total, creation))
+	ceiling := min(history, openAICacheSimUserLimit(cfg, total, creation))
+	if cached == 0 && ceiling < openAICacheSimZeroMinLift {
+		return 0
+	}
+	return ceiling
 }
 
 // OpenAICacheSimUserWindow is the user's decaying window and current hour.
@@ -476,6 +487,20 @@ type OpenAICacheSimUserWindow struct {
 // points and every comparison multiplies before dividing, so exact boundaries
 // such as 58% of 12800 = 7424 are not lost to floating point.
 func openAICacheSimUserDecide(win OpenAICacheSimUserWindow, total, cached, ceiling int, loBP, hiBP, targetBP int64) int {
+	return openAICacheSimUserDecideMin(win, total, cached, ceiling, loBP, hiBP, targetBP, 0)
+}
+
+// openAICacheSimUserDecideMin is openAICacheSimUserDecide; a lift from zero
+// below minLift is dropped back to zero (a real cache hit is never smaller).
+func openAICacheSimUserDecideMin(win OpenAICacheSimUserWindow, total, cached, ceiling int, loBP, hiBP, targetBP int64, minLift int) int {
+	sim := openAICacheSimUserDecideCore(win, total, cached, ceiling, loBP, hiBP, targetBP)
+	if cached == 0 && sim > 0 && sim < minLift {
+		return 0
+	}
+	return sim
+}
+
+func openAICacheSimUserDecideCore(win OpenAICacheSimUserWindow, total, cached, ceiling int, loBP, hiBP, targetBP int64) int {
 	if ceiling <= cached || total <= 0 {
 		return cached
 	}
@@ -551,8 +576,13 @@ func openAICacheSimUserTargetBP(cfg OpenAICacheSimConfig, rnd float64) (lo, hi, 
 // simulateUser is the by-user decision of one request: the real upper bound
 // from the request, the amount from the user's window (atomically in Redis).
 func (r *openAICacheSimRequest) simulateUser(total, cached, creation int, responsesShape bool) int {
+	return r.simulateUserZero(total, cached, creation, responsesShape, false)
+}
+
+// simulateUserZero is simulateUser with this usage's lift-from-zero permission.
+func (r *openAICacheSimRequest) simulateUserZero(total, cached, creation int, responsesShape, zeroOK bool) int {
 	plan := r.user
-	ceiling := openAICacheSimUserCeiling(plan.Config, plan.HistoryRatio, responsesShape, total, cached, creation)
+	ceiling := openAICacheSimUserCeilingZero(plan.Config, plan.HistoryRatio, responsesShape, total, cached, creation, zeroOK)
 	r.reachable = max(cached, ceiling)
 	store := r.userStore
 	if store == nil {
@@ -562,6 +592,9 @@ func (r *openAICacheSimRequest) simulateUser(total, cached, creation int, respon
 	in := OpenAICacheSimUserDecideInput{
 		UserID: plan.UserID, Hour: openAICacheSimUserHour(time.Now()), HalfLife: plan.Config.HalfLife(),
 		Total: total, Cached: cached, Ceiling: max(ceiling, cached), LoBP: lo, HiBP: hi, TargetBP: target,
+	}
+	if zeroOK && cached == 0 {
+		in.MinLift = openAICacheSimZeroMinLift
 	}
 	sim, ok := openAICacheSimUserCallWithin(r.ctx, openAICacheSimUserDecideWait, func(ctx context.Context) (int, error) {
 		return store.DecideAndCount(ctx, in)
@@ -635,6 +668,8 @@ type OpenAICacheSimUserDecideInput struct {
 	Total    int
 	Cached   int
 	Ceiling  int
+	// MinLift: a lift from zero below it is dropped back to zero (0 = off).
+	MinLift  int
 	LoBP     int64
 	HiBP     int64
 	TargetBP int64
@@ -783,4 +818,10 @@ func openAICacheSimHistoryStatsAdd(kind string) {
 // repository's Lua script can be checked against it.
 func OpenAICacheSimUserDecideReference(win OpenAICacheSimUserWindow, total, cached, ceiling int, loBP, hiBP, targetBP int64) int {
 	return openAICacheSimUserDecide(win, total, cached, ceiling, loBP, hiBP, targetBP)
+}
+
+// OpenAICacheSimUserDecideReferenceMin is OpenAICacheSimUserDecideReference
+// with the lift-from-zero minimum.
+func OpenAICacheSimUserDecideReferenceMin(win OpenAICacheSimUserWindow, total, cached, ceiling int, loBP, hiBP, targetBP int64, minLift int) int {
+	return openAICacheSimUserDecideMin(win, total, cached, ceiling, loBP, hiBP, targetBP, minLift)
 }

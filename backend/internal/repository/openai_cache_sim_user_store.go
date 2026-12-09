@@ -39,7 +39,8 @@ func openAICacheSimUserHourKey(userID int64, hour string) string {
 
 // KEYS[1]=window, KEYS[2]=hour.
 // ARGV: 1 now_ms, 2 half_ms, 3 total, 4 cached, 5 ceiling, 6 lo_bp, 7 hi_bp,
-// 8 target_bp, 9 window_ttl_s, 10 hour_ttl_s, 11 mode (decide|count|hour).
+// 8 target_bp, 9 window_ttl_s, 10 hour_ttl_s, 11 mode (decide|count|hour),
+// 12 min_lift (a lift from zero below it is dropped back to zero; 0 = off).
 // Returns the shown cache reads. The decision mirrors
 // service.openAICacheSimUserDecide (basis points, multiply before dividing).
 var openAICacheSimUserScript = redis.NewScript(`
@@ -52,6 +53,7 @@ local lo = tonumber(ARGV[6])
 local hi = tonumber(ARGV[7])
 local target = tonumber(ARGV[8])
 local mode = ARGV[11]
+local minlift = tonumber(ARGV[12] or '0') or 0
 
 local ht = tonumber(redis.call('HGET', KEYS[2], 't') or '0') or 0
 local hc = tonumber(redis.call('HGET', KEYS[2], 'c') or '0') or 0
@@ -90,6 +92,7 @@ if mode == 'decide' and ceiling > cached and total > 0 then
   end
   if sim < cached then sim = cached end
   if sim > total then sim = total end
+  if cached == 0 and sim > 0 and sim < minlift then sim = 0 end
 end
 
 if mode ~= 'hour' then
@@ -101,14 +104,14 @@ redis.call('EXPIRE', KEYS[2], tonumber(ARGV[10]))
 return tostring(sim)
 `)
 
-func (s *openAICacheSimUserStore) run(ctx context.Context, userID int64, hour string, halfLife time.Duration, total, cached, ceiling int, lo, hi, target int64, mode string) (int, error) {
+func (s *openAICacheSimUserStore) run(ctx context.Context, userID int64, hour string, halfLife time.Duration, total, cached, ceiling int, lo, hi, target int64, mode string, minLift int) (int, error) {
 	if s == nil || s.rdb == nil {
 		return cached, nil
 	}
 	res, err := openAICacheSimUserScript.Run(ctx, s.rdb,
 		[]string{openAICacheSimUserWindowKey(userID), openAICacheSimUserHourKey(userID, hour)},
 		time.Now().UnixMilli(), halfLife.Milliseconds(), total, cached, ceiling, lo, hi, target,
-		int64(openAICacheSimUserWindowTTL.Seconds()), int64(openAICacheSimUserHourTTL.Seconds()), mode,
+		int64(openAICacheSimUserWindowTTL.Seconds()), int64(openAICacheSimUserHourTTL.Seconds()), mode, minLift,
 	).Result()
 	if err != nil {
 		return cached, fmt.Errorf("openai cache sim user %s: %w", mode, err)
@@ -121,7 +124,7 @@ func (s *openAICacheSimUserStore) run(ctx context.Context, userID int64, hour st
 }
 
 func (s *openAICacheSimUserStore) DecideAndCount(ctx context.Context, in service.OpenAICacheSimUserDecideInput) (int, error) {
-	return s.run(ctx, in.UserID, in.Hour, in.HalfLife, in.Total, in.Cached, in.Ceiling, in.LoBP, in.HiBP, in.TargetBP, "decide")
+	return s.run(ctx, in.UserID, in.Hour, in.HalfLife, in.Total, in.Cached, in.Ceiling, in.LoBP, in.HiBP, in.TargetBP, "decide", in.MinLift)
 }
 
 func (s *openAICacheSimUserStore) Count(ctx context.Context, userID int64, hour string, halfLife time.Duration, total, cached int, hourOnly bool) error {
@@ -129,7 +132,7 @@ func (s *openAICacheSimUserStore) Count(ctx context.Context, userID int64, hour 
 	if hourOnly {
 		mode = "hour"
 	}
-	_, err := s.run(ctx, userID, hour, halfLife, total, cached, cached, 0, 0, 0, mode)
+	_, err := s.run(ctx, userID, hour, halfLife, total, cached, cached, 0, 0, 0, mode, 0)
 	return err
 }
 
