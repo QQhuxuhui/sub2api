@@ -216,12 +216,35 @@ func TestOpenAICacheSimBoostZero_FailoverUsesTheSuccessfulAttempt(t *testing.T) 
 	}
 }
 
-func TestOpenAICacheSimBoostZero_TwoUsagesJudgedApart(t *testing.T) {
-	c, _, _ := zeroSimContext(t, 0.95)
-	data := `{"type":"response.completed","usage":{"input_tokens":10000},"response":{"usage":{"input_tokens":10000,"cached_tokens":0,"prompt_cache_hit_tokens":2048}}}`
-	out := zeroRewrite(c, simTestAccount(boostZeroExtra(true))).applyJSON([]byte(data))
-	require.GreaterOrEqual(t, gjson.GetBytes(out, "usage.input_tokens_details.cached_tokens").Int(), int64(1024))
-	require.Equal(t, gjson.Get(data, "response.usage").Raw, gjson.GetBytes(out, "response.usage").Raw, "the usage billing reads differently is left alone")
+func TestOpenAICacheSimBoostZero_FrameWithReadConflictDoesNotDecide(t *testing.T) {
+	for _, data := range []string{
+		// the conflicting usage on top (billing reads it first), the clean one inside
+		`{"type":"response.completed","usage":{"input_tokens":10000,"cached_tokens":0,"prompt_cache_hit_tokens":2048},"response":{"usage":{"input_tokens":10000}}}`,
+		// and the other way round
+		`{"type":"response.completed","usage":{"input_tokens":10000},"response":{"usage":{"input_tokens":10000,"cached_tokens":0,"prompt_cache_hit_tokens":2048}}}`,
+	} {
+		c, store, state := zeroSimContext(t, 0.95)
+		out := zeroRewrite(c, simTestAccount(boostZeroExtra(true))).applyJSON([]byte(data))
+		require.JSONEq(t, data, string(out))
+		require.False(t, state.Decided())
+		require.Zero(t, store.decides)
+
+		repo := &openAIRecordUsageLogRepoStub{inserted: true}
+		svc := newOpenAIRecordUsageServiceForTest(repo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+		require.NoError(t, svc.RecordUsage(c.Request.Context(), &OpenAIRecordUsageInput{Result: &OpenAIForwardResult{RequestID: "z2", Model: "gpt-5.4", UpstreamModel: "gpt-5.4", Usage: OpenAIUsage{InputTokens: 10000, CacheReadInputTokens: 2048, OutputTokens: 7}}, APIKey: &APIKey{ID: 10, UserID: 20}, User: &User{ID: 20}, Account: simTestAccount(boostZeroExtra(true))}))
+		require.Equal(t, 2048, repo.lastLog.CacheReadTokens, "billing keeps the raw value the client saw")
+	}
+}
+
+func TestOpenAICacheSimUser_StreamedFrameWithoutEventIsNotFinal(t *testing.T) {
+	c, store, state := zeroSimContext(t, 0.95)
+	rw := zeroRewrite(c, simTestAccount(boostZeroExtra(true)))
+	progress := `data: {"usage":{"input_tokens":10000}}`
+	require.Equal(t, progress, rw.applySSELineEvent(progress, ""))
+	incomplete := `data: {"type":"response.incomplete","response":{"usage":{"input_tokens":10000}}}`
+	require.Equal(t, incomplete, rw.applySSELineEvent(incomplete, "response.incomplete"))
+	require.False(t, state.Decided())
+	require.Zero(t, store.decides)
 }
 
 func TestOpenAICacheSimBoostZero_AccountSimulationUnchanged(t *testing.T) {

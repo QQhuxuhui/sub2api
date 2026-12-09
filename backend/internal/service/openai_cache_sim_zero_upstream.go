@@ -72,14 +72,15 @@ func (a *Account) OpenAICacheSimBoostZeroUpstream() bool {
 // alike whether it is delivered as an SSE event (with type) or as the inner
 // response a buffered SSE-to-JSON conversion keeps (without type).
 func openAICacheSimSuccessTerminalPayload(data []byte) bool {
-	return openAICacheSimSuccessTerminal(data, "", "")
+	return openAICacheSimSuccessTerminal(data, false, "", "")
 }
 
 // openAICacheSimSuccessTerminal is openAICacheSimSuccessTerminalPayload with
-// what the transport knows about a payload without a type: eventType is the
-// SSE event line's type of a streamed frame; buffered is the terminal event
-// type a buffered SSE-to-JSON conversion took the payload from.
-func openAICacheSimSuccessTerminal(data []byte, eventType, buffered string) bool {
+// what the transport knows about a payload without a type: sseFrame reports a
+// streamed frame, whose effective event type is eventType (from its event:
+// line); buffered is the terminal event type a buffered SSE-to-JSON
+// conversion took the payload from.
+func openAICacheSimSuccessTerminal(data []byte, sseFrame bool, eventType, buffered string) bool {
 	root := gjson.ParseBytes(data)
 	if !root.IsObject() {
 		return false
@@ -95,7 +96,8 @@ func openAICacheSimSuccessTerminal(data []byte, eventType, buffered string) bool
 	if typ := root.Get("type"); typ.Exists() {
 		return successType(typ.String()) && statusOK(root.Get("response"))
 	}
-	if eventType != "" {
+	if sseFrame || eventType != "" {
+		// A streamed frame is final only when its event says so.
 		return successType(eventType) && statusOK(root.Get("response"))
 	}
 	if buffered != "" && !successType(buffered) {
@@ -139,15 +141,46 @@ func openAICacheSimBufferedTerminalFrom(c *gin.Context) string {
 
 // successTerminal judges a payload with what this request's transport knows.
 func (r *openAICacheSimRequest) successTerminal(data []byte) bool {
-	return openAICacheSimSuccessTerminal(data, r.sseEventType, r.bufferedTerminal)
+	return openAICacheSimSuccessTerminal(data, r.sseFrame, r.sseEventType, r.bufferedTerminal)
+}
+
+// openAICacheSimSelectedCached mirrors the cache-read field applyUsageAt reads
+// from an OpenAI-shaped usage (0 when none exists).
+func openAICacheSimSelectedCached(usage gjson.Result) int {
+	for _, f := range []string{
+		"input_tokens_details.cached_tokens",
+		"prompt_tokens_details.cached_tokens",
+		"cache_read_input_tokens",
+		"cache_read_tokens",
+		"cached_tokens",
+	} {
+		if v := usage.Get(f); v.Exists() {
+			return int(v.Int())
+		}
+	}
+	return 0
+}
+
+// openAICacheSimFrameHasReadConflict reports whether any usage of a payload
+// reads differently in the rewrite and in billing. Such a frame must not
+// take a request's first decision: billing may take its numbers from the
+// conflicting usage while the decision came from another one.
+func openAICacheSimFrameHasReadConflict(data []byte) bool {
+	for _, prefix := range openAICacheSimUsagePrefixes {
+		usage := gjson.GetBytes(data, prefix)
+		if usage.IsObject() && openAICacheSimSelectedCached(usage) != openAICacheReadTokensFromUsage(usage) {
+			return true
+		}
+	}
+	return false
 }
 
 // applySSELineEvent is applySSELine with the frame's SSE event type, for
 // upstreams that name the event only on its event: line.
 func (r openAIResponseModelRewrite) applySSELineEvent(line, eventType string) string {
 	if r.cacheSim != nil {
-		r.cacheSim.sseEventType = strings.TrimSpace(eventType)
-		defer func() { r.cacheSim.sseEventType = "" }()
+		r.cacheSim.sseFrame, r.cacheSim.sseEventType = true, strings.TrimSpace(eventType)
+		defer func() { r.cacheSim.sseFrame, r.cacheSim.sseEventType = false, "" }()
 	}
 	return r.applySSELine(line)
 }

@@ -111,6 +111,7 @@ type openAICacheSimRequest struct {
 	boostZero bool
 	// sseEventType / bufferedTerminal tell successTerminal what the
 	// transport knows about a payload without a type.
+	sseFrame         bool
 	sseEventType     string
 	bufferedTerminal string
 }
@@ -275,6 +276,9 @@ func (r *openAICacheSimRequest) applyJSON(data []byte, anthropicShape bool) []by
 	// By-user requests decide only on a successful final usage
 	// (openai_cache_sim_zero_upstream.go).
 	success := r.user != nil && r.successTerminal(data)
+	if success && !r.state.Decided() && openAICacheSimFrameHasReadConflict(data) {
+		success = false
+	}
 	committed := false
 	for _, prefix := range openAICacheSimUsagePrefixes {
 		usage := gjson.GetBytes(updated, prefix)
