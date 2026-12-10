@@ -223,6 +223,9 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	clientDisconnected := false
 
 	writeEvents := func(events []apicompat.ResponsesStreamEvent) {
+		if clientDisconnected {
+			openAICacheExitSimObserveChatEvents(rewrite, events)
+		}
 		if clientDisconnected || len(events) == 0 {
 			return
 		}

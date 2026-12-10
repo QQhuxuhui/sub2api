@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/cachesim"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
@@ -433,6 +434,20 @@ func openAICacheExitSimChatSSEFrame(r openAIResponseModelRewrite, frame string) 
 	return strings.Join(lines, "\n")
 }
 
+// openAICacheExitSimObserveChatEvents takes the exit decision on Chat
+// fallback events the client will not receive (it disconnected): billing
+// then still agrees with what an uninterrupted client would have seen.
+func openAICacheExitSimObserveChatEvents(r openAIResponseModelRewrite, events []apicompat.ResponsesStreamEvent) {
+	if r.cacheSim == nil || r.cacheSim.exit == nil {
+		return
+	}
+	for _, event := range events {
+		if sse, err := apicompat.ResponsesEventToSSE(event); err == nil {
+			openAICacheExitSimChatSSEFrame(r, sse)
+		}
+	}
+}
+
 // ---- recording ----
 
 // resolveOpenAIExitCacheSimForRecord records a request carrying an exit
@@ -453,6 +468,12 @@ func (s *OpenAIGatewayService) resolveOpenAIExitCacheSimForRecord(ctx context.Co
 	if !state.Decided() {
 		openAICacheExitSimStatsAddUndecided()
 		return rec
+	}
+	// A path that parses billing usage after the rewrite (passthrough SSE)
+	// already carries the decided value: keep the upstream's for raw_*.
+	if state.IsApplied(total, cached) {
+		_, rawCached, _, _ := state.Snapshot()
+		rec.RawCached = rawCached
 	}
 	rawTotal, _, sim, _ := state.Snapshot()
 	if rawTotal != total {

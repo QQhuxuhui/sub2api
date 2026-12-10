@@ -505,3 +505,49 @@ func TestCacheSimState_DecideExact(t *testing.T) {
 	s2 := cachesim.New()
 	require.Equal(t, 100, s2.DecideExact(100, 0, func(int, int) int { return 500 }), "capped at total")
 }
+
+// A path that parses billing usage after the rewrite (passthrough SSE) hands
+// the decided value to recording: raw_* keeps the upstream's value.
+func TestOpenAICacheExitSim_RecordRecoversRawWhenBillingSawRewrite(t *testing.T) {
+	plan := exitPlan(0.9, OpenAICacheExitSimSnapshot{}, nil)
+	c, _ := exitSimContext(t, plan)
+	out := zeroRewrite(c, simTestAccount(nil)).applyJSON([]byte(`{"type":"response.completed","response":{"usage":{"input_tokens":100000,"input_tokens_details":{"cached_tokens":4096}}}}`))
+	shown := int(gjson.GetBytes(out, "response.usage.input_tokens_details.cached_tokens").Int())
+	require.Equal(t, 85376, shown)
+	repo := &openAIRecordUsageLogRepoStub{inserted: true}
+	svc := newOpenAIRecordUsageServiceForTest(repo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	require.NoError(t, svc.RecordUsage(c.Request.Context(), &OpenAIRecordUsageInput{Result: &OpenAIForwardResult{RequestID: "x4", Model: "gpt-5.4", UpstreamModel: "gpt-5.4", Usage: OpenAIUsage{InputTokens: 100000, CacheReadInputTokens: shown}}, APIKey: &APIKey{ID: 10, UserID: 20}, User: &User{ID: 20}, Account: simTestAccount(nil)}))
+	require.Equal(t, 85376, repo.lastLog.CacheReadTokens)
+	require.Equal(t, 4096, *repo.lastLog.RawCacheReadTokens, "upstream value kept")
+}
+
+type failingExitWriter struct {
+	gin.ResponseWriter
+}
+
+func (w failingExitWriter) Write([]byte) (int, error)       { return 0, errors.New("client gone") }
+func (w failingExitWriter) WriteString(string) (int, error) { return 0, errors.New("client gone") }
+
+// A client that disconnects mid-stream: the Chat fallback keeps draining the
+// upstream and still takes the exit decision for billing and Redis.
+func TestOpenAICacheExitSim_ChatFallbackClientDisconnected(t *testing.T) {
+	store := newMemExitSimStore()
+	plan := exitPlan(0.9, OpenAICacheExitSimSnapshot{}, store)
+	c, _ := newRewriteTestContext(t, "gpt-5.4")
+	state := cachesim.New()
+	c.Request = c.Request.WithContext(WithOpenAIExitCacheSimPlan(cachesim.WithState(c.Request.Context(), state), plan))
+	c.Writer = failingExitWriter{c.Writer}
+	usage := `"usage":{"prompt_tokens":100000,"completion_tokens":1,"total_tokens":100001,"prompt_tokens_details":{"cached_tokens":4096}}`
+	raw := "data: " + `{"id":"chat_probe","model":"gpt-5.4","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}` + "\n\n" +
+		"data: " + `{"id":"chat_probe","model":"gpt-5.4","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],` + usage + `}` + "\n\ndata: [DONE]\n\n"
+	svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: &httpUpstreamRecorder{resp: newRewriteTestUpstreamResponse("text/event-stream", raw)}}
+	result, err := svc.forwardResponsesViaRawChatCompletions(context.Background(), c, rawChatCompletionsTestAccount(), []byte(`{"model":"gpt-5.4","input":"hi","stream":true}`), time.Now())
+	require.NoError(t, err)
+	require.True(t, state.Decided(), "decided although the client left")
+	store.waitCommit(t)
+
+	repo := &openAIRecordUsageLogRepoStub{inserted: true}
+	rsvc := newOpenAIRecordUsageServiceForTest(repo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	require.NoError(t, rsvc.RecordUsage(c.Request.Context(), &OpenAIRecordUsageInput{Result: result, APIKey: &APIKey{ID: 10, UserID: 20}, User: &User{ID: 20}, Account: rawChatCompletionsTestAccount()}))
+	require.Equal(t, 85376, repo.lastLog.CacheReadTokens)
+}
