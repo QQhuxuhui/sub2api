@@ -16,6 +16,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 	"go.uber.org/zap"
 )
 
@@ -446,6 +447,36 @@ func openAICacheExitSimObserveChatEvents(r openAIResponseModelRewrite, events []
 			openAICacheExitSimChatSSEFrame(r, sse)
 		}
 	}
+}
+
+// openAICacheExitSimAttachTopLevelUsage: a buffered SSE-to-JSON conversion
+// keeps only the terminal event's inner response. Some upstreams put the
+// usage beside it ({"type":"response.completed","response":{...},"usage":{...}});
+// billing reads that one, so for an exit request the client's response gets
+// it too and the exit decision is taken on it, as on the streamed frame.
+func openAICacheExitSimAttachTopLevelUsage(c *gin.Context, finalResponse []byte, bodyText string) []byte {
+	if c == nil || c.Request == nil || OpenAIExitCacheSimPlanFromContext(c.Request.Context()) == nil {
+		return finalResponse
+	}
+	if gjson.GetBytes(finalResponse, "usage").IsObject() {
+		return finalResponse
+	}
+	var usage string
+	forEachOpenAISSEFrame(bodyText, func(eventType string, data []byte) {
+		if usage != "" || (eventType != "response.done" && eventType != "response.completed") {
+			return
+		}
+		if u := gjson.GetBytes(data, "usage"); u.IsObject() {
+			usage = u.Raw
+		}
+	})
+	if usage == "" {
+		return finalResponse
+	}
+	if patched, err := sjson.SetRawBytes(finalResponse, "usage", []byte(usage)); err == nil {
+		return patched
+	}
+	return finalResponse
 }
 
 // ---- recording ----

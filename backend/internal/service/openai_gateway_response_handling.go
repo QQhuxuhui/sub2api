@@ -1922,6 +1922,7 @@ func (s *OpenAIGatewayService) handleSSEToJSON(resp *http.Response, c *gin.Conte
 			}
 		}
 		finalResponse = supplementCompactionItemFromSSE(c, finalResponse, bodyText)
+		finalResponse = openAICacheExitSimAttachTopLevelUsage(c, finalResponse, bodyText)
 		body = finalResponse
 		body = newOpenAIResponseModelRewrite(c, account, originalModel, mappedModel).applyJSON(body)
 		// Correct tool calls in final response

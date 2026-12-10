@@ -598,3 +598,39 @@ func TestOpenAICacheExitSim_ChatFallbackDisconnectInFinalBatch(t *testing.T) {
 		})
 	}
 }
+
+// A terminal event carrying usage beside its response: the buffered
+// SSE-to-JSON paths give the client that usage with the exit decision, and
+// billing agrees (as on the streamed frame).
+func TestOpenAICacheExitSim_BufferedTopLevelUsage(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		t.Run(fmt.Sprint(passthrough), func(t *testing.T) {
+			c, rec := newRewriteTestContext(t, "gpt-5.4")
+			state := cachesim.New()
+			c.Request = c.Request.WithContext(WithOpenAIExitCacheSimPlan(cachesim.WithState(c.Request.Context(), state), exitPlan(0.9, OpenAICacheExitSimSnapshot{}, nil)))
+			account := simTestAccount(nil)
+			body := "event: response.completed\ndata: " + `{"type":"response.completed","response":{"id":"r1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]},"usage":{"input_tokens":100000,"output_tokens":7,"input_tokens_details":{"cached_tokens":4096}}}` + "\n\n"
+			svc := newRewriteTestService()
+			resp := newRewriteTestUpstreamResponse("text/event-stream", body)
+			var usage OpenAIUsage
+			if passthrough {
+				res, err := svc.handlePassthroughSSEToJSON(resp, c, account, []byte(body), "gpt-5.4", "gpt-5.4")
+				require.NoError(t, err)
+				usage = *res.usage
+			} else {
+				res, err := svc.handleSSEToJSON(resp, c, account, []byte(body), "gpt-5.4", "gpt-5.4")
+				require.NoError(t, err)
+				usage = *res.usage
+			}
+			result := &OpenAIForwardResult{RequestID: "b1", Model: "gpt-5.4", UpstreamModel: "gpt-5.4", Usage: usage}
+			require.True(t, state.Decided(), rec.Body.String())
+			require.Equal(t, int64(85376), gjson.Get(rec.Body.String(), "usage.input_tokens_details.cached_tokens").Int(), rec.Body.String())
+
+			repo := &openAIRecordUsageLogRepoStub{inserted: true}
+			rsvc := newOpenAIRecordUsageServiceForTest(repo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+			require.NoError(t, rsvc.RecordUsage(c.Request.Context(), &OpenAIRecordUsageInput{Result: result, APIKey: &APIKey{ID: 10, UserID: 20}, User: &User{ID: 20}, Account: account}))
+			require.Equal(t, 85376, repo.lastLog.CacheReadTokens)
+			require.Equal(t, 4096, *repo.lastLog.RawCacheReadTokens)
+		})
+	}
+}
