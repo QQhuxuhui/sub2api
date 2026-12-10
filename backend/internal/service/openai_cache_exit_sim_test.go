@@ -551,3 +551,50 @@ func TestOpenAICacheExitSim_ChatFallbackClientDisconnected(t *testing.T) {
 	require.NoError(t, rsvc.RecordUsage(c.Request.Context(), &OpenAIRecordUsageInput{Result: result, APIKey: &APIKey{ID: 10, UserID: 20}, User: &User{ID: 20}, Account: rawChatCompletionsTestAccount()}))
 	require.Equal(t, 85376, repo.lastLog.CacheReadTokens)
 }
+
+// countingFailWriter fails from the n-th write on.
+type countingFailWriter struct {
+	gin.ResponseWriter
+	n *int
+}
+
+func (w countingFailWriter) Write(b []byte) (int, error) {
+	*w.n--
+	if *w.n < 0 {
+		return 0, errors.New("client gone")
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w countingFailWriter) WriteString(s string) (int, error) { return w.Write([]byte(s)) }
+
+// The client leaves inside the final batch (before response.completed): the
+// rest of the batch still takes the decision.
+func TestOpenAICacheExitSim_ChatFallbackDisconnectInFinalBatch(t *testing.T) {
+	usage := `"usage":{"prompt_tokens":100000,"completion_tokens":1,"total_tokens":100001}`
+	raw := "data: " + `{"id":"chat_probe","model":"gpt-5.4","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"},"finish_reason":null}]}` + "\n\n" +
+		"data: " + `{"id":"chat_probe","model":"gpt-5.4","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],` + usage + `}` + "\n\ndata: [DONE]\n\n"
+	// Count the frames of an uninterrupted run, then fail at each one in turn.
+	total := func() int {
+		c, rec := newRewriteTestContext(t, "gpt-5.4")
+		c.Request = c.Request.WithContext(WithOpenAIExitCacheSimPlan(cachesim.WithState(c.Request.Context(), cachesim.New()), exitPlan(0.9, OpenAICacheExitSimSnapshot{}, nil)))
+		svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: &httpUpstreamRecorder{resp: newRewriteTestUpstreamResponse("text/event-stream", raw)}}
+		_, err := svc.forwardResponsesViaRawChatCompletions(context.Background(), c, rawChatCompletionsTestAccount(), []byte(`{"model":"gpt-5.4","input":"hi","stream":true}`), time.Now())
+		require.NoError(t, err)
+		return strings.Count(rec.Body.String(), "\n\n")
+	}()
+	require.Greater(t, total, 3)
+	for okWrites := 0; okWrites < total; okWrites++ {
+		t.Run(fmt.Sprint(okWrites), func(t *testing.T) {
+			c, _ := newRewriteTestContext(t, "gpt-5.4")
+			state := cachesim.New()
+			c.Request = c.Request.WithContext(WithOpenAIExitCacheSimPlan(cachesim.WithState(c.Request.Context(), state), exitPlan(0.9, OpenAICacheExitSimSnapshot{}, nil)))
+			n := okWrites
+			c.Writer = countingFailWriter{c.Writer, &n}
+			svc := &OpenAIGatewayService{cfg: rawChatCompletionsTestConfig(), httpUpstream: &httpUpstreamRecorder{resp: newRewriteTestUpstreamResponse("text/event-stream", raw)}}
+			_, err := svc.forwardResponsesViaRawChatCompletions(context.Background(), c, rawChatCompletionsTestAccount(), []byte(`{"model":"gpt-5.4","input":"hi","stream":true}`), time.Now())
+			require.NoError(t, err)
+			require.True(t, state.Decided())
+		})
+	}
+}

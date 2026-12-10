@@ -230,7 +230,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 			return
 		}
 		writeStreamHeaders()
-		for _, event := range events {
+		for i, event := range events {
 			sse, err := apicompat.ResponsesEventToSSE(event)
 			if err != nil {
 				logger.L().Warn("openai responses chat fallback: failed to marshal stream event",
@@ -246,6 +246,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 					zap.Error(err),
 					zap.String("request_id", requestID),
 				)
+				openAICacheExitSimObserveChatEvents(rewrite, events[i+1:])
 				return
 			}
 		}
