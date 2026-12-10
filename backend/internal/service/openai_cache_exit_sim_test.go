@@ -195,13 +195,13 @@ func TestOpenAICacheExitSimPlan_Decide(t *testing.T) {
 	}
 }
 
-// The shown value comes only from the request: the same request shows the
-// same number whatever the upstream reported, including lower than it.
+// The shown value comes from the request: the same request shows the same
+// number whatever the upstream reported below it (0 after a switch of
+// accounts included); an upstream read above it stands (floor).
 func TestOpenAICacheExitSim_IndependentOfUpstream(t *testing.T) {
 	var shown []int64
 	for _, upstream := range []string{
 		`"input_tokens_details":{"cached_tokens":0}`,
-		`"input_tokens_details":{"cached_tokens":99968}`,
 		`"input_tokens_details":{"cached_tokens":40000}`,
 		``,
 	} {
@@ -217,6 +217,13 @@ func TestOpenAICacheExitSim_IndependentOfUpstream(t *testing.T) {
 	for _, v := range shown {
 		require.Equal(t, int64(86784), v, shown)
 	}
+
+	plan := exitPlan(0.9, OpenAICacheExitSimSnapshot{SessionTS: time.Now().Add(-10 * time.Second).UnixMilli(), HasSession: true}, nil)
+	c, state := exitSimContext(t, plan)
+	out := zeroRewrite(c, simTestAccount(nil)).applyJSON([]byte(`{"type":"response.completed","response":{"id":"r","status":"completed","usage":{"input_tokens":100000,"output_tokens":5,"input_tokens_details":{"cached_tokens":99968}}}}`))
+	require.Equal(t, int64(99968), gjson.GetBytes(out, "response.usage.input_tokens_details.cached_tokens").Int())
+	_, _, simCached, _ := state.Snapshot()
+	require.Equal(t, 99968, simCached)
 }
 
 func TestOpenAICacheExitSim_ZeroIsWrittenExplicitly(t *testing.T) {
@@ -228,11 +235,59 @@ func TestOpenAICacheExitSim_ZeroIsWrittenExplicitly(t *testing.T) {
 	require.Zero(t, cached.Int())
 	require.True(t, state.Decided())
 
-	// Upstream reported cache reads; the exit decision (0) replaces them.
+	// Upstream reported cache reads above the exit decision (0): they stand.
 	plan = exitPlan(0, OpenAICacheExitSimSnapshot{}, nil)
 	c, _ = exitSimContext(t, plan)
 	out = zeroRewrite(c, simTestAccount(nil)).applyJSON([]byte(`{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":5000,"input_tokens_details":{"cached_tokens":4096}}}}`))
-	require.Equal(t, int64(0), gjson.GetBytes(out, "response.usage.input_tokens_details.cached_tokens").Int())
+	require.Equal(t, int64(4096), gjson.GetBytes(out, "response.usage.input_tokens_details.cached_tokens").Int())
+}
+
+// A request without model output in its input (new session, sub-agent first
+// turn) reaches its static prefix: instructions, tools, leading
+// system/developer items.
+func TestOpenAICacheExitSim_StaticRatio(t *testing.T) {
+	big := strings.Repeat("x", 9000)
+	body := []byte(`{"instructions":"` + big + `","tools":[{"type":"function","name":"f"}],"input":[{"role":"developer","content":"` + big + `"},{"role":"user","content":"` + strings.Repeat("y", 2000) + `"}]}`)
+	r := openAICacheExitSimStaticRatio(nil, body)
+	require.Greater(t, r, 0.85)
+	require.Less(t, r, 0.95)
+	hist, _ := openAICacheSimHistoryRatio(nil, body)
+	require.Zero(t, hist)
+
+	// A string input counts as dynamic.
+	r = openAICacheExitSimStaticRatio(nil, []byte(`{"instructions":"`+big+`","input":"`+big+`"}`))
+	require.InDelta(t, 0.5, r, 0.01)
+	// Nothing static, invalid, repeated input key: 0.
+	require.Zero(t, openAICacheExitSimStaticRatio(nil, []byte(`{"input":[{"role":"user","content":"hi"}]}`)))
+	require.Zero(t, openAICacheExitSimStaticRatio(nil, []byte(`{"instructions":`)))
+	require.Zero(t, openAICacheExitSimStaticRatio(nil, []byte(`{"instructions":"a","input":[],"input":[]}`)))
+	// Legacy messages-only body: the system message is static.
+	r = openAICacheExitSimStaticRatio(nil, []byte(`{"model":"gpt-5.4","messages":[{"role":"system","content":"`+big+`"},{"role":"user","content":"hi"}]}`))
+	require.Greater(t, r, 0.9)
+}
+
+func TestOpenAICacheExitSim_DecideUsesStaticPrefix(t *testing.T) {
+	plan := exitPlan(0, OpenAICacheExitSimSnapshot{}, nil)
+	plan.StaticRatio = 0.6
+	d := plan.decide(100000, 0)
+	require.Equal(t, OpenAICacheExitReasonStaticPrefix, d.Reason)
+	require.Equal(t, 60000, d.Reachable)
+	require.Equal(t, 56960, d.Sim) // floor128(60000*95%)
+
+	// History above the static share wins.
+	plan = exitPlan(0.9, OpenAICacheExitSimSnapshot{}, nil)
+	plan.StaticRatio = 0.6
+	d = plan.decide(100000, 0)
+	require.Equal(t, OpenAICacheExitReasonHistoryUnknownGap, d.Reason)
+	require.Equal(t, 90000, d.Reachable)
+
+	// A continuation whose parent is missing still reaches the static prefix.
+	plan = exitPlan(0, OpenAICacheExitSimSnapshot{}, nil)
+	plan.PreviousResponseID = "resp_x"
+	plan.StaticRatio = 0.5
+	d = plan.decide(100000, 0)
+	require.Equal(t, OpenAICacheExitReasonPrevResponseMissing, d.Reason)
+	require.Equal(t, 50000, d.Reachable)
 }
 
 // Only a successful final usage takes the decision (the same judge as the

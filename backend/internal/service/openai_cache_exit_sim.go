@@ -10,7 +10,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/cachesim"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
@@ -28,11 +30,14 @@ import (
 //   - reachable: the request's history share (openAICacheSimHistoryRatio) of
 //     its total input, or, for a previous_response_id continuation, the parent
 //     response's input+output;
+//     raised to the static prefix share (instructions, tools and leading
+//     system/developer items, which a real upstream caches across sessions);
 //   - the gap since the session's previous successful response, mapped to a
 //     percentage by the configured table.
 //
-// The upstream's own cache report does not enter the decision: whichever
-// account served the request, the shown value is the same. The account,
+// The upstream's own cache report enters only as a floor: the shown value is
+// never below what the serving account really read, so a switch of accounts
+// (upstream 0) leaves the session's simulated value in place. The account,
 // by-user, boost-zero and intent-smoothing simulations do not act on such a
 // request.
 
@@ -55,6 +60,9 @@ const (
 	// OpenAICacheExitReasonSplitUsage: cache reads above input_tokens; not
 	// decided, the upstream's value stands.
 	OpenAICacheExitReasonSplitUsage = "split_usage"
+	// OpenAICacheExitReasonStaticPrefix: reachable from the static prefix
+	// share (above the history share).
+	OpenAICacheExitReasonStaticPrefix = "static_prefix"
 )
 
 // OpenAICacheExitSimSnapshot is what the store read for a request.
@@ -101,6 +109,8 @@ type OpenAIExitCacheSimPlan struct {
 	APIKeyID     int64
 	Config       OpenAICacheExitSimConfig
 	HistoryRatio float64
+	// StaticRatio is the static prefix share of the request body.
+	StaticRatio float64
 	// PreviousResponseID is the request's previous_response_id ("" = none).
 	PreviousResponseID string
 	// SessionKey is the hex session id ("" = no session).
@@ -185,6 +195,7 @@ func (s *OpenAIGatewayService) prepareOpenAIExitCacheSim(c *gin.Context, apiKey 
 		APIKeyID:           apiKey.ID,
 		Config:             cfg,
 		HistoryRatio:       ratio,
+		StaticRatio:        openAICacheExitSimStaticRatio(s.cfg, body),
 		PreviousResponseID: prevID,
 		SessionKey:         openAICacheExitSimSessionKey(c, apiKey.ID, body),
 		PreparedAt:         time.Now(),
@@ -261,6 +272,9 @@ type openAICacheExitSimDecision struct {
 	Reachable int
 	Reason    string
 	GapKnown  bool
+	// Floored: the upstream's own cache reads were above the simulated value
+	// and stand (set by decideExit).
+	Floored bool
 }
 
 // decide computes the shown cache reads of a successful final usage (total
@@ -284,13 +298,16 @@ func (p *OpenAIExitCacheSimPlan) decide(total, creation int) openAICacheExitSimD
 		default:
 			d.Reason = OpenAICacheExitReasonPrevResponseMissing
 		}
-	} else {
-		ratio := p.HistoryRatio
-		if math.IsNaN(ratio) || ratio < 0 {
-			ratio = 0
+		if d.Reason != OpenAICacheExitReasonPrevResponse {
+			// Without the parent, the static prefix is still reachable.
+			d.Reachable = int(math.Floor(float64(total) * openAICacheExitSimClampRatio(p.StaticRatio)))
 		}
-		if ratio > 1 {
-			ratio = 1
+	} else {
+		ratio := openAICacheExitSimClampRatio(p.HistoryRatio)
+		static := openAICacheExitSimClampRatio(p.StaticRatio)
+		fromStatic := static > ratio
+		if fromStatic {
+			ratio = static
 		}
 		d.Reachable = int(math.Floor(float64(total) * ratio))
 		if p.ReadOK && p.Snapshot.HasSession {
@@ -302,6 +319,8 @@ func (p *OpenAIExitCacheSimPlan) decide(total, creation int) openAICacheExitSimD
 			d.Reason = OpenAICacheExitReasonRedisFail
 		case d.Reachable <= 0:
 			d.Reason = OpenAICacheExitReasonNoHistory
+		case fromStatic:
+			d.Reason = OpenAICacheExitReasonStaticPrefix
 		case d.GapKnown:
 			d.Reason = OpenAICacheExitReasonHistory
 		default:
@@ -385,9 +404,14 @@ func (r *openAICacheSimRequest) decideExit(rawTotal, rawCached, rawCreation int)
 	}
 	var d openAICacheExitSimDecision
 	decided := false
-	sim := r.state.DecideExact(rawTotal, rawCached, func(total, _ int) int {
+	sim := r.state.DecideExact(rawTotal, rawCached, func(total, cached int) int {
 		decided = true
 		d = r.exit.decide(total, rawCreation)
+		if cached > d.Sim {
+			// Never below what the serving account really read.
+			d.Sim = cached
+			d.Floored = true
+		}
 		return d.Sim
 	})
 	if decided {
@@ -596,6 +620,9 @@ func openAICacheExitSimStatsAddDecision(d openAICacheExitSimDecision) {
 			openAICacheExitSimStats.gapKnown++
 		}
 		openAICacheExitSimStats.reasons[d.Reason]++
+		if d.Floored {
+			openAICacheExitSimStats.reasons[openAICacheExitSimUpstreamFloor]++
+		}
 	})
 }
 
@@ -622,8 +649,66 @@ func openAICacheExitSimStatsUpdate(add func()) {
 		OpenAICacheExitReasonHistory, OpenAICacheExitReasonHistoryUnknownGap, OpenAICacheExitReasonRedisFail,
 		OpenAICacheExitReasonPrevResponse, OpenAICacheExitReasonPrevResponseMissing, OpenAICacheExitReasonNoHistory,
 		OpenAICacheExitReasonBelowMin, OpenAICacheExitReasonCreationCap, OpenAICacheExitReasonSplitUsage,
+		OpenAICacheExitReasonStaticPrefix, openAICacheExitSimUpstreamFloor,
 	} {
 		fields = append(fields, zap.Int64("reason_"+reason, reasons[reason]))
 	}
 	logger.L().Info("openai_cache_exit_sim.stats", fields...)
+}
+
+// openAICacheExitSimUpstreamFloor counts decisions raised to the upstream's
+// own cache reads (statistics key, not a reason).
+const openAICacheExitSimUpstreamFloor = "upstream_floor"
+
+func openAICacheExitSimClampRatio(r float64) float64 {
+	if math.IsNaN(r) || r < 0 {
+		return 0
+	}
+	return min(r, 1)
+}
+
+// openAICacheExitSimStaticRatio is the share of the request body that a real
+// upstream caches across sessions: instructions, tools and the leading
+// system/developer items of the input, over instructions + tools + input.
+// It reads the input as the Responses entry normalizes it.
+func openAICacheExitSimStaticRatio(cfg *config.Config, body []byte) float64 {
+	if len(body) == 0 || !gjson.ValidBytes(body) {
+		return 0
+	}
+	if probe := unsafe.String(unsafe.SliceData(body), len(body)); !gjson.Get(probe, "input.#").Exists() &&
+		(gjson.Get(probe, "messages").Exists() || gjson.Get(probe, "prompt").Exists() || gjson.Get(probe, "commands").Exists()) {
+		normalized, changed, err := normalizeOpenAIResponsesLegacyIngressWithConfig(cfg, body)
+		if err != nil || len(normalized) == 0 {
+			return 0
+		}
+		if changed {
+			body = normalized
+		}
+	}
+	view := unsafe.String(unsafe.SliceData(body), len(body))
+	if openAICacheSimTopLevelKeyCount(view, "input") > 1 {
+		return 0
+	}
+	head := openAICacheSimRawSize(gjson.Get(view, "instructions")) + openAICacheSimRawSize(gjson.Get(view, "tools"))
+	input := gjson.Get(view, "input")
+	all := head + openAICacheSimRawSize(input)
+	if input.IsArray() {
+		leading := true
+		input.ForEach(func(_, item gjson.Result) bool {
+			if !leading {
+				return false
+			}
+			switch item.Get("role").Str {
+			case "system", "developer":
+				head += openAICacheSimRawSize(item) + 1
+			default:
+				leading = false
+			}
+			return true
+		})
+	}
+	if all <= 0 || head <= 0 {
+		return 0
+	}
+	return min(float64(head)/float64(all), 1)
 }
