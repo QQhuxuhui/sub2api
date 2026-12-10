@@ -634,3 +634,41 @@ func TestOpenAICacheExitSim_BufferedTopLevelUsage(t *testing.T) {
 		})
 	}
 }
+
+// A relay reporting split counts (input_tokens without the cache reads): no
+// exit decision, the upstream's cache reads are shown and billed.
+func TestOpenAICacheExitSim_SplitUsageKeepsUpstreamCacheReads(t *testing.T) {
+	plan := exitPlan(0.9, OpenAICacheExitSimSnapshot{}, nil)
+	c, state := exitSimContext(t, plan)
+	account := &Account{ID: 30, Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
+	out := strings.TrimPrefix(newOpenAIResponseModelRewrite(c, account, "gpt-6.1-sol", "gpt-6.1-sol").applySSELine(cacheWriteCompletedEvent), "data: ")
+	require.Equal(t, int64(95374), gjson.Get(out, "response.usage.input_tokens_details.cached_tokens").Int(), out)
+	require.False(t, state.Decided())
+
+	usage, ok := extractOpenAIUsageFromJSONBytes([]byte(gjson.Get(strings.TrimPrefix(cacheWriteCompletedEvent, "data: "), "response").Raw))
+	require.True(t, ok)
+	repo := &openAIRecordUsageLogRepoStub{inserted: true}
+	svc := newOpenAIRecordUsageServiceForTest(repo, &openAIRecordUsageUserRepoStub{}, &openAIRecordUsageSubRepoStub{}, nil)
+	require.NoError(t, svc.RecordUsage(c.Request.Context(), &OpenAIRecordUsageInput{Result: &OpenAIForwardResult{RequestID: "sp1", Model: "gpt-5.4", UpstreamModel: "gpt-5.4", Usage: usage}, APIKey: &APIKey{ID: 10, UserID: 20}, User: &User{ID: 20}, Account: account}))
+	require.Equal(t, 95374, repo.lastLog.CacheReadTokens, "cache reads stay billed")
+}
+
+// A legacy body with only messages loses its previous_response_id at the
+// ingress normalization; the simulation ignores it too.
+func TestOpenAICacheExitSim_LegacyMessagesOnlyDropsPreviousResponse(t *testing.T) {
+	resetOpenAICacheExitSimCacheForTest()
+	t.Cleanup(resetOpenAICacheExitSimCacheForTest)
+	SetOpenAICacheExitSimStore(newMemExitSimStore())
+	t.Cleanup(func() { SetOpenAICacheExitSimStore(nil) })
+	svc := &OpenAIGatewayService{settingService: &SettingService{settingRepo: &fakeSettingRepo{vals: map[string]string{SettingKeyOpenAICacheExitSim: `{"enabled":true}`}}}}
+	prepare := func(body string) *OpenAIExitCacheSimPlan {
+		c, _ := newRewriteTestContext(t, "gpt-5.4")
+		svc.PrepareOpenAICacheSimUser(c, &APIKey{ID: 10, UserID: 20}, []byte(body), OpenAICacheSimEntryResponses)
+		plan := OpenAIExitCacheSimPlanFromContext(c.Request.Context())
+		require.NotNil(t, plan)
+		return plan
+	}
+	require.Empty(t, prepare(`{"model":"gpt-5.4","previous_response_id":"resp_1","messages":[{"role":"user","content":"hi"}]}`).PreviousResponseID)
+	require.Equal(t, "resp_1", prepare(`{"model":"gpt-5.4","previous_response_id":"resp_1","input":[{"role":"user","content":"hi"}]}`).PreviousResponseID)
+	require.Equal(t, "resp_1", prepare(`{"model":"gpt-5.4","previous_response_id":"resp_1","input":[{"role":"user","content":"hi"}],"messages":[{"role":"user","content":"x"}]}`).PreviousResponseID, "native input wins, id kept")
+}

@@ -52,6 +52,9 @@ const (
 	OpenAICacheExitReasonNoHistory           = "no_history"
 	OpenAICacheExitReasonBelowMin            = "below_min"
 	OpenAICacheExitReasonCreationCap         = "creation_cap"
+	// OpenAICacheExitReasonSplitUsage: cache reads above input_tokens; not
+	// decided, the upstream's value stands.
+	OpenAICacheExitReasonSplitUsage = "split_usage"
 )
 
 // OpenAICacheExitSimSnapshot is what the store read for a request.
@@ -170,6 +173,13 @@ func (s *OpenAIGatewayService) prepareOpenAIExitCacheSim(c *gin.Context, apiKey 
 	prevID := ""
 	if v := gjson.GetBytes(body, "previous_response_id"); v.Type == gjson.String {
 		prevID = strings.TrimSpace(v.Str)
+	}
+	// A legacy body with only messages is converted to a full input and its
+	// previous_response_id removed before forwarding
+	// (normalizeOpenAIResponsesLegacyIngress): the upstream does not continue
+	// the parent, so neither does the simulation.
+	if openAICacheExitSimLegacyMessagesOnly(body) {
+		prevID = ""
 	}
 	plan := &OpenAIExitCacheSimPlan{
 		APIKeyID:           apiKey.ID,
@@ -352,8 +362,27 @@ func (p *OpenAIExitCacheSimPlan) commit(total, output int, responseID string, at
 
 // ---- hooks used by openAICacheSimRequest ----
 
+// openAICacheExitSimLegacyMessagesOnly mirrors the ingress normalization's
+// condition for dropping previous_response_id: a non-empty messages array and
+// no native input.
+func openAICacheExitSimLegacyMessagesOnly(body []byte) bool {
+	messages := gjson.GetBytes(body, "messages")
+	if !messages.IsArray() || len(messages.Array()) == 0 {
+		return false
+	}
+	input := gjson.GetBytes(body, "input")
+	return !input.Exists() || input.Type == gjson.Null
+}
+
 // decideExit takes (or reuses) the request's exit decision.
 func (r *openAICacheSimRequest) decideExit(rawTotal, rawCached, rawCreation int) int {
+	if rawCached > rawTotal {
+		// Split counts (input_tokens without the cache reads, as some relays
+		// report): the total is not the prompt size, so no exit decision is
+		// taken and the upstream's cache reads stand, as billing reads them.
+		openAICacheExitSimStatsUpdate(func() { openAICacheExitSimStats.reasons[OpenAICacheExitReasonSplitUsage]++ })
+		return rawCached
+	}
 	var d openAICacheExitSimDecision
 	decided := false
 	sim := r.state.DecideExact(rawTotal, rawCached, func(total, _ int) int {
@@ -592,7 +621,7 @@ func openAICacheExitSimStatsUpdate(add func()) {
 	for _, reason := range []string{
 		OpenAICacheExitReasonHistory, OpenAICacheExitReasonHistoryUnknownGap, OpenAICacheExitReasonRedisFail,
 		OpenAICacheExitReasonPrevResponse, OpenAICacheExitReasonPrevResponseMissing, OpenAICacheExitReasonNoHistory,
-		OpenAICacheExitReasonBelowMin, OpenAICacheExitReasonCreationCap,
+		OpenAICacheExitReasonBelowMin, OpenAICacheExitReasonCreationCap, OpenAICacheExitReasonSplitUsage,
 	} {
 		fields = append(fields, zap.Int64("reason_"+reason, reasons[reason]))
 	}
