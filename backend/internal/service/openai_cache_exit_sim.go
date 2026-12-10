@@ -1,0 +1,548 @@
+package service
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"math"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/cachesim"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
+	"go.uber.org/zap"
+)
+
+// Exit cache simulation (see openai_cache_exit_sim_config.go).
+//
+// For a Responses request under the switch, the cache reads shown to the
+// client and billed are decided once, on the response's successful final
+// usage, from:
+//   - reachable: the request's history share (openAICacheSimHistoryRatio) of
+//     its total input, or, for a previous_response_id continuation, the parent
+//     response's input+output;
+//   - the gap since the session's previous successful response, mapped to a
+//     percentage by the configured table.
+//
+// The upstream's own cache report does not enter the decision: whichever
+// account served the request, the shown value is the same. The account,
+// by-user, boost-zero and intent-smoothing simulations do not act on such a
+// request.
+
+const (
+	openAICacheExitSimReadWait   = 100 * time.Millisecond
+	openAICacheExitSimCommitWait = 300 * time.Millisecond
+	openAICacheExitSimStatsEvery = 10 * time.Minute
+)
+
+// Reason codes of an exit decision (statistics only).
+const (
+	OpenAICacheExitReasonHistory             = "history"
+	OpenAICacheExitReasonHistoryUnknownGap   = "history_unknown_gap"
+	OpenAICacheExitReasonRedisFail           = "redis_fail"
+	OpenAICacheExitReasonPrevResponse        = "prev_response"
+	OpenAICacheExitReasonPrevResponseMissing = "prev_response_missing"
+	OpenAICacheExitReasonNoHistory           = "no_history"
+	OpenAICacheExitReasonBelowMin            = "below_min"
+	OpenAICacheExitReasonCreationCap         = "creation_cap"
+)
+
+// OpenAICacheExitSimSnapshot is what the store read for a request.
+type OpenAICacheExitSimSnapshot struct {
+	// SessionTS: the session's previous successful completion (unix ms).
+	SessionTS  int64
+	HasSession bool
+	// RespTS / RespInOut: the parent response's completion and its
+	// input+output tokens.
+	RespTS    int64
+	RespInOut int
+	HasResp   bool
+}
+
+// OpenAICacheExitSimStore keeps the exit simulation's session times and
+// response sizes (Redis, shared). Keys are the hex ids built here; empty
+// keys are skipped.
+type OpenAICacheExitSimStore interface {
+	Read(ctx context.Context, sessionKey, responseKey string) (OpenAICacheExitSimSnapshot, error)
+	// Commit records a successful completion: the session time only moves
+	// forward; the response entry is set.
+	Commit(ctx context.Context, sessionKey, responseKey string, tsMillis int64, inOut int) error
+}
+
+var openAICacheExitSimStoreHolder atomic.Pointer[openAICacheExitSimStoreBox]
+
+type openAICacheExitSimStoreBox struct{ store OpenAICacheExitSimStore }
+
+// SetOpenAICacheExitSimStore publishes the store (wiring, once).
+func SetOpenAICacheExitSimStore(store OpenAICacheExitSimStore) {
+	openAICacheExitSimStoreHolder.Store(&openAICacheExitSimStoreBox{store: store})
+}
+
+func currentOpenAICacheExitSimStore() OpenAICacheExitSimStore {
+	if box := openAICacheExitSimStoreHolder.Load(); box != nil {
+		return box.store
+	}
+	return nil
+}
+
+// OpenAIExitCacheSimPlan is a request's exit simulation plan (request
+// context; copied to the usage recording task).
+type OpenAIExitCacheSimPlan struct {
+	APIKeyID     int64
+	Config       OpenAICacheExitSimConfig
+	HistoryRatio float64
+	// PreviousResponseID is the request's previous_response_id ("" = none).
+	PreviousResponseID string
+	// SessionKey is the hex session id ("" = no session).
+	SessionKey string
+	PreparedAt time.Time
+	Snapshot   OpenAICacheExitSimSnapshot
+	// ReadOK: the store read succeeded (or was not needed).
+	ReadOK bool
+
+	store     OpenAICacheExitSimStore
+	decided   atomic.Bool
+	committed atomic.Bool
+}
+
+type openAIExitCacheSimPlanKey struct{}
+
+// WithOpenAIExitCacheSimPlan attaches a plan to the context.
+func WithOpenAIExitCacheSimPlan(ctx context.Context, plan *OpenAIExitCacheSimPlan) context.Context {
+	if plan == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, openAIExitCacheSimPlanKey{}, plan)
+}
+
+// OpenAIExitCacheSimPlanFromContext returns the request's plan, or nil.
+func OpenAIExitCacheSimPlanFromContext(ctx context.Context) *OpenAIExitCacheSimPlan {
+	if ctx == nil {
+		return nil
+	}
+	plan, _ := ctx.Value(openAIExitCacheSimPlanKey{}).(*OpenAIExitCacheSimPlan)
+	return plan
+}
+
+// openAICacheExitSimKey is the hex id of (api key, value).
+func openAICacheExitSimKey(apiKeyID int64, value string) string {
+	h := sha256.New()
+	h.Write([]byte(strconv.FormatInt(apiKeyID, 10)))
+	h.Write([]byte{0})
+	h.Write([]byte(value))
+	sum := h.Sum(nil)
+	return hex.EncodeToString(sum[:16])
+}
+
+// openAICacheExitSimSessionKey: the explicit session id, else the anchored
+// content seed; "" when neither exists.
+func openAICacheExitSimSessionKey(c *gin.Context, apiKeyID int64, body []byte) string {
+	if sid := strings.TrimSpace(explicitOpenAIRequestSessionID(c, body)); sid != "" {
+		return openAICacheExitSimKey(apiKeyID, "e:"+sid)
+	}
+	if seed := strings.TrimSpace(deriveOpenAIAnchoredContentSessionSeed(body)); seed != "" {
+		return openAICacheExitSimKey(apiKeyID, "c:"+seed)
+	}
+	return ""
+}
+
+// prepareOpenAIExitCacheSim attaches the exit plan when the switch covers the
+// request; it reports whether it did (the by-user plan is then skipped).
+// Callers pass only requests whose resolved platform is OpenAI.
+func (s *OpenAIGatewayService) prepareOpenAIExitCacheSim(c *gin.Context, apiKey *APIKey, body []byte, entry string) bool {
+	if s == nil || c == nil || c.Request == nil || apiKey == nil || entry != OpenAICacheSimEntryResponses {
+		return false
+	}
+	ctx := c.Request.Context()
+	cfg := cachedOpenAICacheExitSimConfig(ctx, s.openAICacheSimSettingRepo())
+	if !cfg.appliesToGroup(apiKey.GroupID) {
+		return false
+	}
+	ratio, kind := openAICacheSimHistoryRatio(s.cfg, body)
+	openAICacheSimHistoryStatsAdd(kind)
+	prevID := ""
+	if v := gjson.GetBytes(body, "previous_response_id"); v.Type == gjson.String {
+		prevID = strings.TrimSpace(v.Str)
+	}
+	plan := &OpenAIExitCacheSimPlan{
+		APIKeyID:           apiKey.ID,
+		Config:             cfg,
+		HistoryRatio:       ratio,
+		PreviousResponseID: prevID,
+		SessionKey:         openAICacheExitSimSessionKey(c, apiKey.ID, body),
+		PreparedAt:         time.Now(),
+		ReadOK:             true,
+		store:              currentOpenAICacheExitSimStore(),
+	}
+	plan.read(ctx)
+	openAICacheExitSimStatsAddPlan()
+	c.Request = c.Request.WithContext(WithOpenAIExitCacheSimPlan(ctx, plan))
+	return true
+}
+
+// read loads the session time and the parent response, with its own deadline.
+func (p *OpenAIExitCacheSimPlan) read(parent context.Context) {
+	respKey := ""
+	if p.PreviousResponseID != "" {
+		respKey = openAICacheExitSimKey(p.APIKeyID, p.PreviousResponseID)
+	}
+	if p.SessionKey == "" && respKey == "" {
+		return
+	}
+	if p.store == nil {
+		p.ReadOK = false
+		openAICacheExitSimStatsAddStoreFailure(true)
+		return
+	}
+	snap, ok := openAICacheExitSimCallWithin(parent, openAICacheExitSimReadWait, func(ctx context.Context) (OpenAICacheExitSimSnapshot, error) {
+		return p.store.Read(ctx, p.SessionKey, respKey)
+	})
+	if !ok {
+		p.ReadOK = false
+		openAICacheExitSimStatsAddStoreFailure(true)
+		return
+	}
+	p.Snapshot = snap
+}
+
+// openAICacheExitSimCallWithin runs a store call with its own deadline (the
+// shared Redis client may ignore context deadlines on socket reads).
+func openAICacheExitSimCallWithin[T any](parent context.Context, wait time.Duration, call func(ctx context.Context) (T, error)) (T, bool) {
+	var zero T
+	if parent == nil || parent.Err() != nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), wait)
+	type result struct {
+		v   T
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		defer cancel()
+		v, err := call(ctx)
+		done <- result{v, err}
+	}()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case res := <-done:
+		if res.err != nil {
+			logger.L().Warn("openai_cache_exit_sim.store_failed", zap.Error(res.err))
+			return zero, false
+		}
+		return res.v, true
+	case <-timer.C:
+		logger.L().Warn("openai_cache_exit_sim.store_timeout")
+		return zero, false
+	}
+}
+
+// openAICacheExitSimDecision is one exit decision.
+type openAICacheExitSimDecision struct {
+	Sim       int
+	Reachable int
+	Reason    string
+	GapKnown  bool
+}
+
+// decide computes the shown cache reads of a successful final usage (total
+// input including cache reads, cache writes). It does not look at the
+// upstream's cache reads.
+func (p *OpenAIExitCacheSimPlan) decide(total, creation int) openAICacheExitSimDecision {
+	d := openAICacheExitSimDecision{}
+	if p == nil || total <= 0 {
+		return d
+	}
+	var gap time.Duration
+	if p.PreviousResponseID != "" {
+		switch {
+		case !p.ReadOK:
+			d.Reason = OpenAICacheExitReasonRedisFail
+		case p.Snapshot.HasResp:
+			d.Reachable = min(total, max(p.Snapshot.RespInOut, 0))
+			gap = p.PreparedAt.Sub(time.UnixMilli(p.Snapshot.RespTS))
+			d.GapKnown = true
+			d.Reason = OpenAICacheExitReasonPrevResponse
+		default:
+			d.Reason = OpenAICacheExitReasonPrevResponseMissing
+		}
+	} else {
+		ratio := p.HistoryRatio
+		if math.IsNaN(ratio) || ratio < 0 {
+			ratio = 0
+		}
+		if ratio > 1 {
+			ratio = 1
+		}
+		d.Reachable = int(math.Floor(float64(total) * ratio))
+		if p.ReadOK && p.Snapshot.HasSession {
+			gap = p.PreparedAt.Sub(time.UnixMilli(p.Snapshot.SessionTS))
+			d.GapKnown = true
+		}
+		switch {
+		case !p.ReadOK:
+			d.Reason = OpenAICacheExitReasonRedisFail
+		case d.Reachable <= 0:
+			d.Reason = OpenAICacheExitReasonNoHistory
+		case d.GapKnown:
+			d.Reason = OpenAICacheExitReasonHistory
+		default:
+			d.Reason = OpenAICacheExitReasonHistoryUnknownGap
+		}
+	}
+	pct := p.Config.ratioFor(gap, d.GapKnown)
+	want := math.Floor(float64(d.Reachable) * pct / 100)
+	limit := float64(max(total-max(creation, 0), 0))
+	if want > limit {
+		want = limit
+		if d.Reachable > 0 {
+			d.Reason = OpenAICacheExitReasonCreationCap
+		}
+	}
+	sim := int(want) / openAICacheSimGranularity * openAICacheSimGranularity
+	if total < openAICacheSimMinPromptTokens || sim < openAICacheSimMinPromptTokens {
+		if sim > 0 || (d.Reachable > 0 && pct > 0) {
+			d.Reason = OpenAICacheExitReasonBelowMin
+		}
+		sim = 0
+	}
+	d.Sim = sim
+	return d
+}
+
+// commit records the successful completion once (background, own deadline):
+// the session time for the next request's gap, the response's input+output
+// for a continuation by previous_response_id.
+func (p *OpenAIExitCacheSimPlan) commit(total, output int, responseID string, at time.Time) {
+	if p == nil || !p.committed.CompareAndSwap(false, true) {
+		return
+	}
+	respKey := ""
+	if id := strings.TrimSpace(responseID); id != "" {
+		respKey = openAICacheExitSimKey(p.APIKeyID, id)
+	}
+	if p.SessionKey == "" && respKey == "" {
+		return
+	}
+	store := p.store
+	if store == nil {
+		openAICacheExitSimStatsAddStoreFailure(false)
+		return
+	}
+	inOut := max(total, 0) + max(output, 0)
+	sessionKey := p.SessionKey
+	ts := at.UnixMilli()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), openAICacheExitSimCommitWait)
+		defer cancel()
+		if err := store.Commit(ctx, sessionKey, respKey, ts, inOut); err != nil {
+			openAICacheExitSimStatsAddStoreFailure(false)
+			logger.L().Warn("openai_cache_exit_sim.commit_failed", zap.Error(err))
+		}
+	}()
+}
+
+// ---- hooks used by openAICacheSimRequest ----
+
+// decideExit takes (or reuses) the request's exit decision.
+func (r *openAICacheSimRequest) decideExit(rawTotal, rawCached, rawCreation int) int {
+	var d openAICacheExitSimDecision
+	decided := false
+	sim := r.state.DecideExact(rawTotal, rawCached, func(total, _ int) int {
+		decided = true
+		d = r.exit.decide(total, rawCreation)
+		return d.Sim
+	})
+	if decided {
+		r.exit.decided.Store(true)
+		r.state.SetUserResult(d.Reachable, false)
+		openAICacheExitSimStatsAddDecision(d)
+	}
+	return sim
+}
+
+// commitExitFrom records the completion of a successful final payload once
+// the decision is taken: output tokens and response id come from the same
+// payload.
+func (r *openAICacheSimRequest) commitExitFrom(data []byte) {
+	if r == nil || r.exit == nil || !r.state.Decided() || r.state.Excluded() {
+		return
+	}
+	root := gjson.ParseBytes(data)
+	body := root
+	if resp := root.Get("response"); resp.IsObject() {
+		body = resp
+	}
+	usage := body.Get("usage")
+	if !usage.IsObject() {
+		usage = root.Get("usage")
+	}
+	output := int(usage.Get("output_tokens").Int())
+	if output == 0 {
+		output = int(usage.Get("completion_tokens").Int())
+	}
+	id := body.Get("id").String()
+	if id == "" {
+		id = root.Get("id").String()
+	}
+	total, _, _, _ := r.state.Snapshot()
+	r.exit.commit(total, output, id, time.Now())
+}
+
+// exitUsageGate: an exit request takes its first decision only on a
+// successful final usage.
+func (r *openAICacheSimRequest) exitUsageGate(success bool) (hold bool) {
+	return r != nil && r.exit != nil && !r.state.Decided() && !success
+}
+
+// openAICacheExitSimChatSSEFrame rewrites a Responses SSE frame produced by
+// the Chat Completions fallback (event line, data line, blank line): only the
+// data line's JSON is handed to the rewrite, with the frame's event type.
+// Without an exit plan the frame is returned unchanged.
+func openAICacheExitSimChatSSEFrame(r openAIResponseModelRewrite, frame string) string {
+	if r.cacheSim == nil || r.cacheSim.exit == nil || !strings.Contains(frame, "usage") {
+		return frame
+	}
+	lines := strings.Split(frame, "\n")
+	eventType := ""
+	changed := false
+	for i, line := range lines {
+		trimmed := strings.TrimRight(line, "\r")
+		if strings.HasPrefix(trimmed, "event:") {
+			eventType = strings.TrimSpace(strings.TrimPrefix(trimmed, "event:"))
+			continue
+		}
+		if !strings.HasPrefix(trimmed, "data:") {
+			continue
+		}
+		updated := r.applySSELineEvent(trimmed, eventType)
+		if updated != trimmed {
+			lines[i] = updated + line[len(trimmed):]
+			changed = true
+		}
+	}
+	if !changed {
+		return frame
+	}
+	return strings.Join(lines, "\n")
+}
+
+// ---- recording ----
+
+// resolveOpenAIExitCacheSimForRecord records a request carrying an exit
+// plan: a decided request bills the decided value (the client saw it), with
+// no comparison against the upstream cache reads billing parsed (the
+// decision never depended on them). Windows are not touched.
+func (s *OpenAIGatewayService) resolveOpenAIExitCacheSimForRecord(ctx context.Context, plan *OpenAIExitCacheSimPlan, account *Account, result *OpenAIForwardResult, inboundEndpoint string) openAICacheSimRecord {
+	total := result.Usage.InputTokens
+	cached := result.Usage.CacheReadInputTokens
+	rec := openAICacheSimRecord{cfg: account.OpenAICacheSimulation(), RawTotal: total, RawCached: cached, SimCached: cached}
+	if !openAICacheSimEligibleResultWith(result, inboundEndpoint, true) {
+		return rec
+	}
+	state := cachesim.FromContext(ctx)
+	if state == nil || state.Excluded() {
+		return rec
+	}
+	if !state.Decided() {
+		openAICacheExitSimStatsAddUndecided()
+		return rec
+	}
+	rawTotal, _, sim, _ := state.Snapshot()
+	if rawTotal != total {
+		logger.L().Warn("openai_cache_exit_sim.total_mismatch",
+			zap.Int64("account_id", account.ID),
+			zap.Int("rewrite_total", rawTotal), zap.Int("billing_total", total))
+	}
+	limit := max(total-max(result.Usage.CacheCreationInputTokens, 0), 0)
+	if sim > limit {
+		sim = limit / openAICacheSimGranularity * openAICacheSimGranularity
+		if sim < openAICacheSimMinPromptTokens {
+			sim = 0
+		}
+	}
+	rec.SimCached = sim
+	rec.Active = true
+	if reachable, _, ok := state.UserResult(); ok {
+		v := reachable
+		rec.Reachable = &v
+	}
+	return rec
+}
+
+// ---- statistics ----
+
+var openAICacheExitSimStats = struct {
+	mu          sync.Mutex
+	since       time.Time
+	plans       int64
+	decisions   int64
+	undecided   int64
+	gapKnown    int64
+	readFailed  int64
+	writeFailed int64
+	reasons     map[string]int64
+}{since: time.Now(), reasons: map[string]int64{}}
+
+func openAICacheExitSimStatsAddPlan() {
+	openAICacheExitSimStatsUpdate(func() { openAICacheExitSimStats.plans++ })
+}
+
+func openAICacheExitSimStatsAddUndecided() {
+	openAICacheExitSimStatsUpdate(func() { openAICacheExitSimStats.undecided++ })
+}
+
+func openAICacheExitSimStatsAddStoreFailure(read bool) {
+	openAICacheExitSimStatsUpdate(func() {
+		if read {
+			openAICacheExitSimStats.readFailed++
+		} else {
+			openAICacheExitSimStats.writeFailed++
+		}
+	})
+}
+
+func openAICacheExitSimStatsAddDecision(d openAICacheExitSimDecision) {
+	openAICacheExitSimStatsUpdate(func() {
+		openAICacheExitSimStats.decisions++
+		if d.GapKnown {
+			openAICacheExitSimStats.gapKnown++
+		}
+		openAICacheExitSimStats.reasons[d.Reason]++
+	})
+}
+
+func openAICacheExitSimStatsUpdate(add func()) {
+	st := &openAICacheExitSimStats
+	st.mu.Lock()
+	add()
+	if time.Since(st.since) < openAICacheExitSimStatsEvery {
+		st.mu.Unlock()
+		return
+	}
+	plans, decisions, undecided, gapKnown := st.plans, st.decisions, st.undecided, st.gapKnown
+	readFailed, writeFailed, reasons := st.readFailed, st.writeFailed, st.reasons
+	st.plans, st.decisions, st.undecided, st.gapKnown, st.readFailed, st.writeFailed = 0, 0, 0, 0, 0, 0
+	st.reasons = map[string]int64{}
+	st.since = time.Now()
+	st.mu.Unlock()
+	fields := []zap.Field{
+		zap.Int64("plans", plans), zap.Int64("decisions", decisions), zap.Int64("undecided_at_record", undecided),
+		zap.Int64("gap_known", gapKnown), zap.Int64("gap_unknown", decisions-gapKnown),
+		zap.Int64("store_read_failed", readFailed), zap.Int64("store_write_failed", writeFailed),
+	}
+	for _, reason := range []string{
+		OpenAICacheExitReasonHistory, OpenAICacheExitReasonHistoryUnknownGap, OpenAICacheExitReasonRedisFail,
+		OpenAICacheExitReasonPrevResponse, OpenAICacheExitReasonPrevResponseMissing, OpenAICacheExitReasonNoHistory,
+		OpenAICacheExitReasonBelowMin, OpenAICacheExitReasonCreationCap,
+	} {
+		fields = append(fields, zap.Int64("reason_"+reason, reasons[reason]))
+	}
+	logger.L().Info("openai_cache_exit_sim.stats", fields...)
+}

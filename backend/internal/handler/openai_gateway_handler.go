@@ -273,6 +273,10 @@ func usageRecordContext(parent context.Context, base context.Context) context.Co
 	if plan := service.OpenAICacheSimUserPlanFromContext(parent); plan != nil {
 		base = service.WithOpenAICacheSimUserPlan(base, plan)
 	}
+	// 出口缓存模拟的计划同样带过去（落库按它计费）。
+	if plan := service.OpenAIExitCacheSimPlanFromContext(parent); plan != nil {
+		base = service.WithOpenAIExitCacheSimPlan(base, plan)
+	}
 	// 带切号缓存平滑计划的意图路由决策同样带过去：落库据此判断这一笔是否参与平滑。
 	// 没有平滑计划时不带，落库路径与原来完全一致。
 	if decision := service.IntentRouteDecisionFromContext(parent); decision.CacheSmoothPlan() != nil {

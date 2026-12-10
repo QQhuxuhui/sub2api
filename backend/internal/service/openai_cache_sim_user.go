@@ -92,6 +92,10 @@ func (s *OpenAIGatewayService) PrepareOpenAICacheSimUser(c *gin.Context, apiKey 
 	if s == nil || c == nil || c.Request == nil || apiKey == nil || apiKey.UserID <= 0 {
 		return
 	}
+	// The exit simulation, when it covers the request, replaces this one.
+	if s.prepareOpenAIExitCacheSim(c, apiKey, body, entry) {
+		return
+	}
 	ctx := c.Request.Context()
 	mode := resolveOpenAICacheSimUserMode(ctx, s.openAICacheSimSettingRepo(), apiKey.UserID)
 	var plan *OpenAICacheSimUserPlan

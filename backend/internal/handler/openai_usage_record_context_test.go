@@ -20,3 +20,10 @@ func TestUsageRecordContext_CarriesOnlyCacheSmoothDecisions(t *testing.T) {
 	got = usageRecordContext(service.WithIntentRouteDecision(context.Background(), plain), context.Background())
 	require.Nil(t, service.IntentRouteDecisionFromContext(got))
 }
+
+func TestUsageRecordContext_CarriesExitCacheSimPlan(t *testing.T) {
+	plan := &service.OpenAIExitCacheSimPlan{APIKeyID: 10}
+	got := usageRecordContext(service.WithOpenAIExitCacheSimPlan(context.Background(), plan), context.Background())
+	require.Same(t, plan, service.OpenAIExitCacheSimPlanFromContext(got))
+	require.Nil(t, service.OpenAIExitCacheSimPlanFromContext(usageRecordContext(context.Background(), context.Background())))
+}

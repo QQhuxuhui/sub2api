@@ -9,6 +9,7 @@ import promptAudit from './promptAudit'
 import plugins from './plugins'
 import openaiCache from './openaiCache'
 import openaiCacheUser from './openaiCacheUser'
+import openaiCacheExit from './openaiCacheExit'
 import openaiFailover from './openaiFailover'
 
 export default {
@@ -23,5 +24,6 @@ export default {
   ...plugins,
   ...openaiCache,
   ...openaiCacheUser,
+  ...openaiCacheExit,
   ...openaiFailover,
 }

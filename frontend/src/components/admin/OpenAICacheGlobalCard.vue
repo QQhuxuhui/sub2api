@@ -38,6 +38,9 @@
         {{ t('admin.accounts.openai.cacheSimulationHalfLife') }}
         <input v-model.number="form.half_life_minutes" type="number" min="1" max="1440" step="1" class="input w-20" data-testid="openai-cache-global-half-life" />
       </label>
+      <span v-if="takenOver" class="badge badge-warning" data-testid="openai-cache-global-taken-over">
+        {{ t('admin.openaiCacheExit.takenOver') }}
+      </span>
       <button
         v-if="overrides > 0"
         type="button"
@@ -78,6 +81,7 @@ import { useAppStore } from '@/stores/app'
 import { openaiCacheAPI } from '@/api/admin/openaiCache'
 
 // 全局「按用户缓存模拟」：开启后对没有单独配置的用户生效（用户单独配置优先）。
+defineProps<{ takenOver?: boolean }>()
 const emit = defineEmits<{
   (e: 'saved'): void
   (e: 'show-overrides'): void

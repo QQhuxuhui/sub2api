@@ -80,6 +80,37 @@ func (s *State) Decide(rawTotal, rawCached int, decide func(rawTotal, rawCached 
 	return sim
 }
 
+// DecideExact 与 Decide 相同，但不把结果抬到 rawCached 以上（出口模拟只用模拟值，
+// 允许低于上游值）；结果仍限制在 [0, rawTotal]。
+func (s *State) DecideExact(rawTotal, rawCached int, decide func(rawTotal, rawCached int) int) int {
+	if s == nil {
+		return rawCached
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.excluded {
+		return rawCached
+	}
+	if s.decided {
+		return s.simCached
+	}
+	sim := rawCached
+	if decide != nil {
+		sim = decide(rawTotal, rawCached)
+	}
+	if sim < 0 {
+		sim = 0
+	}
+	if sim > rawTotal && rawTotal > 0 {
+		sim = rawTotal
+	}
+	s.decided = true
+	s.rawTotal = rawTotal
+	s.rawCached = rawCached
+	s.simCached = sim
+	return sim
+}
+
 // Decided 报告是否已做过决策。
 func (s *State) Decided() bool {
 	if s == nil {

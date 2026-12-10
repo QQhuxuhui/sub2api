@@ -46,7 +46,8 @@
       </div>
 
       <!-- 按用户缓存模拟：全局配置 + 账号/用户切换 -->
-      <OpenAICacheGlobalCard ref="globalCardRef" @saved="userPanelRef?.load()" @show-overrides="showOverrides" />
+      <OpenAICacheExitSimCard @loaded="exitSimEnabled = $event" />
+      <OpenAICacheGlobalCard ref="globalCardRef" :taken-over="exitSimEnabled" @saved="userPanelRef?.load()" @show-overrides="showOverrides" />
       <div class="flex gap-2" role="tablist" data-testid="openai-cache-view-tabs">
         <button
           v-for="tab in viewTabs"
@@ -272,6 +273,7 @@ import LoadingSpinner from '@/components/common/LoadingSpinner.vue'
 import AccountStatusIndicator from '@/components/account/AccountStatusIndicator.vue'
 import OpenAICacheSimModal from '@/components/admin/OpenAICacheSimModal.vue'
 import OpenAICacheGlobalCard from '@/components/admin/OpenAICacheGlobalCard.vue'
+import OpenAICacheExitSimCard from '@/components/admin/OpenAICacheExitSimCard.vue'
 import OpenAICacheUserPanel from '@/components/admin/OpenAICacheUserPanel.vue'
 import { useAppStore } from '@/stores/app'
 import { openaiCacheAPI } from '@/api/admin/openaiCache'
@@ -380,6 +382,8 @@ const selectedAccount = ref<OpenAICacheAccountRow | null>(null)
 const viewTabs = ['accounts', 'users'] as const
 const viewTab = ref<(typeof viewTabs)[number]>('accounts')
 const globalCardRef = ref<InstanceType<typeof OpenAICacheGlobalCard> | null>(null)
+// 出口缓存模拟开着时，按用户/账号模拟在 Responses 请求上不再生效。
+const exitSimEnabled = ref(false)
 const userPanelRef = ref<InstanceType<typeof OpenAICacheUserPanel> | null>(null)
 const showOverrides = async () => {
   viewTab.value = 'users'

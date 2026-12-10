@@ -114,12 +114,29 @@ type openAICacheSimRequest struct {
 	sseFrame         bool
 	sseEventType     string
 	bufferedTerminal string
+	// exit is the exit simulation plan (openai_cache_exit_sim.go); when set,
+	// it alone decides and the other simulations do not act.
+	exit *OpenAIExitCacheSimPlan
 }
 
 // openAICacheSimForRequest 在账号开了模拟且请求 context 带状态时返回模拟器，否则 nil。
 func openAICacheSimForRequest(c *gin.Context, account *Account) *openAICacheSimRequest {
 	if c == nil || c.Request == nil || account == nil {
 		return nil
+	}
+	if exit := OpenAIExitCacheSimPlanFromContext(c.Request.Context()); exit != nil && account.IsOpenAI() {
+		state := cachesim.FromContext(c.Request.Context())
+		if state == nil {
+			return nil
+		}
+		return &openAICacheSimRequest{
+			accountID: account.ID,
+			state:     state,
+			ctx:       c.Request.Context(),
+			exit:      exit,
+
+			bufferedTerminal: openAICacheSimBufferedTerminalFrom(c),
+		}
 	}
 	cfg := account.OpenAICacheSimulation()
 	smooth := IntentCacheSmoothPlanFromContext(c.Request.Context())
@@ -169,6 +186,9 @@ func openAICacheSimForRequest(c *gin.Context, account *Account) *openAICacheSimR
 func (r *openAICacheSimRequest) decide(rawTotal, rawCached, rawCreation int, responsesShape, zeroOK bool) int {
 	if r == nil {
 		return rawCached
+	}
+	if r.exit != nil {
+		return r.decideExit(rawTotal, rawCached, rawCreation)
 	}
 	if r.user != nil {
 		decided := false
@@ -275,7 +295,7 @@ func (r *openAICacheSimRequest) applyJSON(data []byte, anthropicShape bool) []by
 	}
 	// By-user requests decide only on a successful final usage
 	// (openai_cache_sim_zero_upstream.go).
-	success := r.user != nil && r.successTerminal(data)
+	success := (r.user != nil || r.exit != nil) && r.successTerminal(data)
 	if success && !r.state.Decided() && openAICacheSimFrameHasReadConflict(data) {
 		success = false
 	}
@@ -288,6 +308,9 @@ func (r *openAICacheSimRequest) applyJSON(data []byte, anthropicShape bool) []by
 		commit := final && !committed && (commitPrefix == "" || commitPrefix == prefix)
 		updated = r.applyUsageAtWith(updated, prefix, usage, anthropicShape, final, commit, success)
 		committed = committed || commit
+	}
+	if success {
+		r.commitExitFrom(updated)
 	}
 	return updated
 }
@@ -330,7 +353,7 @@ func (r *openAICacheSimRequest) applyUsageAtWith(data []byte, prefix string, usa
 	if anthropicShape {
 		input := usage.Get("input_tokens")
 		cacheRead := usage.Get("cache_read_input_tokens")
-		if !input.Exists() || (!cacheRead.Exists() && !fillMissing) {
+		if !input.Exists() || (!cacheRead.Exists() && !fillMissing) || r.exitUsageGate(success) {
 			return data
 		}
 		creation := int(usage.Get("cache_creation_input_tokens").Int())
@@ -375,8 +398,12 @@ func (r *openAICacheSimRequest) applyUsageAtWith(data []byte, prefix string, usa
 	// A by-user lift from zero may also fill in a missing cache-read field,
 	// on a successful final usage only.
 	zeroFill := success && r.user != nil && r.boostZero
+	// An exit decision always writes the field of a successful final usage,
+	// even 0 (openai_cache_exit_sim.go).
+	exitFill := success && r.exit != nil
+	missing := cachedField == ""
 	if cachedField == "" {
-		if !fillMissing && !zeroFill {
+		if !fillMissing && !zeroFill && !exitFill {
 			return data
 		}
 		// The cached count lives under the total's details object.
@@ -389,13 +416,13 @@ func (r *openAICacheSimRequest) applyUsageAtWith(data []byte, prefix string, usa
 	cached := int(usage.Get(cachedField).Int())
 	responsesShape := totalField == "input_tokens" && !usage.Get("prompt_tokens").Exists() && !usage.Get("cache_read_input_tokens").Exists()
 	sim, changed := cached, false
-	if hold, zeroOK := r.openAICacheSimUserUsageGate(usage, cached, success); !hold {
+	if hold, zeroOK := r.openAICacheSimUserUsageGate(usage, cached, success); !hold && !r.exitUsageGate(success) {
 		sim, changed = r.applyZero(total, cached, openAICacheCreationTokensFromUsage(usage), responsesShape, zeroOK)
 	}
 	if commit {
 		r.commitShown(total, sim)
 	}
-	if !changed {
+	if !changed && !(missing && exitFill && r.state.Decided() && !r.state.Excluded()) {
 		return data
 	}
 	return setInt(data, prefix+"."+cachedField, sim)
@@ -405,7 +432,7 @@ func (r *openAICacheSimRequest) applyUsageAtWith(data []byte, prefix string, usa
 // terminal reports the usage is a response's final one; only then may
 // smoothing decide on a usage without details (see applyJSON).
 func (r *openAICacheSimRequest) applyResponsesUsage(usage *apicompat.ResponsesUsage, terminal bool) *apicompat.ResponsesUsage {
-	if r == nil || usage == nil || (usage.InputTokensDetails == nil && (r.smooth == nil || !terminal)) {
+	if r == nil || usage == nil || r.exit != nil || (usage.InputTokensDetails == nil && (r.smooth == nil || !terminal)) {
 		return usage
 	}
 	cached := 0
@@ -433,7 +460,7 @@ func (r *openAICacheSimRequest) applyResponsesUsage(usage *apicompat.ResponsesUs
 // A Chat usage only ever comes final (the complete body or the stream's last
 // chunk), so smoothing may decide on one without details.
 func (r *openAICacheSimRequest) applyChatUsage(usage *apicompat.ChatUsage) *apicompat.ChatUsage {
-	if r == nil || usage == nil || (usage.PromptTokensDetails == nil && r.smooth == nil) {
+	if r == nil || usage == nil || r.exit != nil || (usage.PromptTokensDetails == nil && r.smooth == nil) {
 		return usage
 	}
 	cached, creation := 0, 0
@@ -542,6 +569,9 @@ func containsFold(s, sub string) bool {
 // also count what the account simulation recorded for them.
 func (s *OpenAIGatewayService) resolveOpenAICacheSimForRecord(ctx context.Context, account *Account, apiKey *APIKey, result *OpenAIForwardResult, inboundEndpoint string) openAICacheSimRecord {
 	if account != nil && result != nil && account.IsOpenAI() {
+		if exit := OpenAIExitCacheSimPlanFromContext(ctx); exit != nil {
+			return s.resolveOpenAIExitCacheSimForRecord(ctx, exit, account, result, inboundEndpoint)
+		}
 		if plan := OpenAICacheSimUserPlanFromContext(ctx); plan != nil {
 			return s.resolveOpenAICacheSimUserForRecord(ctx, plan, account, result, inboundEndpoint)
 		}

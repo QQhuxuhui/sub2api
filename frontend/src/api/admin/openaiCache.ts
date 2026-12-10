@@ -209,6 +209,31 @@ export async function updateGlobalSimulation(payload: OpenAICacheSimUpdateReques
   return data
 }
 
+export interface OpenAICacheExitSimGap {
+  /** 间隔上限（秒），0 = 以上全部（末行） */
+  max_seconds: number
+  ratio: number
+}
+
+/** 出口缓存模拟配置 */
+export interface OpenAICacheExitSimConfig {
+  enabled: boolean
+  /** 空 = 所有 OpenAI 分组 */
+  group_ids: number[]
+  gap_ratios: OpenAICacheExitSimGap[]
+  unknown_ratio: number
+}
+
+export async function getExitSimulation(): Promise<{ config: OpenAICacheExitSimConfig }> {
+  const { data } = await apiClient.get<{ config: OpenAICacheExitSimConfig }>('/admin/openai-cache/exit-sim')
+  return data
+}
+
+export async function updateExitSimulation(payload: OpenAICacheExitSimConfig): Promise<{ config: OpenAICacheExitSimConfig }> {
+  const { data } = await apiClient.put<{ config: OpenAICacheExitSimConfig }>('/admin/openai-cache/exit-sim', payload)
+  return data
+}
+
 /** inherit=true 删除该用户的单独配置（回到继承全局 / 账号）。 */
 export async function updateUserSimulation(
   userId: number,
@@ -229,6 +254,8 @@ export const openaiCacheAPI = {
   listUserTrend,
   getGlobalSimulation,
   updateGlobalSimulation,
-  updateUserSimulation
+  updateUserSimulation,
+  getExitSimulation,
+  updateExitSimulation
 }
 export default openaiCacheAPI

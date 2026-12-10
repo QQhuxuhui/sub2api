@@ -366,6 +366,8 @@ func registerDashboardRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		openAICache.PUT("/users/:id/simulation", h.Admin.OpenAICache.UpdateUserSimulation)
 		openAICache.GET("/global", h.Admin.OpenAICache.GetGlobalSimulation)
 		openAICache.PUT("/global", h.Admin.OpenAICache.UpdateGlobalSimulation)
+		openAICache.GET("/exit-sim", h.Admin.OpenAICache.GetExitSimulation)
+		openAICache.PUT("/exit-sim", h.Admin.OpenAICache.UpdateExitSimulation)
 	}
 
 	// OpenAI 换号规则表、分组开关与「不支持加密参数」账号标记。

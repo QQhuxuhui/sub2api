@@ -154,6 +154,11 @@ func ProvideOpenAIGatewayHandler(
 	gatewayService.SetPluginManager(pluginManager)
 	gatewayService.SetOpenAICacheSimWindowStore(cacheSimStore)
 	service.SetOpenAICacheSimUserStore(cacheSimUserStore)
+	if p, ok := cacheSimUserStore.(interface {
+		ExitStore() service.OpenAICacheExitSimStore
+	}); ok {
+		service.SetOpenAICacheExitSimStore(p.ExitStore())
+	}
 	h := NewOpenAIGatewayHandler(gatewayService, concurrencyService, billingCacheService, apiKeyService,
 		usageRecordWorkerPool, errorPassthroughService, contentModerationService, opsService, cfg)
 	h.compositeResolver = compositeResolver
