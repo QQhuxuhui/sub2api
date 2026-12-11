@@ -106,7 +106,10 @@ func currentOpenAICacheExitSimStore() OpenAICacheExitSimStore {
 // OpenAIExitCacheSimPlan is a request's exit simulation plan (request
 // context; copied to the usage recording task).
 type OpenAIExitCacheSimPlan struct {
-	APIKeyID     int64
+	APIKeyID int64
+	// UserID / GroupID select the group strength and exceptions.
+	UserID       int64
+	GroupID      int64
 	Config       OpenAICacheExitSimConfig
 	HistoryRatio float64
 	// StaticRatio is the static prefix share of the request body.
@@ -191,8 +194,14 @@ func (s *OpenAIGatewayService) prepareOpenAIExitCacheSim(c *gin.Context, apiKey 
 	if openAICacheExitSimLegacyMessagesOnly(body) {
 		prevID = ""
 	}
+	groupID := int64(0)
+	if apiKey.GroupID != nil {
+		groupID = *apiKey.GroupID
+	}
 	plan := &OpenAIExitCacheSimPlan{
 		APIKeyID:           apiKey.ID,
+		UserID:             apiKey.UserID,
+		GroupID:            groupID,
 		Config:             cfg,
 		HistoryRatio:       ratio,
 		StaticRatio:        openAICacheExitSimStaticRatio(s.cfg, body),
@@ -281,6 +290,11 @@ type openAICacheExitSimDecision struct {
 // input including cache reads, cache writes). It does not look at the
 // upstream's cache reads.
 func (p *OpenAIExitCacheSimPlan) decide(total, creation int) openAICacheExitSimDecision {
+	return p.decideFor(total, creation, 0)
+}
+
+// decideFor is decide for the serving account (its exception applies).
+func (p *OpenAIExitCacheSimPlan) decideFor(total, creation int, accountID int64) openAICacheExitSimDecision {
 	d := openAICacheExitSimDecision{}
 	if p == nil || total <= 0 {
 		return d
@@ -327,7 +341,10 @@ func (p *OpenAIExitCacheSimPlan) decide(total, creation int) openAICacheExitSimD
 			d.Reason = OpenAICacheExitReasonHistoryUnknownGap
 		}
 	}
-	pct := p.Config.ratioFor(gap, d.GapKnown)
+	pct, off := p.Config.ratioForTarget(gap, d.GapKnown, openAICacheExitSimTarget{GroupID: p.GroupID, UserID: p.UserID, AccountID: accountID})
+	if off {
+		d.Reason = OpenAICacheExitReasonOverrideOff
+	}
 	want := math.Floor(float64(d.Reachable) * pct / 100)
 	limit := float64(max(total-max(creation, 0), 0))
 	if want > limit {
@@ -406,7 +423,7 @@ func (r *openAICacheSimRequest) decideExit(rawTotal, rawCached, rawCreation int)
 	decided := false
 	sim := r.state.DecideExact(rawTotal, rawCached, func(total, cached int) int {
 		decided = true
-		d = r.exit.decide(total, rawCreation)
+		d = r.exit.decideFor(total, rawCreation, r.accountID)
 		if cached > d.Sim {
 			// Never below what the serving account really read.
 			d.Sim = cached

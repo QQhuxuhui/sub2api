@@ -27,6 +27,21 @@ func (h *OpenAICacheHandler) UpdateExitSimulation(c *gin.Context) {
 		response.BadRequest(c, "Invalid request: "+err.Error())
 		return
 	}
+	// A client that does not send the operator fields (groups, overrides)
+	// keeps the stored ones.
+	if req.Groups == nil || req.Overrides == nil {
+		current, err := h.settingService.GetOpenAICacheExitSim(c.Request.Context())
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		if req.Groups == nil {
+			req.Groups = current.Groups
+		}
+		if req.Overrides == nil {
+			req.Overrides = current.Overrides
+		}
+	}
 	if err := req.Validate(); err != nil {
 		response.BadRequest(c, err.Error())
 		return

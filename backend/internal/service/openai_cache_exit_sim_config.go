@@ -46,6 +46,12 @@ type OpenAICacheExitSimConfig struct {
 	GroupIDs     []int64                 `json:"group_ids"`
 	GapRatios    []OpenAICacheExitSimGap `json:"gap_ratios"`
 	UnknownRatio float64                 `json:"unknown_ratio"`
+	// Groups: per-group strength (openai_cache_exit_sim_levels.go).
+	Groups []OpenAICacheExitSimGroup `json:"groups"`
+	// Overrides: per-user / per-account exceptions.
+	Overrides []OpenAICacheExitSimOverride `json:"overrides"`
+
+	overrideIndex map[openAICacheExitSimOverrideKey]string
 }
 
 // DefaultOpenAICacheExitSimConfig is off, with the gap table measured on
@@ -65,6 +71,8 @@ func DefaultOpenAICacheExitSimConfig() OpenAICacheExitSimConfig {
 			{MaxSeconds: 0, Ratio: 37.5},
 		},
 		UnknownRatio: openAICacheExitSimDefaultRatio,
+		Groups:       []OpenAICacheExitSimGroup{},
+		Overrides:    []OpenAICacheExitSimOverride{},
 	}
 }
 
@@ -82,31 +90,13 @@ func (c OpenAICacheExitSimConfig) Validate() error {
 			return fmt.Errorf("group_ids: invalid group id %d", id)
 		}
 	}
-	n := len(c.GapRatios)
-	if n < 1 || n > openAICacheExitSimMaxGaps {
-		return fmt.Errorf("gap_ratios: 1 to %d rows", openAICacheExitSimMaxGaps)
-	}
-	prev := 0
-	for i, g := range c.GapRatios {
-		if !openAICacheExitSimValidRatio(g.Ratio) {
-			return fmt.Errorf("gap_ratios[%d].ratio: must be within 0..100", i)
-		}
-		last := i == n-1
-		if last {
-			if g.MaxSeconds != 0 {
-				return fmt.Errorf("gap_ratios[%d].max_seconds: the last row must be 0 (every longer gap)", i)
-			}
-			continue
-		}
-		if g.MaxSeconds <= prev {
-			return fmt.Errorf("gap_ratios[%d].max_seconds: must be positive and strictly increasing", i)
-		}
-		prev = g.MaxSeconds
+	if err := validateOpenAICacheExitSimGapTable("gap_ratios", c.GapRatios); err != nil {
+		return err
 	}
 	if !openAICacheExitSimValidRatio(c.UnknownRatio) {
 		return errors.New("unknown_ratio: must be within 0..100")
 	}
-	return nil
+	return c.validateLevels()
 }
 
 // normalized returns a copy with group ids sorted and de-duplicated.
@@ -124,6 +114,7 @@ func (c OpenAICacheExitSimConfig) normalized() OpenAICacheExitSimConfig {
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	out.GroupIDs = ids
 	out.GapRatios = append([]OpenAICacheExitSimGap(nil), c.GapRatios...)
+	out.indexLevels()
 	return out
 }
 
@@ -168,6 +159,8 @@ type openAICacheExitSimStored struct {
 	GroupIDs     []int64                 `json:"group_ids"`
 	GapRatios    []OpenAICacheExitSimGap `json:"gap_ratios"`
 	UnknownRatio *float64                `json:"unknown_ratio"`
+	Groups       []OpenAICacheExitSimGroup    `json:"groups"`
+	Overrides    []OpenAICacheExitSimOverride `json:"overrides"`
 }
 
 // ParseOpenAICacheExitSimConfig parses a stored or submitted value. Empty →
@@ -194,6 +187,12 @@ func ParseOpenAICacheExitSimConfig(raw string) (OpenAICacheExitSimConfig, error)
 	}
 	if stored.UnknownRatio != nil {
 		cfg.UnknownRatio = *stored.UnknownRatio
+	}
+	if stored.Groups != nil {
+		cfg.Groups = stored.Groups
+	}
+	if stored.Overrides != nil {
+		cfg.Overrides = stored.Overrides
 	}
 	if err := cfg.Validate(); err != nil {
 		return DefaultOpenAICacheExitSimConfig(), err
