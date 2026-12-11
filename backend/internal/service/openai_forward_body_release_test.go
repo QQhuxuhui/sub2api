@@ -181,6 +181,58 @@ func (b *blockingUpstreamBody) Read(p []byte) (int, error) {
 
 func (b *blockingUpstreamBody) Close() error { return nil }
 
+func TestUpstreamBodyGroupReplayInProgressDefersRelease(t *testing.T) {
+	var g openAIUpstreamBodyGroup
+	req := newUpstreamBodyTestRequest(t, "payload")
+	original := req.GetBody
+	entered, unblock := make(chan struct{}), make(chan struct{})
+	req.GetBody = func() (io.ReadCloser, error) {
+		close(entered)
+		<-unblock
+		return original()
+	}
+	g.install(req)
+	_, err := io.ReadAll(req.Body)
+	require.NoError(t, err)
+
+	type replayResult struct {
+		body io.ReadCloser
+		err  error
+	}
+	replayed := make(chan replayResult, 1)
+	go func() {
+		body, err := req.GetBody()
+		replayed <- replayResult{body, err}
+	}()
+	<-entered
+	release, n := upstreamBodyReleaseCounter()
+	force := g.releaseWhenIdle(release)
+	require.Zero(t, n.Load(), "a replay being created already holds the rewritten body")
+	close(unblock)
+	result := <-replayed
+	require.NoError(t, result.err)
+	require.Zero(t, n.Load())
+	got, err := io.ReadAll(result.body)
+	require.NoError(t, err)
+	require.Equal(t, "payload", string(got))
+	require.EqualValues(t, 1, n.Load())
+	force()
+	require.EqualValues(t, 1, n.Load())
+
+	t.Run("a failed replay gives its claim back", func(t *testing.T) {
+		var g openAIUpstreamBodyGroup
+		req := newUpstreamBodyTestRequest(t, "payload")
+		req.GetBody = func() (io.ReadCloser, error) { return nil, io.ErrUnexpectedEOF }
+		g.install(req)
+		require.NoError(t, req.Body.Close())
+		release, n := upstreamBodyReleaseCounter()
+		_, err := req.GetBody()
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		g.releaseWhenIdle(release)
+		require.EqualValues(t, 1, n.Load())
+	})
+}
+
 func TestUpstreamBodyGroupReplayWithinOneAttempt(t *testing.T) {
 	var g openAIUpstreamBodyGroup
 	req := newUpstreamBodyTestRequest(t, "payload")
@@ -348,7 +400,9 @@ type bodyReleaseUpstream struct {
 	sent       []byte
 	respWriter *io.PipeWriter
 	ready      chan struct{} // Do 写完上面的字段后关闭
-	extraEntry int64         // 入口额外保留的字节（预读 + 转义规范化的第二份）
+	stream     bool          // 流式请求，上游回 SSE
+	// lenientIngress 让入口真实走一遍"预读 + 控制字符转义规范化"，两份缓冲同时入账。
+	lenientIngress bool
 }
 
 func (u *bodyReleaseUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
@@ -369,7 +423,7 @@ func (u *bodyReleaseUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*
 	}
 	return &http.Response{
 		StatusCode: status,
-		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Header:     http.Header{"Content-Type": []string{map[bool]string{false: "application/json", true: "text/event-stream"}[u.stream]}},
 		Body:       reader,
 		Request:    req,
 	}, nil
@@ -399,6 +453,9 @@ func startBodyReleaseForward(t *testing.T, path string, upstream *bodyReleaseUps
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	body := []byte(`{"model":"gpt-5","stream":false,"reasoning":{"effort":"minimal"},"max_tokens":1024,"input":[{"type":"message","content":"hi"}]}`)
+	if upstream.stream {
+		body = bytes.Replace(body, []byte(`"stream":false`), []byte(`"stream":true`), 1)
+	}
 	run := &bodyReleaseForwardRun{upstream: upstream, budget: httputil.NewBodyMemoryBudget(budgetLimit), done: make(chan error, 1)}
 	upstream.budget = run.budget
 	upstream.ready = make(chan struct{})
@@ -407,8 +464,22 @@ func startBodyReleaseForward(t *testing.T, path string, upstream *bodyReleaseUps
 		var release func()
 		ctx, release = httputil.WithRequestBodyMemoryBudget(ctx, run.budget)
 		t.Cleanup(release)
-		require.NoError(t, httputil.ReserveRequestBodyMemory(ctx, int64(len(body))+upstream.extraEntry))
-		run.entry = run.budget.Snapshot().Used
+		if upstream.lenientIngress {
+			// 字符串里带原始制表符：中间件先预读一份，handler 的宽容读取再转义出第二份。
+			raw := bytes.Replace(body, []byte(`"content":"hi"`), []byte("\"content\":\"hi\tthere\""), 1)
+			ingress := httptest.NewRequest(http.MethodPost, "/openai/v1/responses", bytes.NewReader(raw)).WithContext(ctx)
+			preread, err := httputil.ReadRequestBodyWithPrealloc(ingress)
+			require.NoError(t, err)
+			ingress.Body = httputil.NewPrereadBody(preread)
+			body, err = httputil.ReadLenientJSONRequestBodyWithPrealloc(ingress, 0)
+			require.NoError(t, err)
+			require.Greater(t, len(body), len(preread), "normalization must have produced a second buffer")
+			run.entry = run.budget.Snapshot().Used
+			require.GreaterOrEqual(t, run.entry, int64(len(preread)+len(body)), "ingress holds both buffers")
+		} else {
+			require.NoError(t, httputil.ReserveRequestBodyMemory(ctx, int64(len(body))))
+			run.entry = run.budget.Snapshot().Used
+		}
 	}
 	cfg := &config.Config{}
 	cfg.Security.URLAllowlist.Enabled = false
@@ -438,7 +509,11 @@ func (r *bodyReleaseForwardRun) used() int64 { return r.budget.Snapshot().Used }
 func (r *bodyReleaseForwardRun) finish(t *testing.T) error {
 	t.Helper()
 	if r.upstream.respWriter != nil {
-		_, _ = r.upstream.respWriter.Write([]byte(`{"usage":{"input_tokens":1,"output_tokens":2}}`))
+		payload := `{"usage":{"input_tokens":1,"output_tokens":2}}`
+		if r.upstream.stream {
+			payload = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\n\n"
+		}
+		_, _ = r.upstream.respWriter.Write([]byte(payload))
 		_ = r.upstream.respWriter.Close()
 	}
 	select {
@@ -477,15 +552,36 @@ func TestPatchedBodyReleasedOnceUpstreamAccepts(t *testing.T) {
 	require.Zero(t, run.budget.Snapshot().PatchUsed)
 }
 
-func TestPatchedBodyReleaseReturnsToWhateverIngressHeld(t *testing.T) {
+func TestPatchedBodyReleasedDuringStreamingResponse(t *testing.T) {
 	setOpenAIPatchedBodyEarlyReleaseForTest(t, true)
-	// 预读后又做了转义规范化的请求，入口同时保留两份；释放改写体后回到这两份的合计。
-	upstream := &bodyReleaseUpstream{readBody: true, extraEntry: 4096}
-	run := startBodyReleaseForward(t, "/openai/v1/responses", upstream, 1<<20, true)
-	require.Equal(t, run.entry+int64(len(upstream.sent)), upstream.usedInDo)
-	require.Eventually(t, func() bool { return run.used() == run.entry }, 2*time.Second, time.Millisecond)
-	require.NoError(t, run.finish(t))
-	require.Equal(t, run.entry, run.used())
+	for _, tt := range []struct {
+		name    string
+		lenient bool
+	}{
+		{name: "plain JSON keeps one ingress buffer"},
+		// 预读后又做了转义规范化的请求，入口同时保留两份；释放改写体后回到这两份的合计。
+		{name: "preread plus control-byte normalization keeps two", lenient: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream := &bodyReleaseUpstream{readBody: true, stream: true, lenientIngress: tt.lenient}
+			run := startBodyReleaseForward(t, "/openai/v1/responses", upstream, 1<<20, true)
+			require.Equal(t, run.entry+int64(len(upstream.sent)), upstream.usedInDo)
+			// SSE 已开始、尚未结束：整个流式期间只剩入口占用。
+			_, err := upstream.respWriter.Write([]byte("data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\"}}\n\n"))
+			require.NoError(t, err)
+			require.Eventually(t, func() bool { return run.used() == run.entry }, 2*time.Second, time.Millisecond)
+			time.Sleep(20 * time.Millisecond)
+			require.Equal(t, run.entry, run.used())
+			require.Zero(t, run.budget.Snapshot().PatchUsed)
+			select {
+			case err := <-run.done:
+				t.Fatalf("Forward returned before the stream ended: %v", err)
+			default:
+			}
+			require.NoError(t, run.finish(t))
+			require.Equal(t, run.entry, run.used())
+		})
+	}
 }
 
 func TestPatchedBodyKeptWhileUploadUnfinished(t *testing.T) {

@@ -78,25 +78,42 @@ func (g *openAIUpstreamBodyGroup) install(req *http.Request) {
 }
 
 func (c *openAIUpstreamBodyCell) getBody() (io.ReadCloser, error) {
-	c.group.mu.Lock()
+	g := c.group
+	g.mu.Lock()
 	factory := c.factory
-	cleared := c.cleared
-	c.group.mu.Unlock()
-	if cleared || factory == nil {
+	if c.cleared || factory == nil {
+		g.mu.Unlock()
 		return nil, errOpenAIUpstreamBodyReleased
 	}
+	// 先登记再创建：工厂运行期间这份报文已经有了新的使用者，不能被判为空闲。
+	c.busy++
+	g.mu.Unlock()
+
 	inner, err := factory()
+
+	g.mu.Lock()
 	if err != nil {
+		c.busy--
+		run := g.takeIdleReleaseLocked()
+		g.mu.Unlock()
+		if run != nil {
+			run()
+		}
 		return nil, err
 	}
-	c.group.mu.Lock()
-	reader := c.newReaderLocked(inner)
-	c.group.mu.Unlock()
+	reader := c.wrapLocked(inner)
+	g.mu.Unlock()
 	return reader, nil
 }
 
+// newReaderLocked 包装一个新 reader 并把它计入 busy。
 func (c *openAIUpstreamBodyCell) newReaderLocked(inner io.ReadCloser) io.ReadCloser {
 	c.busy++
+	return c.wrapLocked(inner)
+}
+
+// wrapLocked 包装一个 reader；调用方已经为它计过 busy。
+func (c *openAIUpstreamBodyCell) wrapLocked(inner io.ReadCloser) io.ReadCloser {
 	reader := &openAIUpstreamBodyReader{cell: c, inner: inner}
 	if _, ok := inner.(io.WriterTo); ok {
 		return &openAIUpstreamBodyWriterToReader{openAIUpstreamBodyReader: reader}
