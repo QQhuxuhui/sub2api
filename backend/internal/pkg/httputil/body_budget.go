@@ -17,6 +17,7 @@ type BodyMemoryBudget struct {
 	mu    sync.Mutex
 	limit int64
 	used  int64
+	stats bodyMemoryBudgetStats
 }
 
 func NewBodyMemoryBudget(limit int64) *BodyMemoryBudget {
@@ -28,6 +29,7 @@ type bodyMemoryReservation struct {
 	budget *BodyMemoryBudget
 	bytes  int64
 	closed bool
+	patch  bool
 }
 
 type bodyMemoryReservationKey struct{}
@@ -57,7 +59,7 @@ func WithRequestBodyMemoryScope(ctx context.Context) (context.Context, func()) {
 	parent.mu.Lock()
 	closed := parent.closed
 	parent.mu.Unlock()
-	r := &bodyMemoryReservation{budget: parent.budget, closed: closed}
+	r := &bodyMemoryReservation{budget: parent.budget, closed: closed, patch: true}
 	return context.WithValue(ctx, bodyMemoryReservationKey{}, r), r.release
 }
 
@@ -75,6 +77,7 @@ func DetachRequestBodyMemory(ctx context.Context, n int64) (context.Context, fun
 	}
 	detached, release := WithRequestBodyMemoryScope(ctx)
 	r, _ := detached.Value(bodyMemoryReservationKey{}).(*bodyMemoryReservation)
+	r.patch = false
 	parent.mu.Lock()
 	moved := int64(0)
 	if !parent.closed && !r.closed {
@@ -114,6 +117,7 @@ func (r *bodyMemoryReservation) release() {
 	r.closed = true
 	r.budget.mu.Lock()
 	r.budget.used -= r.bytes
+	r.budget.noteReleased(r.patch, r.bytes)
 	r.budget.mu.Unlock()
 	r.bytes = 0
 }
@@ -150,9 +154,11 @@ func reserveBodyMemory(ctx context.Context, n int64) error {
 	r.budget.mu.Lock()
 	defer r.budget.mu.Unlock()
 	if n > r.budget.limit-r.budget.used {
+		r.budget.noteRejected(r.patch)
 		return ErrRequestBodyMemoryBudget
 	}
 	r.budget.used += n
+	r.budget.noteReserved(r.patch, n)
 	r.bytes += n
 	return nil
 }
@@ -180,6 +186,7 @@ func releaseRequestBodyMemory(ctx context.Context, n int64) {
 	n = min(n, r.bytes)
 	r.budget.mu.Lock()
 	r.budget.used -= n
+	r.budget.noteReleased(r.patch, n)
 	r.budget.mu.Unlock()
 	r.bytes -= n
 }

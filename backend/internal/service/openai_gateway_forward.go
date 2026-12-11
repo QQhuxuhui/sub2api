@@ -299,6 +299,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	// across failover attempts until the handler returns.
 	releasePatchedBodyMemory := func() {}
 	defer func() { releasePatchedBodyMemory() }()
+	// 上游接受后提前释放改写副本，见 openai_forward_body_release.go。
+	var upstreamBodies openAIUpstreamBodyGroup
+	patchedBodyBudgeted := false
+	defer upstreamBodies.retire()
 	flushPatches := func() error {
 		if !requestView.HasPatches() {
 			return nil
@@ -308,6 +312,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		if patchErr == nil {
 			releasePatchedBodyMemory()
 			releasePatchedBodyMemory = releasePatch
+			patchedBodyBudgeted = httputil.RequestBodyMemoryBudgeted(patchCtx)
 			body = patchedBody
 			requestView = newOpenAIRequestView(body)
 			reqBody = nil
@@ -1081,6 +1086,11 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 			}
 			return nil, err
 		}
+		earlyBodyRelease := patchedBodyBudgeted && openAIPatchedBodyEarlyReleaseEnabled() &&
+			!isCompactRequest && !isExplicitOpenAICompactContext(c)
+		if earlyBodyRelease {
+			upstreamBodies.install(upstreamReq)
+		}
 		// 修改都已写回 body，等上游首字期间不必再保活完整 input/tools map。恢复路径用
 		// ensureReqBody 重新解码，所以 requestView 必须跟上最新的 body。
 		if reqBody != nil && !requestView.HasPatches() {
@@ -1262,6 +1272,12 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		serviceTier := extractOpenAIServiceTierFromBody(body)
 		// 上游接受后只保留计费需要的标量，避免响应处理期间继续保活完整 input/tools map。
 		reqBody = nil
+		if earlyBodyRelease && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			// 非 compact 请求在上游接受后不再读改写体：换号重放用 handler 的入口原文。
+			releasePatchedBodyMemory = upstreamBodies.releaseWhenIdle(releasePatchedBodyMemory)
+			body, lineageEntryBody = nil, nil
+			requestView = openAIRequestView{}
+		}
 
 		// Handle normal response
 		var usage *OpenAIUsage
