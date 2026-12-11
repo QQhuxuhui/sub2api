@@ -10,6 +10,7 @@ import plugins from './plugins'
 import openaiCache from './openaiCache'
 import openaiCacheUser from './openaiCacheUser'
 import openaiCacheExit from './openaiCacheExit'
+import openaiCacheOps from './openaiCacheOps'
 import openaiFailover from './openaiFailover'
 
 export default {
@@ -25,5 +26,6 @@ export default {
   ...openaiCache,
   ...openaiCacheUser,
   ...openaiCacheExit,
+  ...openaiCacheOps,
   ...openaiFailover,
 }

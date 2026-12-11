@@ -1,6 +1,21 @@
 <template>
   <AppLayout>
     <div class="space-y-6">
+      <!-- 运营设置：按分组强度 + 单独设置 -->
+      <OpenAICacheOpsPanel ref="opsPanelRef" @saved="onOpsSaved" />
+      <!-- 高级：账号级 / 按用户 / 旧版出口模拟（默认收起） -->
+      <button
+        type="button"
+        class="card flex w-full items-center gap-2 px-4 py-3 text-left"
+        data-testid="openai-cache-advanced-toggle"
+        :aria-expanded="advancedOpen"
+        @click="toggleAdvanced"
+      >
+        <svg class="h-4 w-4 text-gray-500 transition-transform" :class="advancedOpen && 'rotate-90'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><polyline points="9 6 15 12 9 18" /></svg>
+        <span class="text-sm font-semibold text-gray-900 dark:text-white">{{ t('admin.openaiCacheOps.advanced') }}</span>
+        <span class="text-xs text-gray-400">{{ t('admin.openaiCacheOps.advancedHint') }}</span>
+      </button>
+      <template v-if="advancedOpen">
       <!-- 范围与阈值 -->
       <div class="card p-4">
         <div class="flex flex-wrap items-center gap-4">
@@ -46,7 +61,7 @@
       </div>
 
       <!-- 按用户缓存模拟：全局配置 + 账号/用户切换 -->
-      <OpenAICacheExitSimCard @loaded="exitSimEnabled = $event" />
+      <OpenAICacheExitSimCard ref="exitCardRef" @loaded="onExitLoaded" />
       <OpenAICacheGlobalCard ref="globalCardRef" :taken-over="exitSimEnabled" @saved="userPanelRef?.load()" @show-overrides="showOverrides" />
       <div class="flex gap-2" role="tablist" data-testid="openai-cache-view-tabs">
         <button
@@ -246,13 +261,14 @@
         </div>
       </div>
       </template>
+      </template>
     </div>
     <OpenAICacheSimModal :show="simModalOpen" :account="simModalAccount" @close="simModalOpen = false" @saved="onSimSaved" />
   </AppLayout>
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
   Chart as ChartJS,
@@ -275,6 +291,7 @@ import OpenAICacheSimModal from '@/components/admin/OpenAICacheSimModal.vue'
 import OpenAICacheGlobalCard from '@/components/admin/OpenAICacheGlobalCard.vue'
 import OpenAICacheExitSimCard from '@/components/admin/OpenAICacheExitSimCard.vue'
 import OpenAICacheUserPanel from '@/components/admin/OpenAICacheUserPanel.vue'
+import OpenAICacheOpsPanel from '@/components/admin/OpenAICacheOpsPanel.vue'
 import { useAppStore } from '@/stores/app'
 import { openaiCacheAPI } from '@/api/admin/openaiCache'
 import type {
@@ -520,5 +537,28 @@ const onSimSaved = (accountId: number, config: OpenAICacheSimConfigView) => {
   void loadAccounts()
 }
 
-onMounted(reload)
+// 高级区默认收起，首次展开时才加载账号统计（大表查询）。
+const advancedOpen = ref(false)
+const advancedLoaded = ref(false)
+const opsPanelRef = ref<InstanceType<typeof OpenAICacheOpsPanel> | null>(null)
+const toggleAdvanced = () => {
+  advancedOpen.value = !advancedOpen.value
+  if (advancedOpen.value && !advancedLoaded.value) {
+    advancedLoaded.value = true
+    reload()
+  }
+}
+// 两处都写出口模拟配置：一处保存后另一处重新读取，避免用旧表单覆盖。
+const exitCardRef = ref<InstanceType<typeof OpenAICacheExitSimCard> | null>(null)
+let exitLoadedOnce = false
+const onExitLoaded = (enabled: boolean) => {
+  exitSimEnabled.value = enabled
+  if (exitLoadedOnce) opsPanelRef.value?.load()
+  exitLoadedOnce = true
+}
+const onOpsSaved = () => {
+  if (!advancedOpen.value) return
+  globalCardRef.value?.load()
+  exitCardRef.value?.load()
+}
 </script>

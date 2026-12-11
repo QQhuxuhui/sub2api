@@ -222,6 +222,90 @@ export interface OpenAICacheExitSimConfig {
   group_ids: number[]
   gap_ratios: OpenAICacheExitSimGap[]
   unknown_ratio: number
+  /** 按分组强度（不传 = 保留已存的） */
+  groups?: OpenAICacheExitSimGroup[]
+  /** 用户 / 账号单独设置（不传 = 保留已存的） */
+  overrides?: OpenAICacheExitSimOverride[]
+}
+
+export interface OpenAICacheExitSimGroup {
+  group_id: number
+  /** 0~100，50 = 标准 */
+  level: number
+  /** 该组自己的间隔表；空 = 用全局表 */
+  gap_ratios?: OpenAICacheExitSimGap[]
+}
+
+export type OpenAICacheExitOverrideKind = 'user' | 'account'
+export type OpenAICacheExitOverrideMode = 'lower' | 'higher' | 'off'
+
+export interface OpenAICacheExitSimOverride {
+  kind: OpenAICacheExitOverrideKind
+  id: number
+  mode: OpenAICacheExitOverrideMode
+}
+
+export interface OpenAICacheOpsGroup {
+  group_id: number
+  name: string
+  enabled: boolean
+  level: number
+  custom_gap_ratios: OpenAICacheExitSimGap[]
+  requests: number
+  rate: number | null
+  raw_rate: number | null
+  revenue: number
+  zero_big_pct: number | null
+  /** 每小时命中率，旧→新；null = 该小时无流量 */
+  spark: (number | null)[]
+}
+
+export interface OpenAICacheOpsOverview {
+  hours: number
+  groups: OpenAICacheOpsGroup[]
+  overrides: (OpenAICacheExitSimOverride & { name: string })[]
+  config: OpenAICacheExitSimConfig
+}
+
+export interface OpenAICacheOpsDraft {
+  group_id: number
+  enabled: boolean
+  level: number
+  gap_ratios?: OpenAICacheExitSimGap[]
+  hours?: number
+}
+
+export interface OpenAICacheOpsEstimate {
+  curve: OpenAICacheExitSimGap[]
+  unknown_ratio: number
+  rate: number | null
+  est_rate: number | null
+  revenue: number
+  est_revenue: number | null
+  basis: 'scaled' | 'reach' | 'off' | 'none'
+}
+
+export interface OpenAICacheOpsHealth {
+  pairs: number
+  cliff: number
+  drop: number
+}
+
+export async function getOpsOverview(hours: number): Promise<OpenAICacheOpsOverview> {
+  const { data } = await apiClient.get<OpenAICacheOpsOverview>('/admin/openai-cache/ops', { params: { hours } })
+  return data
+}
+
+export async function estimateOps(draft: OpenAICacheOpsDraft): Promise<OpenAICacheOpsEstimate> {
+  const { data } = await apiClient.post<OpenAICacheOpsEstimate>('/admin/openai-cache/ops/estimate', draft)
+  return data
+}
+
+export async function getOpsHealth(groupId: number, hours: number): Promise<OpenAICacheOpsHealth> {
+  const { data } = await apiClient.get<OpenAICacheOpsHealth>('/admin/openai-cache/ops/health', {
+    params: { group_id: groupId, hours }
+  })
+  return data
 }
 
 export async function getExitSimulation(): Promise<{ config: OpenAICacheExitSimConfig }> {
@@ -256,6 +340,9 @@ export const openaiCacheAPI = {
   updateGlobalSimulation,
   updateUserSimulation,
   getExitSimulation,
-  updateExitSimulation
+  updateExitSimulation,
+  getOpsOverview,
+  estimateOps,
+  getOpsHealth
 }
 export default openaiCacheAPI
