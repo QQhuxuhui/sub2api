@@ -155,10 +155,10 @@ func (c OpenAICacheExitSimConfig) ratioFor(gap time.Duration, known bool) float6
 
 // openAICacheExitSimStored is the stored JSON; missing fields take defaults.
 type openAICacheExitSimStored struct {
-	Enabled      *bool                   `json:"enabled"`
-	GroupIDs     []int64                 `json:"group_ids"`
-	GapRatios    []OpenAICacheExitSimGap `json:"gap_ratios"`
-	UnknownRatio *float64                `json:"unknown_ratio"`
+	Enabled      *bool                        `json:"enabled"`
+	GroupIDs     []int64                      `json:"group_ids"`
+	GapRatios    []OpenAICacheExitSimGap      `json:"gap_ratios"`
+	UnknownRatio *float64                     `json:"unknown_ratio"`
 	Groups       []OpenAICacheExitSimGroup    `json:"groups"`
 	Overrides    []OpenAICacheExitSimOverride `json:"overrides"`
 }

@@ -85,7 +85,10 @@ func TestOpenAICacheExitSimConfig_RatioForTarget(t *testing.T) {
 	require.Equal(t, 96.5, r(openAICacheExitSimTarget{GroupID: 99}), "group without settings: stored table")
 	require.Equal(t, 98.0, r(openAICacheExitSimTarget{GroupID: 4}), "level 100")
 	require.Equal(t, 80.0, r(openAICacheExitSimTarget{GroupID: 3}), "group's own table")
-	require.Equal(t, 40.0, func() float64 { v, _ := cfg.ratioForTarget(2*time.Hour, true, openAICacheExitSimTarget{GroupID: 3}); return v }())
+	require.Equal(t, 40.0, func() float64 {
+		v, _ := cfg.ratioForTarget(2*time.Hour, true, openAICacheExitSimTarget{GroupID: 3})
+		return v
+	}())
 	require.Equal(t, OpenAICacheExitSimShift(96.5, 70), r(openAICacheExitSimTarget{GroupID: 4, UserID: 7}), "user lower: 100-30")
 	require.Equal(t, OpenAICacheExitSimShift(96.5, 40), r(openAICacheExitSimTarget{GroupID: 4, UserID: 7, AccountID: 5}), "user and account add up")
 	v, off := cfg.ratioForTarget(gap, true, openAICacheExitSimTarget{GroupID: 4, UserID: 7, AccountID: 9})
