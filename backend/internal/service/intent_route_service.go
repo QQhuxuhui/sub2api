@@ -526,7 +526,7 @@ func (s *IntentRouterService) classify(ctx context.Context, cfg *intentRouterCon
 	// so a keyword in the newer one wins over the rule order. An older message
 	// is only searched while the newer ones are short follow-ups.
 	// An allow prefix comes before everything else: such a request is not routed.
-	if s.allowPrefixHit(view) {
+	if s.allowPrefixHit(in, view) {
 		return nil
 	}
 	texts := view.recentUserTexts(intentKeywordUserTurns)

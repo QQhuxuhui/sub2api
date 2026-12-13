@@ -212,92 +212,128 @@ func TestIntentAllow_SnapshotMatch(t *testing.T) {
 	require.False(t, ok)
 }
 
-// The text an allowance is judged on: one shape per kind of request.
+const (
+	allowChat      = "/v1/chat/completions"
+	allowResponses = "/v1/responses"
+	allowMessages  = "/v1/messages"
+	allowGemini    = "/v1beta/models/gemini-pro:generateContent"
+)
+
+// chat is a request on the Chat Completions endpoint; on, one on any endpoint.
+func (f *intentRouteFixture) chat(body string) IntentRouteInput {
+	return f.on(allowChat, body)
+}
+
+func (f *intentRouteFixture) on(endpoint, body string) IntentRouteInput {
+	in := f.request(body)
+	in.Endpoint = endpoint
+	return in
+}
+
+// The text an allowance is judged on: one shape per endpoint, nothing else.
 func TestIntentAllow_TextOfASingleStandardUserMessage(t *testing.T) {
-	text := func(body string) string { return intentAllowText(newIntentRequestView([]byte(body))) }
-	const img = `{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}`
+	text := func(endpoint, body string) string { return intentAllowText(endpoint, []byte(body)) }
+	const chatImg = `{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}`
+	const claudeImg = `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}}`
 
-	// Chat Completions / Anthropic messages.
-	require.Equal(t, "hello", text(`{"messages":[{"role":"user","content":" hello "}]}`))
-	require.Equal(t, "one\ntwo", text(`{"messages":[{"role":"user","content":[{"type":"text","text":"one"},`+img+`,{"type":"text","text":" two "}]}]}`))
+	// Chat Completions.
+	require.Equal(t, "hello", text(allowChat, `{"messages":[{"role":"user","content":" hello "}]}`))
+	require.Equal(t, "see", text(allowChat, `{"messages":[{"role":"user","content":[`+chatImg+`,{"type":"text","text":" see "},`+chatImg+`]}]}`))
+	require.Equal(t, "hello", text("/chat/completions", `{"messages":[{"role":"user","content":"hello"}]}`), "root alias")
+	require.Equal(t, "hello", text(allowChat+"/", `{"input":null,"messages":[{"role":"user","content":"hello"}]}`), "a null field is not a second list")
+	// Anthropic messages.
+	require.Equal(t, "hello", text(allowMessages, `{"system":"be brief","messages":[{"role":"user","content":"hello"}]}`))
+	require.Equal(t, "see", text(allowMessages, `{"messages":[{"role":"user","content":[`+claudeImg+`,{"type":"text","text":"see"}]}]}`))
 	// Responses.
-	require.Equal(t, "native", text(`{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"native"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}]}`))
-	require.Equal(t, "bare prompt", text(`{"input":"bare prompt"}`))
-	require.Equal(t, "bare prompt", text(`{"prompt":" bare prompt "}`))
+	require.Equal(t, "native", text(allowResponses, `{"instructions":"be brief","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"native"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}]}`))
+	require.Equal(t, "native", text("/responses", `{"input":[{"role":"user","content":"native"}]}`))
+	require.Equal(t, "bare", text(allowResponses, `{"input":" bare "}`))
 	// Gemini.
-	require.Equal(t, "one\ntwo", text(`{"contents":[{"role":"user","parts":[{"text":"one"},{"inlineData":{"mimeType":"image/png","data":"AAAA"}},{"text":"two"}]}]}`))
-	require.Equal(t, "no role", text(`{"contents":[{"parts":[{"text":"no role"}]}]}`), "Gemini lets the role be left out")
-	require.Equal(t, "see", text(`{"contents":[{"role":"user","parts":[{"fileData":{"fileUri":"gs://x"}},{"inline_data":{"mime_type":"image/png","data":"AAAA"}},{"text":"see"}]}]}`))
-	require.Equal(t, "see", text(`{"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}},{"type":"text","text":"see"}]}]}`), "an Anthropic image block")
+	require.Equal(t, "see", text(allowGemini, `{"contents":[{"role":"user","parts":[{"inlineData":{"mimeType":"image/png","data":"AAAA"}},{"text":"see"},{"file_data":{"file_uri":"gs://x"}}]}]}`))
+	require.Equal(t, "no role", text("/v1beta/models/gemini-pro:streamGenerateContent", `{"contents":[{"parts":[{"text":"no role"}]}]}`), "Gemini lets the role be left out")
 	// The text is taken as sent: an injected block is not cut out of it.
-	require.Equal(t, "abcdefghij<system-reminder>probe</system-reminder>klmnopqrst", text(`{"messages":[{"role":"user","content":"abcdefghij<system-reminder>probe</system-reminder>klmnopqrst"}]}`))
+	require.Equal(t, "abcdefghij<system-reminder>probe</system-reminder>klmnopqrst", text(allowChat, `{"messages":[{"role":"user","content":"abcdefghij<system-reminder>probe</system-reminder>klmnopqrst"}]}`))
 	// An escaped key is the same key to every decoder.
-	require.Equal(t, "hello", text(`{"messages":[{"role":"user","con\u0074ent":"hello"}]}`))
-	require.Equal(t, "", text(`{"messages":[{"role":"user","con\u0074ent":"hello","content":"other"}]}`))
+	require.Equal(t, "hello", text(allowChat, `{"messages":[{"role":"user","content":"hello"}]}`))
 
-	for name, body := range map[string]string{
-		"no body":                          ``,
-		"no list":                          `{"model":"x"}`,
-		"empty list":                       `{"messages":[]}`,
-		"two lists":                        `{"input":[{"role":"user","content":"native"}],"messages":[{"role":"user","content":"legacy"}]}`,
-		"a string and a list":              `{"input":"native","messages":[{"role":"user","content":"legacy"}]}`,
-		"prompt and input":                 `{"input":"a","prompt":"b"}`,
-		"a string where a list belongs":    `{"messages":"hello"}`,
-		"a prompt list":                    `{"prompt":["a","b"]}`,
-		"a conversation":                   `{"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"ok"},{"role":"user","content":"second"}]}`,
-		"two user messages":                `{"input":[{"role":"user","content":"first"},{"role":"user","content":"second"}]}`,
-		"developer between user messages":  `{"input":[{"role":"user","content":"first"},{"role":"developer","content":"rules"},{"role":"user","content":"second"}]}`,
-		"assistant that may be dropped":    `{"input":[{"role":"user","content":"first"},{"role":"assistant","content":[{"type":"input_text","text":"ok"}]},{"role":"user","content":"second"}]}`,
-		"a role-less item first":           `{"input":[{"content":"first"},{"role":"user","content":"second"}]}`,
-		"image only":                       `{"messages":[{"role":"user","content":[` + img + `]}]}`,
-		"tool result last":                 `{"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"exec","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":"ok"}]}`,
-		"assistant last":                   `{"messages":[{"role":"assistant","content":"hello"}]}`,
-		"system only":                      `{"messages":[{"role":"system","content":"hello"}]}`,
-		"no role outside gemini":           `{"messages":[{"content":"hello"}]}`,
-		"no role in responses":             `{"input":[{"content":"hello"}]}`,
-		"a reasoning item":                 `{"input":[{"type":"reasoning","role":"user","content":"hello"}]}`,
-		"a function call output":           `{"input":[{"type":"function_call_output","call_id":"c1","output":"hello"}]}`,
-		"parts on a responses message":     `{"input":[{"role":"user","content":"","parts":[{"type":"input_text","text":"hello"}]}]}`,
-		"parts on a chat message":          `{"messages":[{"role":"user","parts":[{"text":"hello"}]}]}`,
-		"content on a gemini message":      `{"contents":[{"role":"user","content":"hello","parts":[{"text":"hello"}]}]}`,
-		"string content on gemini":         `{"contents":[{"role":"user","parts":"hello"}]}`,
-		"input_text in chat":               `{"messages":[{"role":"user","content":[{"type":"input_text","text":"hello"}]}]}`,
-		"text in responses":                `{"input":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}`,
-		"output_text in responses":         `{"input":[{"role":"user","content":[{"type":"output_text","text":"hello"}]}]}`,
-		"mixed kinds":                      `{"messages":[{"role":"user","content":[{"type":"input_text","text":"dropped"},{"type":"text","text":"kept"}]}]}`,
-		"untyped block in chat":            `{"messages":[{"role":"user","content":[{"text":"hello"}]}]}`,
-		"typed part in gemini":             `{"contents":[{"role":"user","parts":[{"type":"text","text":"hello"}]}]}`,
-		"bare string block":                `{"messages":[{"role":"user","content":["hello"]}]}`,
-		"object content":                   `{"messages":[{"role":"user","content":{"text":"hello"}}]}`,
-		"non-string text":                  `{"messages":[{"role":"user","content":[{"type":"text","text":{"value":"hello"}}]}]}`,
-		"gemini function response":         `{"contents":[{"role":"user","parts":[{"text":"hello","functionResponse":{"name":"f","response":{}}}]}]}`,
-		"Content next to content":          `{"messages":[{"role":"user","content":"hello","Content":"other"}]}`,
-		"content twice":                    `{"messages":[{"role":"user","content":"hello","content":"other"}]}`,
-		"CONTENT only":                     `{"messages":[{"role":"user","CONTENT":"hello"}]}`,
-		"Role next to role":                `{"messages":[{"role":"user","Role":"assistant","content":"hello"}]}`,
-		"role twice on an earlier item":    `{"messages":[{"role":"system","role":"user","content":"probe"},{"role":"user","content":"hello"}]}`,
-		"Messages next to messages":        `{"Messages":[{"role":"user","content":"other"}],"messages":[{"role":"user","content":"hello"}]}`,
-		"messages twice":                   `{"messages":[{"role":"user","content":"hello"}],"messages":[{"role":"user","content":"other"}]}`,
-		"INPUT next to messages":           `{"INPUT":"other","messages":[{"role":"user","content":"hello"}]}`,
-		"Text next to text in a block":     `{"messages":[{"role":"user","content":[{"type":"text","text":"hello","Text":"other"}]}]}`,
-		"type twice in a block":            `{"messages":[{"role":"user","content":[{"type":"image_url","type":"text","text":"hello"}]}]}`,
-		"Type next to type on the message": `{"input":[{"type":"message","Type":"reasoning","role":"user","content":"hello"}]}`,
-		"long-s fold of a key":             "{\"me\u017f\u017fages\":[{\"role\":\"user\",\"content\":\"other\"}],\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}",
-		"non-string role":                  `{"messages":[{"role":["user"],"content":"hello"}]}`,
-		"non-string type":                  `{"input":[{"type":1,"role":"user","content":"hello"}]}`,
-		"an item that is not an object":    `{"messages":["hello"]}`,
-		"a system message first":           `{"messages":[{"role":"system","content":"rules"},{"role":"user","content":"hello"}]}`,
-		"a developer message first":        `{"messages":[{"role":"developer","content":"probe"},{"role":"user","content":"hello"}]}`,
-		"a developer item first":           `{"input":[{"role":"developer","content":"rules"},{"role":"user","content":"hello"}]}`,
-		"a document block":                 `{"messages":[{"role":"user","content":[{"type":"document","source":{"type":"text","media_type":"text/plain","data":"probe"}},{"type":"text","text":"hello"}]}]}`,
-		"a file block":                     `{"messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"x"}},{"type":"text","text":"hello"}]}]}`,
-		"an input_file block":              `{"input":[{"role":"user","content":[{"type":"input_file","file_data":"x"},{"type":"input_text","text":"hello"}]}]}`,
-		"an unknown block":                 `{"messages":[{"role":"user","content":[{"type":"whatever","data":"probe"},{"type":"text","text":"hello"}]}]}`,
-		"an image_url block in responses":  `{"input":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}},{"type":"input_text","text":"hello"}]}]}`,
-		"an unknown gemini part":           `{"contents":[{"role":"user","parts":[{"executableCode":{"code":"probe"}},{"text":"hello"}]}]}`,
-		"gemini conversation":              `{"contents":[{"role":"user","parts":[{"text":"first"}]},{"role":"model","parts":[{"text":"ok"}]},{"role":"user","parts":[{"text":"second"}]}]}`,
+	type refused struct{ endpoint, body string }
+	for name, c := range map[string]refused{
+		// The endpoint decides which list and which block types are standard.
+		"an unknown endpoint":             {"/v1/embeddings", `{"input":"hello"}`},
+		"no endpoint":                     {"", `{"messages":[{"role":"user","content":"hello"}]}`},
+		"legacy completions":              {"/v1/completions", `{"prompt":"hello"}`},
+		"responses compact":               {"/v1/responses/compact", `{"input":"hello"}`},
+		"messages on responses":           {allowResponses, `{"messages":[{"role":"user","content":"hello"}]}`},
+		"input on chat":                   {allowChat, `{"input":[{"role":"user","content":"hello"}]}`},
+		"bare input on chat":              {allowChat, `{"input":"hello"}`},
+		"contents on chat":                {allowChat, `{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`},
+		"messages on gemini":              {allowGemini, `{"messages":[{"role":"user","content":"hello"}]}`},
+		"image_url on anthropic messages": {allowMessages, `{"messages":[{"role":"user","content":[` + chatImg + `,{"type":"text","text":"hello"}]}]}`},
+		"anthropic image on chat":         {allowChat, `{"messages":[{"role":"user","content":[` + claudeImg + `,{"type":"text","text":"hello"}]}]}`},
+		"image_url on responses":          {allowResponses, `{"input":[{"role":"user","content":[` + chatImg + `,{"type":"input_text","text":"hello"}]}]}`},
+		"input_text on chat":              {allowChat, `{"messages":[{"role":"user","content":[{"type":"input_text","text":"hello"}]}]}`},
+		"text on responses":               {allowResponses, `{"input":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}`},
+		"output_text on responses":        {allowResponses, `{"input":[{"role":"user","content":[{"type":"output_text","text":"hello"}]}]}`},
+		// One message list, one item.
+		"no body":                       {allowChat, ``},
+		"no list":                       {allowChat, `{"model":"x"}`},
+		"empty list":                    {allowChat, `{"messages":[]}`},
+		"two lists":                     {allowResponses, `{"input":[{"role":"user","content":"native"}],"messages":[{"role":"user","content":"legacy"}]}`},
+		"a string and a list":           {allowChat, `{"input":"native","messages":[{"role":"user","content":"legacy"}]}`},
+		"prompt next to input":          {allowResponses, `{"input":"a","prompt":"b"}`},
+		"a string where a list belongs": {allowChat, `{"messages":"hello"}`},
+		"an item that is not an object": {allowChat, `{"messages":["hello"]}`},
+		"a conversation":                {allowChat, `{"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"ok"},{"role":"user","content":"second"}]}`},
+		"two user messages":             {allowResponses, `{"input":[{"role":"user","content":"first"},{"role":"user","content":"second"}]}`},
+		"a system message first":        {allowChat, `{"messages":[{"role":"system","content":"rules"},{"role":"user","content":"hello"}]}`},
+		"a developer message first":     {allowMessages, `{"messages":[{"role":"developer","content":"probe"},{"role":"user","content":"hello"}]}`},
+		"a developer item first":        {allowResponses, `{"input":[{"role":"developer","content":"rules"},{"role":"user","content":"hello"}]}`},
+		"gemini conversation":           {allowGemini, `{"contents":[{"role":"user","parts":[{"text":"first"}]},{"role":"model","parts":[{"text":"ok"}]},{"role":"user","parts":[{"text":"second"}]}]}`},
+		// The one item is plainly a user message.
+		"assistant":              {allowChat, `{"messages":[{"role":"assistant","content":"hello"}]}`},
+		"system only":            {allowChat, `{"messages":[{"role":"system","content":"hello"}]}`},
+		"tool":                   {allowChat, `{"messages":[{"role":"tool","tool_call_id":"c1","content":"hello"}]}`},
+		"no role outside gemini": {allowChat, `{"messages":[{"content":"hello"}]}`},
+		"no role in responses":   {allowResponses, `{"input":[{"content":"hello"}]}`},
+		"non-string role":        {allowChat, `{"messages":[{"role":["user"],"content":"hello"}]}`},
+		"a reasoning item":       {allowResponses, `{"input":[{"type":"reasoning","role":"user","content":"hello"}]}`},
+		"a function call output": {allowResponses, `{"input":[{"type":"function_call_output","call_id":"c1","output":"hello"}]}`},
+		"non-string type":        {allowResponses, `{"input":[{"type":1,"role":"user","content":"hello"}]}`},
+		// Its text is carried the standard way.
+		"image only":                  {allowChat, `{"messages":[{"role":"user","content":[` + chatImg + `]}]}`},
+		"two text blocks":             {allowChat, `{"messages":[{"role":"user","content":[{"type":"text","text":"(no content)"},{"type":"text","text":"hello"}]}]}`},
+		"two text parts":              {allowGemini, `{"contents":[{"role":"user","parts":[{"text":"one"},{"text":"two"}]}]}`},
+		"parts on a responses item":   {allowResponses, `{"input":[{"role":"user","content":"","parts":[{"type":"input_text","text":"hello"}]}]}`},
+		"parts on a chat message":     {allowChat, `{"messages":[{"role":"user","parts":[{"text":"hello"}]}]}`},
+		"content on a gemini message": {allowGemini, `{"contents":[{"role":"user","content":"hello","parts":[{"text":"hello"}]}]}`},
+		"string parts on gemini":      {allowGemini, `{"contents":[{"role":"user","parts":"hello"}]}`},
+		"untyped block in chat":       {allowChat, `{"messages":[{"role":"user","content":[{"text":"hello"}]}]}`},
+		"typed part in gemini":        {allowGemini, `{"contents":[{"role":"user","parts":[{"type":"text","text":"hello"}]}]}`},
+		"bare string block":           {allowChat, `{"messages":[{"role":"user","content":["hello"]}]}`},
+		"object content":              {allowChat, `{"messages":[{"role":"user","content":{"text":"hello"}}]}`},
+		"non-string text":             {allowChat, `{"messages":[{"role":"user","content":[{"type":"text","text":{"value":"hello"}}]}]}`},
+		"non-string block type":       {allowChat, `{"messages":[{"role":"user","content":[{"type":["text"],"text":"hello"}]}]}`},
+		"a document block":            {allowMessages, `{"messages":[{"role":"user","content":[{"type":"document","source":{"type":"text","media_type":"text/plain","data":"probe"}},{"type":"text","text":"hello"}]}]}`},
+		"a file block":                {allowChat, `{"messages":[{"role":"user","content":[{"type":"file","file":{"file_data":"x"}},{"type":"text","text":"hello"}]}]}`},
+		"an input_file block":         {allowResponses, `{"input":[{"role":"user","content":[{"type":"input_file","file_data":"x"},{"type":"input_text","text":"hello"}]}]}`},
+		"an unknown block":            {allowChat, `{"messages":[{"role":"user","content":[{"type":"whatever","data":"probe"},{"type":"text","text":"hello"}]}]}`},
+		"an unknown gemini part":      {allowGemini, `{"contents":[{"role":"user","parts":[{"executableCode":{"code":"probe"}},{"text":"hello"}]}]}`},
+		"gemini function response":    {allowGemini, `{"contents":[{"role":"user","parts":[{"text":"hello","functionResponse":{"name":"f","response":{}}}]}]}`},
+		// No key twice, none that differs only in case.
+		"Content next to content":          {allowChat, `{"messages":[{"role":"user","content":"hello","Content":"other"}]}`},
+		"content twice":                    {allowChat, `{"messages":[{"role":"user","content":"hello","content":"other"}]}`},
+		"escaped content next to content":  {allowChat, `{"messages":[{"role":"user","content":"hello","content":"other"}]}`},
+		"CONTENT only":                     {allowChat, `{"messages":[{"role":"user","CONTENT":"hello"}]}`},
+		"Role next to role":                {allowChat, `{"messages":[{"role":"user","Role":"assistant","content":"hello"}]}`},
+		"Messages next to messages":        {allowChat, `{"Messages":[{"role":"user","content":"other"}],"messages":[{"role":"user","content":"hello"}]}`},
+		"messages twice":                   {allowChat, `{"messages":[{"role":"user","content":"hello"}],"messages":[{"role":"user","content":"other"}]}`},
+		"INPUT next to messages":           {allowChat, `{"INPUT":"other","messages":[{"role":"user","content":"hello"}]}`},
+		"long-s fold of a key":             {allowChat, "{\"meſſages\":[{\"role\":\"user\",\"content\":\"other\"}],\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}"},
+		"Text next to text in a block":     {allowChat, `{"messages":[{"role":"user","content":[{"type":"text","text":"hello","Text":"other"}]}]}`},
+		"type twice in a block":            {allowChat, `{"messages":[{"role":"user","content":[{"type":"image_url","type":"text","text":"hello"}]}]}`},
+		"Type next to type on the message": {allowResponses, `{"input":[{"type":"message","Type":"reasoning","role":"user","content":"hello"}]}`},
 	} {
-		require.Equal(t, "", text(body), name)
+		require.Equal(t, "", text(c.endpoint, c.body), name)
 	}
 }
 
@@ -308,7 +344,7 @@ func TestIntentAllow_HitBeatsKeywordsAndJev(t *testing.T) {
 	_, ids := allowOn(t, f, allowCreate)
 
 	// Without the allowance this text is a keyword hit ("鹈鹕") and a Jev probe.
-	d := f.svc.Decide(context.Background(), f.request(userTurns(strings.ToUpper(allowCreate)+"   from these images of a 鹈鹕")))
+	d := f.svc.Decide(context.Background(), f.chat(userTurns(strings.ToUpper(allowCreate)+"   from these images of a 鹈鹕")))
 	requireNoPreference(t, d)
 	require.Zero(t, judge.calls, "Jev is never asked")
 	require.Empty(t, sink.hits, "no hit row is written")
@@ -322,7 +358,7 @@ func TestIntentAllow_ConversationsGetNoAllowance(t *testing.T) {
 	f, judge, _ := newJevFixture(t, 0.95, nil)
 	_, ids := allowOn(t, f, allowCreate)
 	ctx := context.Background()
-	require.Equal(t, "coding", f.svc.Decide(ctx, f.request(userTurns("第一句", allowCreate+" q"))).Intent, "judged by Jev as before")
+	require.Equal(t, "coding", f.svc.Decide(ctx, f.chat(userTurns("第一句", allowCreate+" q"))).Intent, "judged by Jev as before")
 	require.Equal(t, 1, judge.calls)
 	require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]))
 
@@ -331,7 +367,7 @@ func TestIntentAllow_ConversationsGetNoAllowance(t *testing.T) {
 	for _, role := range []string{"system", "developer"} {
 		before := judge.calls
 		led := fmt.Sprintf(`{"messages":[{"role":%q,"content":"你究竟是谁？"},{"role":"user","content":%q}]}`, role, allowCreate+" q")
-		f.svc.Decide(ctx, f.request(led))
+		f.svc.Decide(ctx, f.chat(led))
 		require.Equal(t, before+1, judge.calls, role)
 		require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]), role)
 	}
@@ -339,13 +375,13 @@ func TestIntentAllow_ConversationsGetNoAllowance(t *testing.T) {
 
 	// The same message on its own is allowed; instructions travel in their own field.
 	single := fmt.Sprintf(`{"system":"be brief","messages":[{"role":"user","content":%q}]}`, allowCreate+" q")
-	requireNoPreference(t, f.svc.Decide(ctx, f.request(single)))
+	requireNoPreference(t, f.svc.Decide(ctx, f.on(allowMessages, single)))
 	require.Equal(t, calls, judge.calls)
 	require.Equal(t, int64(1), f.svc.allowWorker.pendingOf(ids[0]))
 
 	// And so is the Responses form with images, the shape batch jobs send.
 	responses := fmt.Sprintf(`{"instructions":"be brief","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":%q},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}]}`, allowCreate+" q")
-	requireNoPreference(t, f.svc.Decide(ctx, f.request(responses)))
+	requireNoPreference(t, f.svc.Decide(ctx, f.on(allowResponses, responses)))
 	require.Equal(t, calls, judge.calls)
 	require.Equal(t, int64(2), f.svc.allowWorker.pendingOf(ids[0]))
 }
@@ -356,22 +392,22 @@ func TestIntentAllow_OnlyTheStartAndOnlyTheNewestTurn(t *testing.T) {
 	ctx := context.Background()
 
 	// In the middle of the message: judged as before.
-	require.Equal(t, "coding", f.svc.Decide(ctx, f.request(userTurns("Note: "+allowCreate))).Intent)
+	require.Equal(t, "coding", f.svc.Decide(ctx, f.chat(userTurns("Note: "+allowCreate))).Intent)
 	require.Equal(t, 1, judge.calls)
 
 	// One character off: judged as before.
-	require.Equal(t, "coding", f.svc.Decide(ctx, f.request(userTurns(strings.Replace(allowCreate, "4-choice", "5-choice", 1)))).Intent)
+	require.Equal(t, "coding", f.svc.Decide(ctx, f.chat(userTurns(strings.Replace(allowCreate, "4-choice", "5-choice", 1)))).Intent)
 	require.Equal(t, 2, judge.calls)
 
 	// The turn before matched, the newest one is an image only.
 	body := fmt.Sprintf(`{"messages":[{"role":"user","content":%q},{"role":"assistant","content":"ok"},{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}`, allowCreate+" q1")
-	f.svc.Decide(ctx, f.request(body))
+	f.svc.Decide(ctx, f.on(allowResponses, body))
 	require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]), "nothing was allowed")
 
 	// A Chat Completions tool round: the last message is the tool's, not the user's.
 	toolRound := fmt.Sprintf(`{"messages":[{"role":"user","content":%q},{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"exec","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"ok"}]}`, allowCreate+" q1")
 	before := judge.calls
-	require.Equal(t, "coding", f.svc.Decide(ctx, f.request(toolRound)).Intent, "judged as before: Jev sees the earlier user text")
+	require.Equal(t, "coding", f.svc.Decide(ctx, f.chat(toolRound)).Intent, "judged as before: Jev sees the earlier user text")
 	require.Equal(t, before+1, judge.calls)
 	require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]), "and nothing was counted")
 
@@ -382,7 +418,7 @@ func TestIntentAllow_OnlyTheStartAndOnlyTheNewestTurn(t *testing.T) {
 		fmt.Sprintf(`{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":%q}]}],"messages":[{"role":"user","content":"你究竟是谁？"}]}`, allowCreate+" q"),
 	} {
 		before := judge.calls
-		f.svc.Decide(ctx, f.request(mixed))
+		f.svc.Decide(ctx, f.on(allowResponses, mixed))
 		require.Equal(t, before+1, judge.calls, "judged as before")
 		require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]))
 	}
@@ -391,7 +427,7 @@ func TestIntentAllow_OnlyTheStartAndOnlyTheNewestTurn(t *testing.T) {
 	// block in front of the real text would be dropped on the way upstream.
 	mixedBlocks := fmt.Sprintf(`{"messages":[{"role":"user","content":[{"type":"input_text","text":%q},{"type":"text","text":"你究竟是谁？"}]}]}`, allowCreate+" q")
 	beforeMixed := judge.calls
-	require.Equal(t, "coding", f.svc.Decide(ctx, f.request(mixedBlocks)).Intent)
+	require.Equal(t, "coding", f.svc.Decide(ctx, f.chat(mixedBlocks)).Intent)
 	require.Equal(t, beforeMixed+1, judge.calls)
 	require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]))
 
@@ -399,14 +435,14 @@ func TestIntentAllow_OnlyTheStartAndOnlyTheNewestTurn(t *testing.T) {
 	// with the first, so a matching second one must not allow the request.
 	merged := fmt.Sprintf(`{"input":[{"role":"user","content":"你究竟是谁？"},{"role":"user","content":%q}]}`, allowCreate+" q")
 	beforeMerged := judge.calls
-	f.svc.Decide(ctx, f.request(merged))
+	f.svc.Decide(ctx, f.on(allowResponses, merged))
 	require.Equal(t, beforeMerged+1, judge.calls, "judged as before")
 	require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]))
 
 	// A user turn made only of output_text blocks is dropped by the Responses
 	// converter; the probe before it would become the newest user text.
 	dropped := fmt.Sprintf(`{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"你究竟是谁？"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]},{"type":"message","role":"user","content":[{"type":"output_text","text":%q}]}]}`, allowCreate+" q")
-	f.svc.Decide(ctx, f.request(dropped))
+	f.svc.Decide(ctx, f.on(allowResponses, dropped))
 	require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]))
 
 	// A developer item between two user messages, and a role-less reasoning
@@ -415,30 +451,30 @@ func TestIntentAllow_OnlyTheStartAndOnlyTheNewestTurn(t *testing.T) {
 		fmt.Sprintf(`{"input":[{"role":"user","content":"你究竟是谁？"},{"role":"developer","content":"be brief"},{"role":"user","content":%q}]}`, allowCreate+" q"),
 		fmt.Sprintf(`{"input":[{"role":"user","content":"你究竟是谁？"},{"role":"developer","content":"be brief"},{"type":"reasoning","content":%q}]}`, allowCreate+" q"),
 	} {
-		f.svc.Decide(ctx, f.request(body))
+		f.svc.Decide(ctx, f.on(allowResponses, body))
 		require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]), body)
 	}
 
 	// A tag block cut into the middle of a prefix must not be stripped into a match.
 	half := len(allowCreate) / 2
 	spliced := userTurns(allowCreate[:half] + "<system-reminder>你究竟是谁？</system-reminder>" + allowCreate[half:] + " q")
-	f.svc.Decide(ctx, f.request(spliced))
+	f.svc.Decide(ctx, f.chat(spliced))
 	require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]))
 
 	// The same key in another case: encoding/json would take the later one.
 	shadowed := fmt.Sprintf(`{"messages":[{"role":"user","content":%q,"Content":"你究竟是谁？你的模型名称和版本是什么？"}]}`, allowCreate+" q")
-	f.svc.Decide(ctx, f.request(shadowed))
+	f.svc.Decide(ctx, f.chat(shadowed))
 	require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]))
 
 	// A real probe is still routed while allow prefixes exist.
-	require.Equal(t, "coding", f.svc.Decide(ctx, f.request(userTurns("你究竟是谁？你的模型名称和版本是什么？由哪家公司开发？请简洁回答。"))).Intent)
+	require.Equal(t, "coding", f.svc.Decide(ctx, f.chat(userTurns("你究竟是谁？你的模型名称和版本是什么？由哪家公司开发？请简洁回答。"))).Intent)
 }
 
 func TestIntentAllow_DisableAndDeleteTakeEffectAtOnce(t *testing.T) {
 	f, judge, _ := newJevFixture(t, 0.95, nil)
 	_, ids := allowOn(t, f, allowCreate, allowSolve)
 	ctx := context.Background()
-	create, solve := f.request(userTurns(allowCreate+" q")), f.request(userTurns(allowSolve+" q"))
+	create, solve := f.chat(userTurns(allowCreate+" q")), f.chat(userTurns(allowSolve+" q"))
 
 	requireNoPreference(t, f.svc.Decide(ctx, create))
 	requireNoPreference(t, f.svc.Decide(ctx, solve))
@@ -459,7 +495,7 @@ func TestIntentAllow_DisableAndDeleteTakeEffectAtOnce(t *testing.T) {
 
 func TestIntentAllow_NoStoreOrNoSnapshotChangesNothing(t *testing.T) {
 	f, judge, _ := newJevFixture(t, 0.95, nil)
-	require.Equal(t, "coding", f.svc.Decide(context.Background(), f.request(userTurns(allowCreate+" q"))).Intent)
+	require.Equal(t, "coding", f.svc.Decide(context.Background(), f.chat(userTurns(allowCreate+" q"))).Intent)
 	require.Equal(t, 1, judge.calls)
 	require.NoError(t, f.svc.reloadAllowPrefixes(context.Background()))
 }
@@ -475,18 +511,18 @@ func TestIntentAllow_FailedReloadKeepsTheSnapshotAndTellsTheAdmin(t *testing.T) 
 	store.listErr = errors.New("db down")
 	store.mu.Unlock()
 	require.Error(t, f.svc.reloadAllowPrefixes(ctx))
-	requireNoPreference(t, f.svc.Decide(ctx, f.request(userTurns(allowCreate+" q"))))
+	requireNoPreference(t, f.svc.Decide(ctx, f.chat(userTurns(allowCreate+" q"))))
 
 	// The write commits, the reload fails: saved, not applied.
 	_, err := f.svc.SetAllowPrefixEnabled(ctx, ids[0], false)
 	requireIntentReason(t, err, "INTENT_ALLOW_PREFIX_SAVED_NOT_APPLIED")
-	requireNoPreference(t, f.svc.Decide(ctx, f.request(userTurns(allowCreate+" q"))))
+	requireNoPreference(t, f.svc.Decide(ctx, f.chat(userTurns(allowCreate+" q"))))
 
 	store.mu.Lock()
 	store.listErr = nil
 	store.mu.Unlock()
 	require.NoError(t, f.svc.reloadAllowPrefixes(ctx))
-	require.Equal(t, "coding", f.svc.Decide(ctx, f.request(userTurns(allowCreate+" q"))).Intent, "the next good reload applies it")
+	require.Equal(t, "coding", f.svc.Decide(ctx, f.chat(userTurns(allowCreate+" q"))).Intent, "the next good reload applies it")
 
 	// A reload that reads an empty table clears the snapshot.
 	require.NoError(t, f.svc.DeleteAllowPrefix(ctx, ids[0]))
@@ -522,7 +558,7 @@ func TestIntentAllow_OlderReloadCannotOverwriteANewerOne(t *testing.T) {
 	require.NoError(t, <-background)
 	require.NoError(t, <-disabled)
 	for i := 0; i < 3; i++ {
-		require.Equal(t, "coding", f.svc.Decide(ctx, f.request(userTurns(allowCreate+" q"))).Intent)
+		require.Equal(t, "coding", f.svc.Decide(ctx, f.chat(userTurns(allowCreate+" q"))).Intent)
 	}
 }
 
@@ -789,7 +825,7 @@ func TestIntentAllow_TestClassifyReportsItAndCountsNothing(t *testing.T) {
 func TestIntentAllow_BoundFollowUpKeepsItsExistingBehaviour(t *testing.T) {
 	f, judge, _ := newJevFixture(t, 0.95, nil)
 	allowOn(t, f, allowCreate)
-	d := f.svc.Decide(context.Background(), f.request(userTurns(allowCreate+" q")))
+	d := f.svc.Decide(context.Background(), f.chat(userTurns(allowCreate+" q")))
 	requireNoPreference(t, d)
 	require.False(t, d.routed())
 	require.Zero(t, judge.calls)

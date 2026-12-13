@@ -142,25 +142,52 @@ func (s *intentAllowSnapshot) match(text string) (int64, bool) {
 	return 0, false
 }
 
+// intentAllowProtocol is how one kind of endpoint carries a user message: the
+// body field holding the message list, the type of its text blocks, and the
+// type of its image blocks ("" where blocks are untyped, as in Gemini).
+type intentAllowProtocol struct {
+	list  string
+	text  string
+	image string
+}
+
+// intentAllowProtocolOf names the protocol of an inbound path, or reports
+// false for a path whose requests are never allowed.
+func intentAllowProtocolOf(endpoint string) (intentAllowProtocol, bool) {
+	path := strings.TrimRight(endpoint, "/")
+	switch {
+	case strings.HasSuffix(path, "/chat/completions"):
+		return intentAllowProtocol{list: "messages", text: "text", image: "image_url"}, true
+	case strings.HasSuffix(path, "/responses"):
+		return intentAllowProtocol{list: "input", text: "input_text", image: "input_image"}, true
+	case strings.HasSuffix(path, "/messages"):
+		return intentAllowProtocol{list: "messages", text: "text", image: "image"}, true
+	case strings.HasSuffix(path, ":generateContent"), strings.HasSuffix(path, ":streamGenerateContent"):
+		return intentAllowProtocol{list: "contents"}, true
+	}
+	return intentAllowProtocol{}, false
+}
+
 // intentAllowText is the text an allowance may be judged on, or "" when the
 // request gets none.
 //
 // A request is only ever allowed on text the model is certain to receive as
 // the start of its one user message. The readers the keywords and Jev use are
 // deliberately generous about where text may be; this one is the opposite. It
-// reads the body itself, accepts a single shape per kind of request, and
-// treats everything else as "not allowed" (keywords and Jev then judge it as
-// before):
-//   - exactly one message list in the body ("messages", "input", "contents"
-//     or "prompt"): with two, which one is forwarded depends on the endpoint;
+// reads the body itself, accepts the one standard shape of the endpoint the
+// request came in on, and treats everything else as "not allowed" (keywords
+// and Jev then judge it as before):
+//   - a known endpoint, and the body field that endpoint keeps its messages
+//     in. No other message field may be present next to it;
 //   - a list of exactly one item, the user's message. A conversation gets no
 //     allowance, and neither does a request that puts system or developer
 //     items in the list (instructions belong in the body's own field for
 //     them): converters on the way upstream drop, lift out, merge and re-role
 //     items - some turn a developer item into a user message - and what the
 //     newest user message starts with can no longer be told from here;
-//   - the list's own way of carrying text, read from its own field only
-//     (see intentAllowMessageText);
+//   - the endpoint's own way of carrying text (see intentAllowMessageText):
+//     a string, or blocks with exactly one text block and otherwise only
+//     images, all of the endpoint's own types;
 //   - no key twice, and no key that differs from a standard one only in case,
 //     in any object read here: decoders further on (encoding/json matches
 //     field names case-insensitively, and the last one wins) would see another
@@ -170,56 +197,52 @@ func (s *intentAllowSnapshot) match(text string) (int64, bool) {
 //     into a prefix the message never started with.
 //
 // The returned string may share memory with the body; callers must not keep it.
-func intentAllowText(view intentRequestView) string {
-	if len(view.body) == 0 {
+func intentAllowText(endpoint string, body []byte) string {
+	protocol, ok := intentAllowProtocolOf(endpoint)
+	if !ok || len(body) == 0 {
 		return ""
 	}
-	root := gjson.Parse(unsafe.String(unsafe.SliceData(view.body), len(view.body)))
+	root := gjson.Parse(unsafe.String(unsafe.SliceData(body), len(body)))
 	top, ok := intentAllowFields(root, "messages", "contents", "input", "prompt")
 	if !ok {
 		return ""
 	}
-	source, present := "", 0
-	var list gjson.Result
 	for name, value := range top {
-		if value.Type != gjson.Null {
-			source, list = name, value
-			present++
+		if name != protocol.list && value.Type != gjson.Null {
+			return ""
 		}
 	}
-	if present != 1 {
-		return ""
-	}
+	list := top[protocol.list]
 	if list.Type == gjson.String {
-		// The bare string form of input / prompt.
-		if source == "input" || source == "prompt" {
+		// Responses takes a bare string for input.
+		if protocol.list == "input" {
 			return strings.TrimSpace(list.String())
 		}
 		return ""
 	}
-	if !list.IsArray() || source == "prompt" {
+	if !list.IsArray() {
 		return ""
 	}
 	items := list.Array()
 	if len(items) != 1 {
 		return ""
 	}
-	last, ok := intentAllowFields(items[0], "role", "type", "content", "parts")
+	message, ok := intentAllowFields(items[0], "role", "type", "content", "parts")
 	if !ok {
 		return ""
 	}
-	if itemType := last["type"]; itemType.Exists() && (itemType.Type != gjson.String || (itemType.Str != "" && itemType.Str != "message")) {
+	if itemType := message["type"]; itemType.Exists() && (itemType.Type != gjson.String || (itemType.Str != "" && itemType.Str != "message")) {
 		return ""
 	}
 	// Only Gemini lets the role be left out.
-	if role := last["role"]; role.Exists() {
+	if role := message["role"]; role.Exists() {
 		if role.Type != gjson.String || role.Str != "user" {
 			return ""
 		}
-	} else if source != "contents" {
+	} else if protocol.list != "contents" {
 		return ""
 	}
-	return intentAllowMessageText(last, source)
+	return intentAllowMessageText(message, protocol)
 }
 
 // intentAllowFields reads the named fields of a JSON object in one pass. It
@@ -248,30 +271,29 @@ func intentAllowFields(object gjson.Result, names ...string) (map[string]gjson.R
 	return fields, ok
 }
 
-// intentAllowMessageText reads a user message's text the one way its list
-// carries it, and returns "" for anything else:
-//   - messages: "content", a string or blocks whose text is in "text" blocks;
-//   - input:    "content", a string or blocks whose text is in "input_text" blocks;
-//   - contents: "parts", untyped parts with a "text".
+// intentAllowMessageText reads a user message's text the one way its
+// protocol carries it, and returns "" for anything else:
+//   - Chat Completions and Anthropic messages: "content", a string or blocks;
+//   - Responses: "content", a string or blocks;
+//   - Gemini: "parts".
 //
-// The other list's field next to it, a bare string among the blocks, a text
-// block of another kind, or a Gemini part that is a function call or response
-// a block that is neither its text kind nor an image, or a Gemini part that is
-// a function call or response all mean the message is not in its standard form.
-func intentAllowMessageText(message map[string]gjson.Result, source string) string {
-	field, other, native := "content", "parts", "text"
-	switch source {
-	case "input":
-		native = "input_text"
-	case "contents":
-		field, other, native = "parts", "content", ""
+// Among blocks there must be exactly one text block of the protocol's type,
+// and every other block must be an image of the protocol's type (for Gemini,
+// a part with inline or file data and no text). The other protocol's field
+// next to it, a bare string among the blocks, a second text block, or a block
+// of any other kind - which some converter may turn into text, or drop - all
+// mean the message is not in its standard form.
+func intentAllowMessageText(message map[string]gjson.Result, protocol intentAllowProtocol) string {
+	field, other := "content", "parts"
+	if protocol.list == "contents" {
+		field, other = "parts", "content"
 	}
 	if message[other].Exists() {
 		return ""
 	}
 	content := message[field]
 	if content.Type == gjson.String {
-		if source == "contents" {
+		if protocol.list == "contents" {
 			return ""
 		}
 		return strings.TrimSpace(content.String())
@@ -279,7 +301,7 @@ func intentAllowMessageText(message map[string]gjson.Result, source string) stri
 	if !content.IsArray() {
 		return ""
 	}
-	var b strings.Builder
+	text, found := "", false
 	for _, block := range content.Array() {
 		fields, ok := intentAllowFields(block, "type", "text", "functionCall", "functionResponse", "inlineData", "inline_data", "fileData", "file_data")
 		if !ok {
@@ -292,49 +314,29 @@ func intentAllowMessageText(message map[string]gjson.Result, source string) stri
 			}
 			kind = blockType.Str
 		}
-		if kind != native {
-			// Only blocks known to be images may sit next to the text. Any
-			// other kind (a document, a file, something unknown) may be turned
-			// into text ahead of it by a converter.
-			if !intentAllowImageBlock(kind, source) {
+		blockText := fields["text"]
+		if protocol.list == "contents" {
+			if kind != "" || fields["functionCall"].Exists() || fields["functionResponse"].Exists() {
+				return ""
+			}
+			if !blockText.Exists() {
+				if fields["inlineData"].Exists() || fields["inline_data"].Exists() || fields["fileData"].Exists() || fields["file_data"].Exists() {
+					continue
+				}
+				return ""
+			}
+		} else if kind != protocol.text {
+			if kind != protocol.image {
 				return ""
 			}
 			continue
 		}
-		if source == "contents" && (fields["functionCall"].Exists() || fields["functionResponse"].Exists()) {
+		if found || blockText.Type != gjson.String {
 			return ""
 		}
-		text := fields["text"]
-		if !text.Exists() {
-			// A Gemini part without text must be inline or referenced data.
-			if source == "contents" && (fields["inlineData"].Exists() || fields["inline_data"].Exists() || fields["fileData"].Exists() || fields["file_data"].Exists()) {
-				continue
-			}
-			return ""
-		}
-		if text.Type != gjson.String {
-			return ""
-		}
-		if trimmed := strings.TrimSpace(text.String()); trimmed != "" {
-			if b.Len() > 0 {
-				_ = b.WriteByte('\n')
-			}
-			_, _ = b.WriteString(trimmed)
-		}
+		text, found = strings.TrimSpace(blockText.String()), true
 	}
-	return b.String()
-}
-
-// intentAllowImageBlock reports whether a block type is an image in the
-// list's own vocabulary: the only non-text blocks an allowed message may hold.
-func intentAllowImageBlock(kind, source string) bool {
-	switch source {
-	case "messages":
-		return kind == "image_url" || kind == "image"
-	case "input":
-		return kind == "input_image"
-	}
-	return false
+	return text
 }
 
 // ---- storage ----
@@ -696,12 +698,12 @@ func (s *IntentRouterService) reloadAllowPrefixes(ctx context.Context) error {
 
 // allowPrefixHit reports whether the request's newest user message starts
 // with an enabled allow prefix, and counts the hit.
-func (s *IntentRouterService) allowPrefixHit(view intentRequestView) bool {
+func (s *IntentRouterService) allowPrefixHit(in IntentRouteInput, view intentRequestView) bool {
 	snap := s.allowPrefixes.Load()
 	if snap == nil || len(snap.entries) == 0 {
 		return false
 	}
-	id, ok := snap.match(intentAllowText(view))
+	id, ok := snap.match(intentAllowText(in.Endpoint, view.body))
 	if !ok {
 		return false
 	}
