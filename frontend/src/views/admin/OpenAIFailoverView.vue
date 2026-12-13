@@ -1,7 +1,23 @@
 <template>
   <AppLayout>
     <div class="space-y-6">
-      <div v-if="!form" class="card p-6 text-sm text-gray-500">{{ loading ? t('common.loading') : loadError }}</div>
+      <div class="tabs inline-flex w-full max-w-xs sm:w-auto" role="tablist" :aria-label="t('admin.openaiFailover.tabs.aria')">
+        <button
+          v-for="option in tabs"
+          :key="option"
+          type="button"
+          role="tab"
+          class="tab flex-1 sm:flex-none"
+          :class="tab === option ? 'tab-active' : ''"
+          :aria-selected="tab === option"
+          :data-test="`failover-tab-${option}`"
+          @click="tab = option"
+        >
+          {{ t(`admin.openaiFailover.tabs.${option}`) }}
+        </button>
+      </div>
+      <AnthropicCacheFillPanel v-if="tab === 'cacheFill'" />
+      <div v-else-if="!form" class="card p-6 text-sm text-gray-500">{{ loading ? t('common.loading') : loadError }}</div>
       <template v-else>
         <!-- 分组开关与上限 -->
         <section class="card space-y-4 p-5">
@@ -192,6 +208,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AppLayout from '@/components/layout/AppLayout.vue'
+import AnthropicCacheFillPanel from './AnthropicCacheFillPanel.vue'
 import { adminAPI } from '@/api/admin'
 import type {
   OpenAIEncryptedArgsCheckResult,
@@ -221,6 +238,10 @@ interface FormState extends Omit<OpenAIFailoverConfig, 'rules'> {
 const { t } = useI18n()
 const appStore = useAppStore()
 
+// The cache fill panel loads and saves on its own; the rules form keeps its state while hidden.
+type Tab = 'rules' | 'cacheFill'
+const tabs: Tab[] = ['rules', 'cacheFill']
+const tab = ref<Tab>('rules')
 const loading = ref(true)
 const loadError = ref('')
 const saving = ref(false)

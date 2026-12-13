@@ -52,6 +52,7 @@ func ProvideAdminHandlers(
 	auditLogHandler *admin.AuditLogHandler,
 	openAICacheHandler *admin.OpenAICacheHandler,
 	openAIFailoverHandler *admin.OpenAIFailoverHandler,
+	anthropicCacheFillHandler *admin.AnthropicCacheFillHandler,
 	upstreamBillingProbe *service.UpstreamBillingProbeService,
 	ollamaCloudUsage *service.OllamaCloudUsageService,
 	opencodeGoUsage *service.OpenCodeGoUsageService,
@@ -103,6 +104,7 @@ func ProvideAdminHandlers(
 		AuditLog:               auditLogHandler,
 		OpenAICache:            openAICacheHandler,
 		OpenAIFailover:         openAIFailoverHandler,
+		AnthropicCacheFill:     anthropicCacheFillHandler,
 	}
 }
 
@@ -124,12 +126,14 @@ func ProvideGatewayHandler(
 	settingService *service.SettingService,
 	coordinator *securityaudit.Coordinator,
 	geminiCachedContentService *service.GeminiCachedContentService,
+	anthropicCacheFillService *service.AnthropicCacheFillService,
 ) *GatewayHandler {
 	h := NewGatewayHandler(gatewayService, openAIGatewayService, geminiCompatService, antigravityGatewayService,
 		userService, concurrencyService, billingCacheService, usageService, apiKeyService, usageRecordWorkerPool,
 		errorPassthroughService, contentModerationService, userMsgQueueService, cfg, settingService)
 	h.securityAuditCoordinator = coordinator
 	h.geminiCachedContentService = geminiCachedContentService
+	h.anthropicCacheFillService = anthropicCacheFillService
 	return h
 }
 
@@ -325,6 +329,7 @@ var ProviderSet = wire.NewSet(
 	admin.NewAuditLogHandler,
 	admin.NewOpenAICacheHandler,
 	admin.NewOpenAIFailoverHandler,
+	admin.NewAnthropicCacheFillHandler,
 
 	// AdminHandlers and Handlers constructors
 	ProvideAdminHandlers,

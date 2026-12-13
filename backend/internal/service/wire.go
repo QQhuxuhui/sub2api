@@ -893,6 +893,7 @@ var ProviderSet = wire.NewSet(
 	NewUsageService,
 	NewOpenAICacheStatsService,
 	NewOpenAIFailoverPolicyService,
+	NewAnthropicCacheFillService,
 	NewBillingBalanceWriteModeService,
 	ProvideUserBalanceSettler,
 	NewDashboardService,

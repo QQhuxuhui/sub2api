@@ -13,6 +13,7 @@ import openaiCacheExit from './openaiCacheExit'
 import openaiCacheOps from './openaiCacheOps'
 import bodyBuffer from './bodyBuffer'
 import openaiFailover from './openaiFailover'
+import anthropicFailover from './anthropicFailover'
 
 export default {
   ...overview,
@@ -30,4 +31,5 @@ export default {
   ...openaiCacheOps,
   ...bodyBuffer,
   ...openaiFailover,
+  ...anthropicFailover,
 }

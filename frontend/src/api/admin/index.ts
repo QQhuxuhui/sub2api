@@ -7,6 +7,7 @@ import dashboardAPI from './dashboard'
 import usersAPI from './users'
 import groupsAPI from './groups'
 import openaiFailoverAPI from './openaiFailover'
+import anthropicFailoverAPI from './anthropicFailover'
 import accountsAPI from './accounts'
 import proxiesAPI from './proxies'
 import redeemAPI from './redeem'
@@ -47,6 +48,7 @@ export const adminAPI = {
   users: usersAPI,
   groups: groupsAPI,
   openaiFailover: openaiFailoverAPI,
+  anthropicFailover: anthropicFailoverAPI,
   accounts: accountsAPI,
   proxies: proxiesAPI,
   redeem: redeemAPI,

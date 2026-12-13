@@ -38,7 +38,14 @@ const config = () => ({
 })
 
 function mountView() {
-  return mount(OpenAIFailoverView, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' } } } })
+  return mount(OpenAIFailoverView, {
+    global: {
+      stubs: {
+        AppLayout: { template: '<div><slot /></div>' },
+        AnthropicCacheFillPanel: { template: '<div data-test="cache-fill-panel" />' }
+      }
+    }
+  })
 }
 
 describe('OpenAIFailoverView', () => {
@@ -70,6 +77,27 @@ describe('OpenAIFailoverView', () => {
     expect(saved.enabled_group_ids).toEqual([4, 3])
     expect(saved.rules[0]).toMatchObject({ id: 'a', status_code: 0, keywords: ['one', 'two'] })
     expect(saved.rules[1]).toMatchObject({ id: 'b', status_code: 408, keywords: [] })
+  })
+
+  it('switches between the rules and the cache fill panel', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="cache-fill-panel"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-test="failover-rule"]')).toHaveLength(2)
+
+    await wrapper.find('[data-test="failover-group-3"]').setValue(true)
+    await wrapper.find('[data-test="failover-tab-cacheFill"]').trigger('click')
+    expect(wrapper.find('[data-test="cache-fill-panel"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="failover-rule"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="failover-tab-cacheFill"]').attributes('aria-selected')).toBe('true')
+
+    await wrapper.find('[data-test="failover-tab-rules"]').trigger('click')
+    expect(wrapper.find('[data-test="cache-fill-panel"]').exists()).toBe(false)
+    expect(wrapper.findAll('[data-test="failover-rule"]')).toHaveLength(2)
+    // Unsaved edits of the rules form survive the round trip.
+    expect((wrapper.find('[data-test="failover-group-3"]').element as HTMLInputElement).checked).toBe(true)
+    expect(getOverview).toHaveBeenCalledTimes(1)
   })
 
   it('marks an account on its own endpoint', async () => {

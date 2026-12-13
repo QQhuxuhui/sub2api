@@ -4,6 +4,7 @@ export default {
     description: '让上游报错先换号再决定是否返回下游',
     saved: '已保存',
     failed: '操作失败',
+    tabs: { aria: '换号规则分区', rules: '规则', cacheFill: '缓存兜底' },
     statsWindow: '命中数和成功率为最近 7 天，按请求计',
     groups: {
       title: '启用分组',

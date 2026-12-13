@@ -4,6 +4,7 @@ export default {
     description: 'Switch accounts on upstream errors before anything reaches the client',
     saved: 'Saved',
     failed: 'Operation failed',
+    tabs: { aria: 'Failover sections', rules: 'Rules', cacheFill: 'Cache fill' },
     statsWindow: 'Hits and success rates cover the last 7 days, per request',
     groups: {
       title: 'Enabled groups',

@@ -60,6 +60,9 @@ type GatewayHandler struct {
 	maxAccountSwitchesGemini   int
 	cfg                        *config.Config
 	settingService             *service.SettingService
+
+	// anthropicCacheFillService 提供分组的缓存断点兜底开关；为 nil 时等同全部分组关闭。
+	anthropicCacheFillService *service.AnthropicCacheFillService
 }
 
 // NewGatewayHandler creates a new GatewayHandler
@@ -956,6 +959,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				// 选号按客户端模型，转发按渠道映射后的模型：模型级账号状态按选号模型记录。
 				requestCtx = service.WithGatewaySchedulingModel(requestCtx, reqModel)
 			}
+			// 缓存断点兜底：按本次尝试实际调度的分组判定（见 gateway_anthropic_cache_fill.go）
+			requestCtx = h.withAnthropicCacheFillScope(requestCtx, currentAPIKey.GroupID, account.ID, subject.UserID, apiKey.ID, body)
 			// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
 			writerSizeBeforeForward := c.Writer.Size()
 			if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {

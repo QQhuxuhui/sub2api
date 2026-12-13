@@ -49,6 +49,7 @@ type AdminHandlers struct {
 	AuditLog               *admin.AuditLogHandler
 	OpenAICache            *admin.OpenAICacheHandler
 	OpenAIFailover         *admin.OpenAIFailoverHandler
+	AnthropicCacheFill     *admin.AnthropicCacheFillHandler
 }
 
 // Handlers contains all HTTP handlers

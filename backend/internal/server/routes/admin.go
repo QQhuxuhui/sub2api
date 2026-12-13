@@ -389,6 +389,13 @@ func registerDashboardRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		openAIFailover.POST("/accounts/:id/encrypted-args/check", h.Admin.OpenAIFailover.CheckEncryptedArgs)
 	}
 
+	// Anthropic 缓存断点兜底（分组开关）；路径与 dev 分支一致。
+	anthropicCacheFill := admin.Group("/anthropic-failover")
+	{
+		anthropicCacheFill.GET("/cache-fill", h.Admin.AnthropicCacheFill.Config)
+		anthropicCacheFill.PUT("/cache-fill", h.Admin.AnthropicCacheFill.Update)
+	}
+
 	dashboard := admin.Group("/dashboard")
 	{
 		dashboard.GET("/snapshot-v2", h.Admin.Dashboard.GetSnapshotV2)
