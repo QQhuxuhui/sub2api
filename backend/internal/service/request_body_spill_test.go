@@ -203,3 +203,26 @@ func TestProvideRequestBodySpillEnabledFeedsMinuteData(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, withoutSpill, withSpill)
 }
+
+// 数据根目录里带 ".." 且跨过符号链接：组件拒绝启用，两个候选目录都不被清理。
+func TestProvideRequestBodySpillRefusesDotDotInDataDir(t *testing.T) {
+	base := t.TempDir()
+	volume := filepath.Join(t.TempDir(), "volume")
+	require.NoError(t, os.MkdirAll(filepath.Join(volume, "version"), 0o700))
+	require.NoError(t, os.Symlink(filepath.Join(volume, "version"), filepath.Join(base, "link")))
+	// 系统会把 base/link/.. 解析成 volume；折叠 ".." 则得到 base。
+	for _, root := range []string{volume, base} {
+		dir := filepath.Join(root, "request-body-spill")
+		require.NoError(t, os.MkdirAll(dir, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "spill-keep.tmp"), nil, 0o600))
+	}
+	t.Setenv("DATA_DIR", filepath.Join(base, "link")+"/..")
+
+	obs, _ := newBodyBufferTestService(newBodyBufferFakeRepo(), &bodyBufferFakeSettings{}, bodyBufferT0)
+	spill := ProvideRequestBodySpill(bodySpillTestConfig("", true), obs)
+	require.Nil(t, spill.Store(), "a data dir with .. is refused, not normalized")
+	for _, root := range []string{volume, base} {
+		_, err := os.Stat(filepath.Join(root, "request-body-spill", "spill-keep.tmp"))
+		require.NoError(t, err, "nothing under %s was cleaned", root)
+	}
+}

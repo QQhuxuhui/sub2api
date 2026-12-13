@@ -332,6 +332,13 @@ func (h *Handle) Read(ctx context.Context, acquire AcquireFunc) (*ReadLease, err
 	started := s.clk.Now()
 	lease, attempted, err := h.read(ctx, acquire)
 
+	// 失败归类在取锁之前做：errors.Is 会调用错误链上外部错误自己的方法，不能
+	// 在持有 Store 锁时执行。
+	failure := ""
+	if err != nil {
+		failure = readFailureKind(err)
+	}
+
 	// 没有进入读回（未就绪、已关闭）的调用只记失败原因，不算一次读回。
 	s.mu.Lock()
 	b := s.bucketLocked()
@@ -340,8 +347,8 @@ func (h *Handle) Read(ctx context.Context, acquire AcquireFunc) (*ReadLease, err
 		b.stats.ReadMS.observe(s.clk.Now().Sub(started))
 		b.group(h.group).Reads++
 	}
-	if err != nil {
-		b.readFailed(readFailureKind(err))
+	if failure != "" {
+		b.readFailed(failure)
 	}
 	s.mu.Unlock()
 	return lease, err

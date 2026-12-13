@@ -3,7 +3,7 @@ package config
 import (
 	"fmt"
 	"os"
-	"path/filepath"
+	"strings"
 
 	"github.com/spf13/viper"
 )
@@ -92,7 +92,9 @@ func (c RequestBodySpillConfig) ResolveDir() string {
 	} else if info, err := os.Stat(requestBodySpillDockerDataDir); err == nil && info.IsDir() {
 		root = requestBodySpillDockerDataDir
 	}
-	return filepath.Join(root, requestBodySpillDirName)
+	// 不用 filepath.Join：它会折叠 root 里的 ".."，而组件要看到原样的路径才能
+	// 拒绝它（".." 跨过符号链接时，折叠后的路径是另一个目录）。
+	return strings.TrimRight(root, "/") + "/" + requestBodySpillDirName
 }
 
 // 声明为变量只为测试时替换。

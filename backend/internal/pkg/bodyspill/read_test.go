@@ -728,3 +728,29 @@ func TestRead_BlockedBudgetReleaseDoesNotHoldTheCaller(t *testing.T) {
 	h.Close(Result{})
 	fx.idle()
 }
+
+// reentrantErr 的 Is 会回头查询 Store：失败归类不能在持有 Store 锁时进行。
+type reentrantErr struct{ s *Store }
+
+func (e reentrantErr) Error() string { return "reentrant" }
+func (e reentrantErr) Is(error) bool { e.s.State(); return false }
+
+func TestRead_ClassifiesFailuresOutsideTheStoreLock(t *testing.T) {
+	fx := newFixture(t)
+	h := fx.stored(pattern(1000))
+	b := &budget{err: reentrantErr{fx.s}}
+	result := make(chan error, 1)
+	go func() {
+		_, err := h.Read(context.Background(), b.acquire)
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, ErrAcquire)
+	case <-time.After(waitLimit):
+		t.Fatal("Read deadlocked while classifying an external error")
+	}
+	require.Equal(t, map[string]int64{"acquire": 1}, fx.take().ReadFailed)
+	h.Close(Result{})
+	fx.idle()
+}

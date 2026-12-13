@@ -90,7 +90,7 @@ func TestRequestBodySpillResolveDir(t *testing.T) {
 
 	t.Setenv("DATA_DIR", "")
 	requestBodySpillDockerDataDir = filepath.Join(t.TempDir(), "missing")
-	require.Equal(t, "request-body-spill", RequestBodySpillConfig{}.ResolveDir())
+	require.Equal(t, "./request-body-spill", RequestBodySpillConfig{}.ResolveDir())
 
 	docker := t.TempDir()
 	requestBodySpillDockerDataDir = docker
@@ -99,4 +99,10 @@ func TestRequestBodySpillResolveDir(t *testing.T) {
 	t.Setenv("DATA_DIR", "/var/lib/app")
 	require.Equal(t, "/var/lib/app/request-body-spill", RequestBodySpillConfig{}.ResolveDir())
 	require.Equal(t, "/x", RequestBodySpillConfig{Dir: "/x"}.ResolveDir())
+
+	// 数据根目录里的 ".." 原样保留，交给组件去拒绝；末尾的斜杠不重复。
+	t.Setenv("DATA_DIR", "/base/link/..")
+	require.Equal(t, "/base/link/../request-body-spill", RequestBodySpillConfig{}.ResolveDir())
+	t.Setenv("DATA_DIR", "/var/lib/app/")
+	require.Equal(t, "/var/lib/app/request-body-spill", RequestBodySpillConfig{}.ResolveDir())
 }
