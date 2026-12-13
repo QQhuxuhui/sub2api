@@ -375,6 +375,7 @@ func TestSpill_StuckWrite(t *testing.T) {
 	require.False(t, h.Ready())
 	st := fx.s.State()
 	require.Equal(t, 1, st.Writing, "abandoning is a decision, not a release")
+	require.Equal(t, 1, st.Cleaning, "an abandoned write that is still stuck counts as cleaning up")
 	require.Equal(t, 1, st.Files)
 	require.Positive(t, st.DiskBytes)
 	require.Zero(t, hold.get())

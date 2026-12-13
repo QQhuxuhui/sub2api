@@ -482,11 +482,18 @@ func (r *resource) releaseOwner() {
 	s := r.s
 	s.mu.Lock()
 	if r.refs > 1 {
-		r.cleaning = true
-		s.cleaning++
+		r.markCleaningLocked()
 	}
 	s.mu.Unlock()
 	r.release()
+}
+
+// markCleaningLocked 把这份资源记为后台清理中；重复调用只计一次。
+func (r *resource) markCleaningLocked() {
+	if !r.cleaning {
+		r.cleaning = true
+		r.s.cleaning++
+	}
 }
 
 func (r *resource) giveBackLocked() {

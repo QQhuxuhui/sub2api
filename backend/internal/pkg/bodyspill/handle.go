@@ -93,6 +93,8 @@ func (h *Handle) decideLocked(result writeResult, err error) {
 		b.stats.WriteFailed++
 	case resultAbandoned:
 		b.stats.WriteAbandoned++
+		// 已放弃而写协程还没返回：正文、名额与额度仍被占着，算作后台清理中。
+		h.res.markCleaningLocked()
 	case resultCanceled:
 		b.stats.WriteCanceled++
 	}
@@ -321,7 +323,9 @@ type readState struct {
 	phase int
 	lease *ReadLease
 	err   error
-	ready chan struct{}
+	// failure 是 err 的内部归类，与 err 一起交付。
+	failure string
+	ready   chan struct{}
 }
 
 // Read 把正文整段读回。ctx 给出覆盖等名额、等预算、读取、解密、校验与交付的
@@ -330,14 +334,9 @@ type readState struct {
 func (h *Handle) Read(ctx context.Context, acquire AcquireFunc) (*ReadLease, error) {
 	s := h.s
 	started := s.clk.Now()
-	lease, attempted, err := h.read(ctx, acquire)
-
-	// 失败归类在取锁之前做：errors.Is 会调用错误链上外部错误自己的方法，不能
-	// 在持有 Store 锁时执行。
-	failure := ""
-	if err != nil {
-		failure = readFailureKind(err)
-	}
+	// failure 由产生错误的地方直接给出，不靠 errors.Is 回头遍历错误链：链上可能
+	// 有预算申请返回的外部错误，它自己的 Is/Unwrap 不该在这里被调用。
+	lease, attempted, failure, err := h.read(ctx, acquire)
 
 	// 没有进入读回（未就绪、已关闭）的调用只记失败原因，不算一次读回。
 	s.mu.Lock()
@@ -354,21 +353,15 @@ func (h *Handle) Read(ctx context.Context, acquire AcquireFunc) (*ReadLease, err
 	return lease, err
 }
 
-func readFailureKind(err error) string {
-	switch {
-	case errors.Is(err, ErrReadTimeout):
-		return "timeout"
-	case errors.Is(err, ErrIntegrity):
-		return "integrity"
-	case errors.Is(err, ErrReadFailed):
-		return "io"
-	case errors.Is(err, ErrAcquire):
-		return "acquire"
-	}
-	return "not_ready"
-}
+const (
+	readFailTimeout   = "timeout"
+	readFailIntegrity = "integrity"
+	readFailIO        = "io"
+	readFailAcquire   = "acquire"
+	readFailNotReady  = "not_ready"
+)
 
-func (h *Handle) read(ctx context.Context, acquire AcquireFunc) (lease *ReadLease, attempted bool, err error) {
+func (h *Handle) read(ctx context.Context, acquire AcquireFunc) (lease *ReadLease, attempted bool, failure string, err error) {
 	s := h.s
 
 	// 可读性检查与取得文件引用在同一临界区完成；此后每条路径都归还这份引用。
@@ -386,7 +379,7 @@ func (h *Handle) read(ctx context.Context, acquire AcquireFunc) (lease *ReadLeas
 	}
 	h.mu.Unlock()
 	if err != nil {
-		return nil, false, err
+		return nil, false, readFailNotReady, err
 	}
 
 	// 期限已到：ctx 已结束，或按时钟已过 ctx 的截止时间（取消回调可能被延迟）。
@@ -404,21 +397,21 @@ func (h *Handle) read(ctx context.Context, acquire AcquireFunc) (lease *ReadLeas
 
 	if expired() {
 		h.res.release()
-		return nil, true, ErrReadTimeout
+		return nil, true, readFailTimeout, ErrReadTimeout
 	}
 	select {
 	case s.readSem <- struct{}{}:
 	case <-ctx.Done():
 		h.res.release()
-		return nil, true, ErrReadTimeout
+		return nil, true, readFailTimeout, ErrReadTimeout
 	case <-timeout:
 		h.res.release()
-		return nil, true, ErrReadTimeout
+		return nil, true, readFailTimeout, ErrReadTimeout
 	}
 	if expired() {
 		<-s.readSem
 		h.res.release()
-		return nil, true, ErrReadTimeout
+		return nil, true, readFailTimeout, ErrReadTimeout
 	}
 
 	st := &readState{ready: make(chan struct{})}
@@ -432,10 +425,10 @@ func (h *Handle) read(ctx context.Context, acquire AcquireFunc) (lease *ReadLeas
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if st.phase == readDelivered {
-		return st.lease, true, st.err
+		return st.lease, true, st.failure, st.err
 	}
 	st.phase = readTimedOut
-	return nil, true, ErrReadTimeout
+	return nil, true, readFailTimeout, ErrReadTimeout
 }
 
 // deadlineSignal 返回一个在 ctx 的截止时间到达时（按 Store 时钟）关闭的信号。ctx
@@ -467,15 +460,18 @@ func (h *Handle) readWorker(ctx context.Context, acquire AcquireFunc, st *readSt
 	if acquire != nil {
 		release, err = acquire(ctx, h.plainSize)
 	}
+	failure := ""
 	switch {
 	case err != nil:
 		release = nil
 		err = fmt.Errorf("%w: %w", ErrAcquire, err)
+		failure = readFailAcquire
 	case expired():
 		err = ErrReadTimeout
+		failure = readFailTimeout
 	default:
 		buf = make([]byte, h.plainSize)
-		err = h.decrypt(buf)
+		failure, err = h.decrypt(buf)
 	}
 	if err != nil {
 		buf = nil
@@ -494,6 +490,7 @@ func (h *Handle) readWorker(ctx context.Context, acquire AcquireFunc, st *readSt
 	if st.phase == readWaiting && !expired() {
 		st.phase = readDelivered
 		st.err = err
+		st.failure = failure
 		if err == nil {
 			st.lease = &ReadLease{data: buf, release: release}
 		}
@@ -506,6 +503,7 @@ func (h *Handle) readWorker(ctx context.Context, acquire AcquireFunc, st *readSt
 	if st.phase == readWaiting {
 		st.phase = readDelivered
 		st.err = ErrReadTimeout
+		st.failure = readFailTimeout
 		close(st.ready)
 	}
 	st.mu.Unlock()
@@ -541,26 +539,28 @@ func (r *recordingReaderAt) recorded() error {
 }
 
 // decrypt 把密文解密进 buf 并校验整份文件：认证到末段、长度精确、末尾没有多余
-// 字节、摘要一致。任何一项不符都不留下可用的明文。
-func (h *Handle) decrypt(buf []byte) error {
+// 字节、摘要一致。任何一项不符都不留下可用的明文。failure 是错误的内部归类。
+func (h *Handle) decrypt(buf []byte) (failure string, err error) {
 	s := h.s
 	s.mu.Lock()
 	file := h.res.file
 	s.mu.Unlock()
 	if file == nil {
-		return ErrReadFailed
+		return readFailIO, ErrReadFailed
 	}
 	src := &recordingReaderAt{file: file}
-	err := h.decryptFrom(src, buf)
+	if err = h.decryptFrom(src, buf); err != nil {
+		failure = readFailIntegrity
+	}
 	if ioErr := src.recorded(); ioErr != nil {
-		err = fmt.Errorf("%w: %w", ErrReadFailed, ioErr)
+		failure, err = readFailIO, fmt.Errorf("%w: %w", ErrReadFailed, ioErr)
 	}
 	// 读回的数据又进了页缓存，同样建议内核丢弃。
 	_ = file.DropCache()
 	if err != nil {
 		clear(buf)
 	}
-	return err
+	return failure, err
 }
 
 func (h *Handle) decryptFrom(src *recordingReaderAt, buf []byte) error {

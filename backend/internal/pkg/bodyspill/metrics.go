@@ -163,26 +163,31 @@ func (b *minuteBucket) snapshot() MinuteStats {
 
 func minuteOf(t time.Time) int64 { return t.Unix() / 60 }
 
-// bucketLocked 返回 now 所在分钟的桶，并把超出保留窗口的旧桶丢弃。
+// trimLocked 按当前时间推进保留窗口：只保留最近 minuteRetention 个自然分钟（含
+// 当前分钟），更早的桶丢弃并记为缺测。窗口按时间算而不是按桶数算，所以空闲再
+// 久，过期的计数也不会被当成有效数据。
+func (s *Store) trimLocked(current int64) {
+	floor := current - minuteRetention + 1
+	if floor <= s.oldestMinute {
+		return
+	}
+	s.oldestMinute = floor
+	for m := range s.buckets {
+		if m < floor {
+			delete(s.buckets, m)
+		}
+	}
+}
+
+// bucketLocked 返回 now 所在分钟的桶。
 func (s *Store) bucketLocked() *minuteBucket {
 	minute := minuteOf(s.clk.Now())
+	s.trimLocked(minute)
 	if b, ok := s.buckets[minute]; ok {
 		return b
 	}
 	b := newMinuteBucket()
 	s.buckets[minute] = b
-	for len(s.buckets) > minuteRetention {
-		oldest := minute
-		for m := range s.buckets {
-			if m < oldest {
-				oldest = m
-			}
-		}
-		delete(s.buckets, oldest)
-		if oldest+1 > s.oldestMinute {
-			s.oldestMinute = oldest + 1
-		}
-	}
 	return b
 }
 
@@ -192,6 +197,7 @@ func (s *Store) TakeMinute(minute time.Time, instant bool) (stats MinuteStats, o
 	m := minuteOf(minute)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.trimLocked(minuteOf(s.clk.Now()))
 	if m < s.oldestMinute {
 		return MinuteStats{}, false
 	}

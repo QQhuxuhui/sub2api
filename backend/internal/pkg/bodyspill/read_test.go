@@ -526,16 +526,43 @@ func TestMetrics_Retention(t *testing.T) {
 		require.Equal(t, RejectEmpty, reject)
 		fx.clk.Advance(time.Minute)
 	}
-	for i := range 2 {
+	// 现在是第 17 分钟：窗口是第 3..17 分钟，第 0..2 分钟已被挤出。
+	for i := range 3 {
 		_, ok := fx.s.TakeMinute(opened.Add(time.Duration(i)*time.Minute), false)
 		require.False(t, ok, "minute %d was evicted", i)
 	}
-	kept, ok := fx.s.TakeMinute(opened.Add(2*time.Minute), false)
+	kept, ok := fx.s.TakeMinute(opened.Add(3*time.Minute), false)
 	require.True(t, ok)
 	require.Equal(t, map[string]int64{"empty": 1}, kept.Rejects)
 	idle, ok := fx.s.TakeMinute(fx.clk.Now(), false)
 	require.True(t, ok)
 	require.Empty(t, idle.Rejects, "a minute without events is a real zero")
+}
+
+// 稀疏流量：只有一次事件，之后长时间空闲——过期的那一分钟是缺测，不是旧数据。
+func TestMetrics_RetentionIsByTimeNotByBucketCount(t *testing.T) {
+	fx := newFixture(t)
+	opened := fx.clk.Now()
+	_, reject := fx.spillAs(1, 1, nil, nil)
+	require.Equal(t, RejectEmpty, reject)
+
+	fx.clk.Advance((minuteRetention - 1) * time.Minute)
+	fx.s.mu.Lock()
+	_, held := fx.s.buckets[minuteOf(opened)]
+	fx.s.mu.Unlock()
+	require.True(t, held, "still inside the window")
+
+	fx.clk.Advance(15 * time.Minute)
+	_, ok := fx.s.TakeMinute(opened, false)
+	require.False(t, ok, "the only event is older than the window")
+	_, ok = fx.s.TakeMinute(opened.Add(10*time.Minute), false)
+	require.False(t, ok, "idle minutes outside the window are missing too")
+	recent, ok := fx.s.TakeMinute(fx.clk.Now().Add(-5*time.Minute), false)
+	require.True(t, ok)
+	require.Empty(t, recent.Rejects)
+	fx.s.mu.Lock()
+	require.Empty(t, fx.s.buckets, "expired buckets are dropped even without new events")
+	fx.s.mu.Unlock()
 }
 
 func TestMetrics_OutcomeGroupsAreCapped(t *testing.T) {
@@ -749,6 +776,32 @@ func TestRead_ClassifiesFailuresOutsideTheStoreLock(t *testing.T) {
 		require.ErrorIs(t, err, ErrAcquire)
 	case <-time.After(waitLimit):
 		t.Fatal("Read deadlocked while classifying an external error")
+	}
+	require.Equal(t, map[string]int64{"acquire": 1}, fx.take().ReadFailed)
+	h.Close(Result{})
+	fx.idle()
+}
+
+// blockingErr 的 Is 永远不返回：读回不得为了归类失败而去调用它。
+type blockingErr struct{ forever chan struct{} }
+
+func (e blockingErr) Error() string { return "blocking" }
+func (e blockingErr) Is(error) bool { <-e.forever; return false }
+
+func TestRead_DoesNotWalkExternalErrorChains(t *testing.T) {
+	fx := newFixture(t)
+	h := fx.stored(pattern(1000))
+	b := &budget{err: blockingErr{make(chan struct{})}}
+	result := make(chan error, 1)
+	go func() {
+		_, err := h.Read(context.Background(), b.acquire)
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		require.Error(t, err)
+	case <-time.After(waitLimit):
+		t.Fatal("Read must not call into an external error to classify it")
 	}
 	require.Equal(t, map[string]int64{"acquire": 1}, fx.take().ReadFailed)
 	h.Close(Result{})
