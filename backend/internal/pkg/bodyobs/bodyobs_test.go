@@ -189,13 +189,19 @@ func TestBodyBufferRetryOutcome(t *testing.T) {
 	settle(agg, 10, canceled, twice)
 	// 成功出口优先于结算时的取消状态。
 	settle(agg, 10, canceled, func(ctx context.Context) { twice(ctx); NoteOutcome(ctx, false) })
+	// 走到成功出口，但向客户端写响应失败过（流式转发断连后照常收尾并返回成功）：记取消。
+	settle(agg, 10, covered, func(ctx context.Context) {
+		twice(ctx)
+		FromContext(ctx).NoteClientWriteFailed()
+		NoteOutcome(ctx, false)
+	})
 	// 不在覆盖范围的入口（如 Grok 视频）即使重试也不计。
 	settle(agg, 10, Settlement{GroupID: 4, Entrance: "POST /v1/videos"}, func(ctx context.Context) { twice(ctx); NoteOutcome(ctx, false) })
 
 	clock.Advance(time.Minute)
 	snap := agg.Seal(false)[0]
-	require.Equal(t, RetryCell{Requests: 5, Succeeded: 2, Failed: 1, Canceled: 2}, snap.RetryTotal)
-	require.Equal(t, []RetryGroupEntry{{Group: 4, RetryCell: RetryCell{Requests: 5, Succeeded: 2, Failed: 1, Canceled: 2}}}, snap.RetryGroups)
+	require.Equal(t, RetryCell{Requests: 6, Succeeded: 2, Failed: 1, Canceled: 3}, snap.RetryTotal)
+	require.Equal(t, []RetryGroupEntry{{Group: 4, RetryCell: RetryCell{Requests: 6, Succeeded: 2, Failed: 1, Canceled: 3}}}, snap.RetryGroups)
 }
 
 func TestBodyBufferMinuteAttributionAndIdleMinutes(t *testing.T) {

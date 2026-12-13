@@ -91,6 +91,26 @@ func TestBodyBufferResponsesLoopCountsAttemptsAndOutcome(t *testing.T) {
 		require.Equal(t, int64(1), snap.Wait.CallsWithoutSend)
 	})
 
+	// 真实循环：第一次转发失败换号，第二次上游流式正常结束，但向客户端写响应失败。
+	// 流式转发会继续把上游读完、照常计费并返回 nil 错误，handler 走到成功出口。
+	t.Run("换号后下游写失败不算成功", func(t *testing.T) {
+		upstream := newAstraProCapturedUpstream(upstreamJSON(http.StatusBadRequest, encryptedErrorBody), preludeUpstreamStream())
+		h := newOpenAIResponsesFailoverTestHandler(t, upstream)
+		enableFailoverPolicy(t, h, []int64{failoverTestGroupID})
+		c, _ := newAstraProFailoverContext(t, astraProRequestBody)
+		probe := attachBodyBufferProbe(c)
+		gone := &bodyBufferGoneWriter{ResponseWriter: c.Writer, req: probe.req}
+		c.Writer = gone
+
+		h.Responses(c)
+
+		_, accountIDs, _ := upstream.snapshot()
+		require.ElementsMatch(t, []int64{1, 2}, accountIDs)
+		require.Positive(t, gone.failed, "第二次转发确实尝试过向客户端写")
+		snap := probe.settle(t, true)
+		require.Equal(t, bodyobs.RetryCell{Requests: 1, Canceled: 1}, snap.RetryTotal)
+	})
+
 	t.Run("没有观测对象时处理结果不变", func(t *testing.T) {
 		upstream := newAstraProCapturedUpstream(upstreamJSON(http.StatusBadRequest, encryptedErrorBody), astra200())
 		h := newOpenAIResponsesFailoverTestHandler(t, upstream)

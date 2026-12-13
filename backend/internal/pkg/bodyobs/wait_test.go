@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"strings"
 	"sync"
 	"testing"
@@ -176,6 +177,40 @@ func TestBodyBufferWaitExpectContinue(t *testing.T) {
 	require.Equal(t, int64(1), stats.Paired)
 	require.Zero(t, stats.SendsUnpaired+stats.CallsWithoutSend)
 	require.GreaterOrEqual(t, stats.SumMs, int64(50))
+}
+
+// 上游调用没有正常返回（例如 panic 后被上层恢复）时 Done 不会被调用；请求结算
+// 必须兜底终结，否则「在等待的调用数」会一直多算，空闲分钟也在累加等待量。
+func TestBodyBufferWaitSettleClosesAbandonedCalls(t *testing.T) {
+	clock := newFakeClock(baseTime)
+	agg := NewAggregator(clock.Now, true)
+	_, gen := agg.State()
+	obs := NewRequest(agg, gen)
+	ctx := WithRequest(context.Background(), obs)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://upstream.invalid", strings.NewReader("x"))
+	require.NoError(t, err)
+	wait := BeginUpstreamWait(&req)
+	// 模拟传输层报告「请求已发完」，随后调用方 panic，Done 没有执行。
+	httptrace.ContextClientTrace(req.Context()).WroteRequest(httptrace.WroteRequestInfo{})
+	never := BeginUpstreamWait(&req) // 第二次调用连发送都没发生
+
+	clock.Advance(10 * time.Second) // 11:59:40
+	obs.Settle(Settlement{GroupID: 1, Entrance: "POST /v1/responses"})
+	wait.Done(nil) // 结算之后迟到的 Done 不再生效
+	never.Done(nil)
+
+	clock.Set(time.Date(2026, 12, 13, 12, 3, 0, 0, time.UTC))
+	snaps := agg.Seal(false)
+	require.Len(t, snaps, 4)
+	require.Equal(t, int64(10000), snaps[0].Wait.WaitingMs)
+	require.Equal(t, int64(1), snaps[0].Wait.SendsUnpaired)
+	require.Equal(t, int64(1), snaps[0].Wait.CallsWithoutSend)
+	require.Zero(t, snaps[0].Wait.Paired)
+	for _, snap := range snaps[1:] {
+		require.Zero(t, snap.Wait.WaitingMs, "空闲分钟不得继续累加等待量")
+		require.Zero(t, snap.Wait.SendsUnpaired+snap.Wait.CallsWithoutSend)
+	}
 }
 
 func TestBodyBufferWaitFailureTerminalStates(t *testing.T) {

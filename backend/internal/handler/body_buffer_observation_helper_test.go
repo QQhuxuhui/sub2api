@@ -4,14 +4,36 @@ package handler
 
 import (
 	"bytes"
+	"io"
 	"net/http"
 	"net/http/httptest"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/bodyobs"
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 )
+
+// bodyBufferGoneWriter 模拟客户端已断开：正文写入一律失败，并像入口层的包装写入器
+// 那样把写失败通知观测对象。
+type bodyBufferGoneWriter struct {
+	gin.ResponseWriter
+	req    *bodyobs.Request
+	failed int
+}
+
+func (w *bodyBufferGoneWriter) Write([]byte) (int, error) {
+	w.failed++
+	w.req.NoteClientWriteFailed()
+	return 0, io.ErrClosedPipe
+}
+
+func (w *bodyBufferGoneWriter) WriteString(string) (int, error) {
+	w.failed++
+	w.req.NoteClientWriteFailed()
+	return 0, io.ErrClosedPipe
+}
 
 func pkghttputilErrBudget() error { return pkghttputil.ErrRequestBodyMemoryBudget }
 

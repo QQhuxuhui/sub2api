@@ -55,6 +55,9 @@ func BeginUpstreamWait(reqp **http.Request) *UpstreamWait {
 		},
 	}
 	*reqp = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	r.mu.Lock()
+	r.waits = append(r.waits, w)
+	r.mu.Unlock()
 	return w
 }
 

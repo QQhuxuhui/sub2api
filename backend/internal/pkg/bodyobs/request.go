@@ -7,6 +7,7 @@ package bodyobs
 
 import (
 	"context"
+	"errors"
 	"sync"
 )
 
@@ -121,6 +122,7 @@ type Request struct {
 	attempts  int
 	succeeded bool
 	canceled  bool
+	waits     []*UpstreamWait
 }
 
 type requestKey struct{}
@@ -250,6 +252,20 @@ func NoteOutcome(ctx context.Context, clientGone bool) {
 	r.mu.Unlock()
 }
 
+// NoteClientWriteFailed 记录向客户端写响应失败（客户端已断开或写超时）。流式
+// 转发在下游写失败后仍会把上游读完、照常计费并正常返回，handler 因此会走到
+// 成功出口；有了这个标记，这类请求记为取消而不是成功。
+func (r *Request) NoteClientWriteFailed() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.canceled = true
+	r.mu.Unlock()
+}
+
+var errRequestSettled = errors.New("bodyobs: request settled before the upstream call returned")
+
 // Settlement 是请求结束时由入口层给出的归类信息。
 type Settlement struct {
 	GroupID      int64
@@ -272,7 +288,16 @@ func (r *Request) Settle(s Settlement) {
 	reason := r.reason
 	attempts := r.attempts
 	succeeded, canceled := r.succeeded, r.canceled
+	waits := r.waits
+	r.waits = nil
 	r.mu.Unlock()
+
+	// 正常情况下每次上游调用返回时都已终结。这里兜住调用没有正常返回的情形
+	// （例如上游调用 panic 后被上层恢复），否则进程级的「在等待调用数」会一直
+	// 多算下去。已终结的句柄再次调用是空操作。
+	for _, w := range waits {
+		w.Done(errRequestSettled)
+	}
 
 	if s.ZeroBody && !bodyKnown {
 		bodyLen, bodyKnown = 0, true
@@ -290,9 +315,13 @@ func (r *Request) Settle(s Settlement) {
 	if s.RetryCovered && attempts >= 2 {
 		c.retried = true
 		switch {
+		case canceled:
+			// 已确知客户端没有收到完整响应（转发结果标记断连，或写响应失败），
+			// 即使 handler 走到了成功出口也不算成功。
+			c.outcome = RetryCanceled
 		case succeeded:
 			c.outcome = RetrySucceeded
-		case canceled || s.ContextCanceled:
+		case s.ContextCanceled:
 			c.outcome = RetryCanceled
 		default:
 			c.outcome = RetryFailed

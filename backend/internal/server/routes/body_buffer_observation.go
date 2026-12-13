@@ -41,11 +41,40 @@ func wrapBodyLimitWithObservation(obs *service.BodyBufferObservationService, inn
 		// 下游可能替换 c.Request（带新的 context），结算要用的取消状态以入口时的
 		// context 为准：它随客户端断开或服务端超时而取消。
 		entryCtx := c.Request.Context()
+		// 只为记下「向客户端写响应失败」而包一层写入器，写入本身原样透传。
+		original := c.Writer
+		c.Writer = &bodyBufferResponseWriter{ResponseWriter: original, req: req}
 		defer func() {
+			c.Writer = original
 			req.Settle(bodyBufferSettlement(c, entryCtx.Err() != nil))
 		}()
 		inner(c)
 	}
+}
+
+// bodyBufferResponseWriter 原样透传所有写入，只在写失败时通知观测对象。
+type bodyBufferResponseWriter struct {
+	gin.ResponseWriter
+	req *bodyobs.Request
+}
+
+// Unwrap 让 http.ResponseController 能找到底层写入器（与其他包装写入器一致）。
+func (w *bodyBufferResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *bodyBufferResponseWriter) Write(data []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(data)
+	if err != nil {
+		w.req.NoteClientWriteFailed()
+	}
+	return n, err
+}
+
+func (w *bodyBufferResponseWriter) WriteString(s string) (int, error) {
+	n, err := w.ResponseWriter.WriteString(s)
+	if err != nil {
+		w.req.NoteClientWriteFailed()
+	}
+	return n, err
 }
 
 func bodyBufferSettlement(c *gin.Context, contextCanceled bool) bodyobs.Settlement {

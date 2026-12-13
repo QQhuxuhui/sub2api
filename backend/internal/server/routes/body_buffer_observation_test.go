@@ -235,6 +235,51 @@ func TestBodyBufferWrapRetryOutcome(t *testing.T) {
 		"视频路由不在重试覆盖范围内")
 }
 
+// failingResponseWriter 模拟客户端已断开：头可以写，正文写入一律失败。
+type failingResponseWriter struct {
+	header http.Header
+	status int
+}
+
+func (w *failingResponseWriter) Header() http.Header       { return w.header }
+func (w *failingResponseWriter) WriteHeader(status int)    { w.status = status }
+func (w *failingResponseWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+// 流式转发在下游写失败后照常收尾并返回成功，handler 会走到成功出口；这类请求
+// 必须记为取消，不能抬高重试成功率。
+func TestBodyBufferWrapClientWriteFailureIsNotSuccess(t *testing.T) {
+	obs := newBodyBufferRouteObservation()
+	var writeErrs []error
+	var wrapped bool
+	engine := bodyBufferTestEngine(obs, 64<<20, func(g *gin.RouterGroup) {
+		g.POST("/v1/responses", func(c *gin.Context) {
+			_, _ = io.Copy(io.Discard, c.Request.Body)
+			_, wrapped = c.Writer.(*bodyBufferResponseWriter)
+			bodyobs.NoteAttempt(c.Request.Context())
+			bodyobs.NoteAttempt(c.Request.Context())
+			c.Status(http.StatusOK)
+			_, err := c.Writer.Write([]byte("data: first\n\n"))
+			writeErrs = append(writeErrs, err)
+			_, err = c.Writer.WriteString("data: second\n\n")
+			writeErrs = append(writeErrs, err)
+			// 上游读完、用量照常提交，转发返回 nil 错误，结果里没有断连标记。
+			bodyobs.NoteOutcome(c.Request.Context(), false)
+		})
+	})
+
+	gone := &failingResponseWriter{header: http.Header{}}
+	engine.ServeHTTP(gone, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader("x")))
+	require.True(t, wrapped)
+	require.Equal(t, []error{io.ErrClosedPipe, io.ErrClosedPipe}, writeErrs, "写入结果原样透传给 handler")
+
+	ok := httptest.NewRecorder()
+	engine.ServeHTTP(ok, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader("x")))
+	require.Equal(t, "data: first\n\ndata: second\n\n", ok.Body.String())
+
+	snap := sealBodyBufferSnapshot(t, obs)
+	require.Equal(t, bodyobs.RetryCell{Requests: 2, Succeeded: 1, Canceled: 1}, snap.RetryTotal)
+}
+
 func TestBodyBufferWebSocketClassification(t *testing.T) {
 	obs := newBodyBufferRouteObservation()
 	engine := bodyBufferTestEngine(obs, 64<<20, func(g *gin.RouterGroup) {
