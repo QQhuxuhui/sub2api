@@ -173,6 +173,44 @@ describe('BodyBufferView', () => {
     wrapper.unmount()
   })
 
+  it('ignores a settings response that arrives after the user already switched', async () => {
+    let resolveSettings: (value: unknown) => void = () => {}
+    getSettings.mockImplementationOnce(() => new Promise((resolve) => (resolveSettings = resolve)))
+    updateSettings.mockResolvedValue({ enabled: true })
+    const wrapper = mountView()
+    await flushPromises()
+    const toggle = wrapper.find('[data-test="body-buffer-toggle"]')
+    expect(toggle.attributes('aria-checked')).toBe('false')
+
+    // 初始读取还没返回，用户先把采集打开并保存成功。
+    await toggle.trigger('click')
+    await flushPromises()
+    expect(updateSettings).toHaveBeenCalledWith({ enabled: true })
+    expect(toggle.attributes('aria-checked')).toBe('true')
+
+    // 迟到的旧读取结果不得把开关改回去。
+    resolveSettings({ enabled: false })
+    await flushPromises()
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    wrapper.unmount()
+  })
+
+  it('drops the previous result when a filter change fails to load', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.find('[data-test="body-buffer-empty"]').exists()).toBe(false)
+    const [, group] = wrapper.findAllComponents(SelectStub)
+
+    getMetrics.mockRejectedValueOnce({ response: { data: { message: 'boom' } } })
+    group.vm.$emit('update:modelValue', 4)
+    await flushPromises()
+
+    expect(showError).toHaveBeenCalledWith('boom')
+    // 选择器已是分组 4，页面不得继续展示上一个分组的数据。
+    expect(wrapper.find('[data-test="body-buffer-empty"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
   it('reloads with the chosen range and group, aborting the request in flight', async () => {
     const wrapper = mountView()
     await flushPromises()

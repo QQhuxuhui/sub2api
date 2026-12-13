@@ -23,6 +23,9 @@ type bodyBufferFakeRepo struct {
 	block     chan struct{}
 	deletes   []int64
 	scanCalls []bodyBufferScanCall
+	// blockDelete 非 nil 时，清理会卡住直到它被关闭或 ctx 取消。
+	blockDelete   chan struct{}
+	deleteEntered chan struct{}
 }
 
 func newBodyBufferFakeRepo() *bodyBufferFakeRepo {
@@ -96,7 +99,17 @@ type bodyBufferScanCall struct {
 	includeGroups bool
 }
 
-func (r *bodyBufferFakeRepo) DeleteMinutesBefore(_ context.Context, cutoff time.Time, limit int) (int64, error) {
+func (r *bodyBufferFakeRepo) DeleteMinutesBefore(ctx context.Context, cutoff time.Time, limit int) (int64, error) {
+	if r.blockDelete != nil {
+		if r.deleteEntered != nil {
+			close(r.deleteEntered)
+		}
+		select {
+		case <-r.blockDelete:
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var keys []time.Time
@@ -406,6 +419,60 @@ func TestBodyBufferObservationStartStopFlushesCurrentMinute(t *testing.T) {
 	require.True(t, stored.Partial)
 	require.NotNil(t, stored.Mem)
 	require.Equal(t, int64(1), stored.Mem.BudgetUsed)
+}
+
+// 开关关着的状态下重启：构造到读完开关之间的时间不得按默认的开启状态计入首
+// 分钟，不采样、不入库。
+func TestBodyBufferObservationStartWithPersistedOff(t *testing.T) {
+	repo := newBodyBufferFakeRepo()
+	settings := &bodyBufferFakeSettings{value: "false", present: true}
+	svc, clock := newBodyBufferTestService(repo, settings, bodyBufferT0.Add(10*time.Second))
+	clock.Set(bodyBufferT0.Add(10*time.Second + 100*time.Millisecond)) // 构造之后才读到开关
+	svc.Start(nil)
+
+	enabled, _ := svc.Enabled()
+	require.False(t, enabled)
+	clock.Set(bodyBufferT0.Add(2*time.Minute + time.Second))
+	snaps := svc.seal(false, false)
+	require.NotEmpty(t, snaps)
+	for _, snap := range snaps {
+		require.False(t, snap.Enabled, snap.Minute.String())
+	}
+	svc.Stop()
+	require.Empty(t, repo.rows, "关闭期间不入库")
+
+	// 读不到开关时保持默认开启。
+	failing := &bodyBufferFakeSettings{getErr: errors.New("db down")}
+	other, _ := newBodyBufferTestService(newBodyBufferFakeRepo(), failing, bodyBufferT0)
+	other.Start(nil)
+	enabled, _ = other.Enabled()
+	require.True(t, enabled)
+	other.Stop()
+}
+
+// 退出时清理正卡在数据库上：Stop 取消它并照常写出当前分钟，不等清理自己超时。
+func TestBodyBufferObservationStopDoesNotWaitForBlockedCleanup(t *testing.T) {
+	repo := newBodyBufferFakeRepo()
+	repo.blockDelete = make(chan struct{})
+	repo.deleteEntered = make(chan struct{})
+	svc, clock := newBodyBufferTestService(repo, &bodyBufferFakeSettings{}, bodyBufferT0.Add(20*time.Second))
+	svc.Start(nil)
+
+	svc.wg.Add(1)
+	go func() {
+		defer svc.wg.Done()
+		svc.cleanupOnce()
+	}()
+	<-repo.deleteEntered
+
+	_, gen := svc.Enabled()
+	bodyobs.NewRequest(svc.Aggregator(), gen).Settle(bodyobs.Settlement{GroupID: 4, Entrance: "POST /v1/responses"})
+	clock.Set(bodyBufferT0.Add(40 * time.Second))
+
+	started := time.Now()
+	svc.Stop()
+	require.Less(t, time.Since(started), 2*time.Second, "不得等清理的 60 秒超时")
+	require.Len(t, repo.rows, 1, "当前分钟照常写出")
 }
 
 func TestBodyBufferObservationCleanup(t *testing.T) {

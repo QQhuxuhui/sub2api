@@ -82,6 +82,12 @@ type BodyBufferObservationService struct {
 	started   atomic.Bool
 	stopCh    chan struct{}
 	wg        sync.WaitGroup
+	// lifeCtx 在 Stop 时取消，后台任务的数据库操作都从它派生，退出不必等它们超时。
+	lifeCtx    context.Context
+	lifeCancel context.CancelFunc
+	// interrupted 存放退出时正在写、被取消的快照，留给 Stop 的最终刷盘。
+	interruptedMu sync.Mutex
+	interrupted   []bodyobs.Snapshot
 }
 
 // NewBodyBufferObservationService 建立观测服务。采集默认开启，Start 时再按设置
@@ -92,7 +98,10 @@ func NewBodyBufferObservationService(repo BodyBufferRepository, settingRepo Sett
 
 func newBodyBufferObservationService(repo BodyBufferRepository, settingRepo SettingRepository, clock func() time.Time) *BodyBufferObservationService {
 	host, _ := os.Hostname()
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	return &BodyBufferObservationService{
+		lifeCtx:       lifeCtx,
+		lifeCancel:    lifeCancel,
 		repo:          repo,
 		settings:      settingRepo,
 		agg:           bodyobs.NewAggregator(clock, true),
@@ -130,9 +139,17 @@ func (s *BodyBufferObservationService) Start(budgetUsage func() (used, limit int
 	}
 	s.startOnce.Do(func() {
 		s.budgetUsage = budgetUsage
-		ctx, cancel := context.WithTimeout(context.Background(), bodyBufferPreloadTimeout)
-		s.refreshSwitch(ctx)
+		// 先读到持久化的开关，再从这一刻起按它计时：开关关着重启时，构造到读完
+		// 开关的这一小段不会被当成开启而写出首分钟的数据。读不到则保持默认开启。
+		ctx, cancel := context.WithTimeout(s.lifeCtx, bodyBufferPreloadTimeout)
+		enabled, ok := s.readSwitch(ctx)
 		cancel()
+		if !ok {
+			enabled = true
+		}
+		s.switchMu.Lock()
+		s.agg.Reset(enabled)
+		s.switchMu.Unlock()
 
 		s.started.Store(true)
 		s.wg.Add(4)
@@ -152,12 +169,29 @@ func (s *BodyBufferObservationService) Stop() {
 		if !s.started.Load() {
 			return
 		}
-		close(s.stopCh)
-		s.wg.Wait()
-
+		// 整个退出过程共用一个期限：取消后台任务的数据库操作，等它们收尾，再用
+		// 剩下的时间写出当前分钟。后台任务没能按时退出就放弃刷盘，不拖住进程。
 		ctx, cancel := context.WithTimeout(context.Background(), bodyBufferStopFlushTimeout)
 		defer cancel()
-		pending := s.drainQueue()
+		close(s.stopCh)
+		s.lifeCancel()
+		done := make(chan struct{})
+		go func() {
+			s.wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			logger.L().Warn("request_body_buffer_stop_timeout")
+			return
+		}
+
+		s.interruptedMu.Lock()
+		pending := s.interrupted
+		s.interrupted = nil
+		s.interruptedMu.Unlock()
+		pending = append(pending, s.drainQueue()...)
 		pending = append(pending, s.seal(true, true)...)
 		for _, snap := range pending {
 			if !snap.Enabled {
@@ -203,14 +237,8 @@ func (s *BodyBufferObservationService) refreshSwitch(ctx context.Context) {
 	version := s.switchVersion
 	s.switchMu.Unlock()
 
-	value, err := s.settings.GetValue(ctx, SettingKeyRequestBodyBufferObservationEnabled)
-	enabled := true
-	switch {
-	case err == nil:
-		enabled = parseBodyBufferEnabled(value)
-	case errors.Is(err, ErrSettingNotFound):
-		// 键缺失即默认开启。
-	default:
+	enabled, ok := s.readSwitch(ctx)
+	if !ok {
 		return
 	}
 
@@ -220,6 +248,22 @@ func (s *BodyBufferObservationService) refreshSwitch(ctx context.Context) {
 		return
 	}
 	s.agg.SetEnabled(enabled)
+}
+
+// readSwitch 读取持久化的开关。键缺失即默认开启；读取失败时 ok 为 false。
+func (s *BodyBufferObservationService) readSwitch(ctx context.Context) (enabled, ok bool) {
+	if s.settings == nil {
+		return true, false
+	}
+	value, err := s.settings.GetValue(ctx, SettingKeyRequestBodyBufferObservationEnabled)
+	switch {
+	case err == nil:
+		return parseBodyBufferEnabled(value), true
+	case errors.Is(err, ErrSettingNotFound):
+		return true, true
+	default:
+		return true, false
+	}
 }
 
 // SetEnabled 持久化开关并立即应用到本实例。写库与本地应用在同一把锁内完成，
@@ -251,7 +295,7 @@ func (s *BodyBufferObservationService) runRefreshLoop() {
 		case <-s.stopCh:
 			return
 		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(context.Background(), bodyBufferPreloadTimeout)
+			ctx, cancel := context.WithTimeout(s.lifeCtx, bodyBufferPreloadTimeout)
 			s.refreshSwitch(ctx)
 			cancel()
 		}
@@ -348,17 +392,28 @@ func (s *BodyBufferObservationService) writeWithRetry(snap bodyobs.Snapshot) {
 		if attempt > 0 {
 			select {
 			case <-s.stopCh:
-				s.writeFailures.Add(1)
-				return
 			case <-time.After(bodyBufferWriteRetryBackoff):
 			}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), bodyBufferWriteTimeout)
+		if s.lifeCtx.Err() != nil {
+			// 正在退出：这份快照留给 Stop 的最终刷盘，不算失败。
+			s.interruptedMu.Lock()
+			s.interrupted = append(s.interrupted, snap)
+			s.interruptedMu.Unlock()
+			return
+		}
+		ctx, cancel := context.WithTimeout(s.lifeCtx, bodyBufferWriteTimeout)
 		err = s.writeSnapshot(ctx, snap)
 		cancel()
 		if err == nil {
 			return
 		}
+	}
+	if s.lifeCtx.Err() != nil {
+		s.interruptedMu.Lock()
+		s.interrupted = append(s.interrupted, snap)
+		s.interruptedMu.Unlock()
+		return
 	}
 	s.writeFailures.Add(1)
 	logger.L().Warn("request_body_buffer_write_failed", zap.Time("minute", snap.Minute), zap.String("instance", s.instanceID), zap.Error(err))
@@ -397,13 +452,15 @@ func (s *BodyBufferObservationService) cleanupOnce() {
 	if s.repo == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), bodyBufferCleanupTimeout)
+	ctx, cancel := context.WithTimeout(s.lifeCtx, bodyBufferCleanupTimeout)
 	defer cancel()
 	cutoff := s.clock().Add(-bodyBufferRetention)
 	for {
 		deleted, err := s.repo.DeleteMinutesBefore(ctx, cutoff, bodyBufferCleanupBatch)
 		if err != nil {
-			logger.L().Warn("request_body_buffer_cleanup_failed", zap.Error(err))
+			if s.lifeCtx.Err() == nil {
+				logger.L().Warn("request_body_buffer_cleanup_failed", zap.Error(err))
+			}
 			return
 		}
 		if deleted < bodyBufferCleanupBatch {

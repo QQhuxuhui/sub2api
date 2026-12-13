@@ -187,7 +187,8 @@ func TestBodyBufferRetryOutcome(t *testing.T) {
 	canceled := covered
 	canceled.ContextCanceled = true
 	settle(agg, 10, canceled, twice)
-	// 成功出口优先于结算时的取消状态。
+	// 走到成功出口但结算时入口 context 已取消（例如断连后上游无新数据、排水超时
+	// 后正常返回，既无断连标记也没有再写下游）：记取消，不记成功。
 	settle(agg, 10, canceled, func(ctx context.Context) { twice(ctx); NoteOutcome(ctx, false) })
 	// 走到成功出口，但向客户端写响应失败过（流式转发断连后照常收尾并返回成功）：记取消。
 	settle(agg, 10, covered, func(ctx context.Context) {
@@ -200,8 +201,8 @@ func TestBodyBufferRetryOutcome(t *testing.T) {
 
 	clock.Advance(time.Minute)
 	snap := agg.Seal(false)[0]
-	require.Equal(t, RetryCell{Requests: 6, Succeeded: 2, Failed: 1, Canceled: 3}, snap.RetryTotal)
-	require.Equal(t, []RetryGroupEntry{{Group: 4, RetryCell: RetryCell{Requests: 6, Succeeded: 2, Failed: 1, Canceled: 3}}}, snap.RetryGroups)
+	require.Equal(t, RetryCell{Requests: 6, Succeeded: 1, Failed: 1, Canceled: 4}, snap.RetryTotal)
+	require.Equal(t, []RetryGroupEntry{{Group: 4, RetryCell: RetryCell{Requests: 6, Succeeded: 1, Failed: 1, Canceled: 4}}}, snap.RetryGroups)
 }
 
 func TestBodyBufferMinuteAttributionAndIdleMinutes(t *testing.T) {

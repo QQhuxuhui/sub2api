@@ -315,14 +315,15 @@ func (r *Request) Settle(s Settlement) {
 	if s.RetryCovered && attempts >= 2 {
 		c.retried = true
 		switch {
-		case canceled:
-			// 已确知客户端没有收到完整响应（转发结果标记断连，或写响应失败），
-			// 即使 handler 走到了成功出口也不算成功。
+		case canceled || s.ContextCanceled:
+			// 客户端没有收到完整响应：转发结果标记了断连、写响应失败过，或请求结束
+			// 时入口 context 已取消。断连后转发往往仍把上游读完、照常计费并正常
+			// 返回（有的路径既不带断连标记也没有再写下游），handler 会走到成功
+			// 出口，所以取消优先于成功出口。代价是「收完响应立刻断开」的极少数
+			// 请求会被少算为成功，方向是保守的。
 			c.outcome = RetryCanceled
 		case succeeded:
 			c.outcome = RetrySucceeded
-		case s.ContextCanceled:
-			c.outcome = RetryCanceled
 		default:
 			c.outcome = RetryFailed
 		}

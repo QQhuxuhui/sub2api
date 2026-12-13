@@ -178,6 +178,8 @@ const loading = ref(false)
 
 let fetchController: AbortController | null = null
 let fetchSeq = 0
+// 每次用户切换开关就加一；设置读取开始之后发生过切换，读取结果作废。
+let settingsVersion = 0
 let refreshTimer: ReturnType<typeof setInterval> | null = null
 
 const timeRangeOptions = computed(() =>
@@ -191,7 +193,8 @@ const groupOptions = computed(() => [
 
 const series = computed(() => buildBodyBufferSeries(metrics.value?.points))
 const labels = computed(() => series.value.buckets.map((b) => formatBucketLabel(b, RANGE_MINUTES[timeRange.value])))
-const showEmpty = computed(() => metrics.value !== null && !series.value.hasData)
+// 没有可画的数据：结果为空，或筛选变更后加载失败（结果已清空且不在加载中）。
+const showEmpty = computed(() => !series.value.hasData && (metrics.value !== null || !loading.value))
 
 const summary = computed(() => metrics.value?.summary ?? null)
 const incompletePoints = computed(() => summary.value?.incomplete_points ?? 0)
@@ -311,10 +314,11 @@ async function loadMetrics(silent = false) {
 }
 
 async function loadSettings() {
+  const version = settingsVersion
   try {
     const settings = await adminAPI.bodyBuffer.getSettings()
-    // 用户已经在切换时，以切换结果为准。
-    if (!togglePending.value) enabled.value = settings.enabled === true
+    // 读取期间用户切换过开关（不论保存是否已经返回），以切换结果为准。
+    if (version === settingsVersion && !togglePending.value) enabled.value = settings.enabled === true
   } catch (err) {
     appStore.showError(errorText(err))
   }
@@ -333,6 +337,7 @@ async function loadGroups() {
 async function handleToggle(next: boolean) {
   if (togglePending.value) return
   const previous = enabled.value
+  settingsVersion++
   togglePending.value = true
   enabled.value = next
   try {
@@ -350,6 +355,8 @@ function handleRangeChange(value: string | number | boolean | null) {
   const key = String(value ?? '') as RangeKey
   if (!(key in RANGE_MINUTES) || key === timeRange.value) return
   timeRange.value = key
+  // 筛选条件变了，旧结果不再对应新条件：先清空，加载失败时显示空态而不是旧数据。
+  metrics.value = null
   void loadMetrics()
 }
 
@@ -358,6 +365,7 @@ function handleGroupChange(value: string | number | boolean | null) {
   const next = value !== null && value !== '' && Number.isFinite(id) && id > 0 ? id : null
   if (next === groupId.value) return
   groupId.value = next
+  metrics.value = null
   void loadMetrics()
 }
 

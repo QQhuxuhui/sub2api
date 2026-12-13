@@ -327,6 +327,24 @@ func (a *Aggregator) SetEnabled(enabled bool) {
 	a.publishStateLocked()
 }
 
+// Reset 丢弃尚未封存的数据，从当前时刻重新开始计时，并设为给定的启用状态。
+// 服务在启动时读到持久化的开关之后调用，避免「构造到读完开关」这段时间按默认
+// 的启用状态计入首分钟。
+func (a *Aggregator) Reset(enabled bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.clock()
+	a.buckets = make(map[int64]*bucket)
+	a.nextSeal = minuteOf(now)
+	a.accountedAt = now
+	a.waiting = 0
+	if a.enabled != enabled {
+		a.enabled = enabled
+		a.gen++
+	}
+	a.publishStateLocked()
+}
+
 func (a *Aggregator) bucketLocked(minute int64) *bucket {
 	b := a.buckets[minute]
 	if b == nil {
