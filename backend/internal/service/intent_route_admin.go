@@ -158,15 +158,15 @@ type IntentClassifyTestResult struct {
 	// MatchedBy is "keyword" when a keyword decided (the classifier was not
 	// asked), "jev" when Jev judged the text, "classifier" when the model was
 	// asked, "" when neither applied.
-	MatchedBy  string  `json:"matched_by"`
+	MatchedBy string `json:"matched_by"`
 	// AllowPrefixID is the allow prefix the text starts with, when MatchedBy
 	// is "allow_prefix": the text is not routed at all.
-	AllowPrefixID int64 `json:"allow_prefix_id,omitempty"`
-	Keyword    string  `json:"keyword,omitempty"`
-	Answer     string  `json:"answer"`
-	Intent     string  `json:"intent"`
-	Understood bool    `json:"understood"`
-	AccountIDs []int64 `json:"account_ids"`
+	AllowPrefixID int64   `json:"allow_prefix_id,omitempty"`
+	Keyword       string  `json:"keyword,omitempty"`
+	Answer        string  `json:"answer"`
+	Intent        string  `json:"intent"`
+	Understood    bool    `json:"understood"`
+	AccountIDs    []int64 `json:"account_ids"`
 	// APIKeyID and TargetGroupID are set when the matched rule targets an
 	// API key (TargetGroupID 0 when the key does not resolve).
 	APIKeyID      int64 `json:"api_key_id,omitempty"`
@@ -986,6 +986,8 @@ func (s *IntentRouterService) TestClassify(ctx context.Context, groupID int64, t
 }
 
 func (s *IntentRouterService) testClassify(ctx context.Context, groupID int64, text string) (*IntentClassifyTestResult, *intentRouterConfig, error) {
+	// An allow prefix is matched on the text as sent, like live traffic.
+	sent := strings.TrimSpace(text)
 	text = stripIntentInjectedText(text)
 	if text == "" {
 		return nil, nil, infraerrors.BadRequest("INTENT_TEST_TEXT_REQUIRED", "enter a message to classify")
@@ -1003,7 +1005,7 @@ func (s *IntentRouterService) testClassify(ctx context.Context, groupID int64, t
 	}
 	// Same order as live traffic: an allow prefix first, then keywords, the
 	// classifier only after.
-	if id, ok, err := s.testAllowPrefix(ctx, text); err != nil {
+	if id, ok, err := s.testAllowPrefix(ctx, sent); err != nil {
 		return nil, nil, err
 	} else if ok {
 		return &IntentClassifyTestResult{MatchedBy: "allow_prefix", AllowPrefixID: id, Understood: true, AccountIDs: []int64{}}, cfg, nil

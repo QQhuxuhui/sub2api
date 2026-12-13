@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/tidwall/gjson"
 
@@ -147,7 +148,9 @@ func (s *intentAllowSnapshot) match(text string) (int64, bool) {
 // A request is only ever allowed on text the model is certain to receive as
 // the start of its one user message. The readers the keywords and Jev use are
 // deliberately generous about where text may be; this one is the opposite. It
-// accepts a single shape per kind of request and nothing else:
+// reads the body itself, accepts a single shape per kind of request, and
+// treats everything else as "not allowed" (keywords and Jev then judge it as
+// before):
 //   - exactly one message list in the body ("messages", "input", "contents"
 //     or "prompt"): with two, which one is forwarded depends on the endpoint;
 //   - a single-turn request: one user message, the last item, with nothing but
@@ -155,16 +158,40 @@ func (s *intentAllowSnapshot) match(text string) (int64, bool) {
 //     converters on the way upstream drop, lift out and merge items, and what
 //     the newest user message starts with can no longer be told from here;
 //   - the list's own way of carrying text, read from its own field only
-//     (see intentAllowMessageText).
+//     (see intentAllowMessageText);
+//   - no key twice, and no key that differs from a standard one only in case,
+//     in any object read here: decoders further on (encoding/json matches
+//     field names case-insensitively, and the last one wins) would see another
+//     value than this reader does;
+//   - the text as it was sent. Injected blocks are not stripped the way they
+//     are for keywords: removing a block from the middle could join two halves
+//     into a prefix the message never started with.
+//
+// The returned string may share memory with the body; callers must not keep it.
 func intentAllowText(view intentRequestView) string {
-	source, list, ok := intentAllowSource(view.body)
+	if len(view.body) == 0 {
+		return ""
+	}
+	root := gjson.Parse(unsafe.String(unsafe.SliceData(view.body), len(view.body)))
+	top, ok := intentAllowFields(root, "messages", "contents", "input", "prompt")
 	if !ok {
+		return ""
+	}
+	source, present := "", 0
+	var list gjson.Result
+	for name, value := range top {
+		if value.Type != gjson.Null {
+			source, list = name, value
+			present++
+		}
+	}
+	if present != 1 {
 		return ""
 	}
 	if list.Type == gjson.String {
 		// The bare string form of input / prompt.
 		if source == "input" || source == "prompt" {
-			return stripIntentInjectedText(strings.TrimSpace(list.String()))
+			return strings.TrimSpace(list.String())
 		}
 		return ""
 	}
@@ -176,37 +203,56 @@ func intentAllowText(view intentRequestView) string {
 		return ""
 	}
 	for _, item := range items[:len(items)-1] {
-		if role := item.Get("role").String(); role != "system" && role != "developer" {
+		fields, ok := intentAllowFields(item, "role")
+		if !ok {
+			return ""
+		}
+		if role := fields["role"]; role.Type != gjson.String || (role.Str != "system" && role.Str != "developer") {
 			return ""
 		}
 	}
-	last := items[len(items)-1]
-	if itemType := last.Get("type").String(); itemType != "" && itemType != "message" {
+	last, ok := intentAllowFields(items[len(items)-1], "role", "type", "content", "parts")
+	if !ok {
+		return ""
+	}
+	if itemType := last["type"]; itemType.Exists() && (itemType.Type != gjson.String || (itemType.Str != "" && itemType.Str != "message")) {
 		return ""
 	}
 	// Only Gemini lets the role be left out.
-	if role := last.Get("role").String(); role != "user" && !(role == "" && source == "contents") {
+	if role := last["role"]; role.Exists() {
+		if role.Type != gjson.String || role.Str != "user" {
+			return ""
+		}
+	} else if source != "contents" {
 		return ""
 	}
-	return stripIntentInjectedText(intentAllowMessageText(last, source))
+	return intentAllowMessageText(last, source)
 }
 
-// intentAllowSource returns the one field the request's messages come from
-// and its value, or false when none or more than one is present and not null.
-func intentAllowSource(body []byte) (string, gjson.Result, bool) {
-	var source string
-	var value gjson.Result
-	present := 0
-	for _, path := range []string{"messages", "contents", "input", "prompt"} {
-		if !jsonBodyMayHaveKey(body, path) {
-			continue
-		}
-		if r := gjson.GetBytes(body, path); r.Exists() && r.Type != gjson.Null {
-			source, value = path, r
-			present++
-		}
+// intentAllowFields reads the named fields of a JSON object in one pass. It
+// reports false when the value is not an object, when a named field appears
+// twice, or when a key matches a named field only under case folding.
+func intentAllowFields(object gjson.Result, names ...string) (map[string]gjson.Result, bool) {
+	if !object.IsObject() {
+		return nil, false
 	}
-	return source, value, present == 1
+	fields := make(map[string]gjson.Result, len(names))
+	ok := true
+	object.ForEach(func(key, value gjson.Result) bool {
+		k := key.String()
+		for _, name := range names {
+			if k == name {
+				if _, dup := fields[name]; dup {
+					ok = false
+				}
+				fields[name] = value
+			} else if strings.EqualFold(k, name) {
+				ok = false
+			}
+		}
+		return ok
+	})
+	return fields, ok
 }
 
 // intentAllowMessageText reads a user message's text the one way its list
@@ -218,7 +264,7 @@ func intentAllowSource(body []byte) (string, gjson.Result, bool) {
 // The other list's field next to it, a bare string among the blocks, a text
 // block of another kind, or a Gemini part that is a function call or response
 // all mean the message is not in its standard form.
-func intentAllowMessageText(message gjson.Result, source string) string {
+func intentAllowMessageText(message map[string]gjson.Result, source string) string {
 	field, other, native := "content", "parts", "text"
 	switch source {
 	case "input":
@@ -226,10 +272,10 @@ func intentAllowMessageText(message gjson.Result, source string) string {
 	case "contents":
 		field, other, native = "parts", "content", ""
 	}
-	if message.Get(other).Exists() {
+	if message[other].Exists() {
 		return ""
 	}
-	content := message.Get(field)
+	content := message[field]
 	if content.Type == gjson.String {
 		if source == "contents" {
 			return ""
@@ -241,20 +287,27 @@ func intentAllowMessageText(message gjson.Result, source string) string {
 	}
 	var b strings.Builder
 	for _, block := range content.Array() {
-		if !block.IsObject() {
+		fields, ok := intentAllowFields(block, "type", "text", "functionCall", "functionResponse")
+		if !ok {
 			return ""
 		}
-		kind := block.Get("type").String()
+		kind := ""
+		if blockType := fields["type"]; blockType.Exists() {
+			if blockType.Type != gjson.String {
+				return ""
+			}
+			kind = blockType.Str
+		}
 		if kind != native {
 			if isIntentTextBlockType(kind) {
 				return "" // a text block of a kind this list does not use
 			}
 			continue // an image, a file: not text
 		}
-		if source == "contents" && (block.Get("functionCall").Exists() || block.Get("functionResponse").Exists()) {
+		if source == "contents" && (fields["functionCall"].Exists() || fields["functionResponse"].Exists()) {
 			return ""
 		}
-		text := block.Get("text")
+		text := fields["text"]
 		if !text.Exists() {
 			continue // a Gemini part without text: inline data
 		}
