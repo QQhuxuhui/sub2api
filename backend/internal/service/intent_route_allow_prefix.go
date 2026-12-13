@@ -149,13 +149,15 @@ func (s *intentAllowSnapshot) match(text string) (int64, bool) {
 // A body that carries more than one message list (say both "messages" and
 // "input") gets no allowance at all: which one is forwarded depends on the
 // endpoint, and a request must never be allowed on text the model will not see.
+// For the same reason a turn whose text blocks are of more than one kind gets
+// none: a converter on the way upstream may keep one kind and drop another.
 func intentAllowText(view intentRequestView) string {
 	if intentAllowAmbiguousBody(view.body) {
 		return ""
 	}
 	turns := view.turns()
 	if n := len(turns); n > 0 {
-		if !isIntentUserRole(turns[n-1].Get("role").String()) {
+		if !isIntentUserRole(turns[n-1].Get("role").String()) || intentAllowMixedTextBlocks(turns[n-1]) {
 			return ""
 		}
 		return stripIntentInjectedText(view.turnText(turns, n-1))
@@ -180,6 +182,36 @@ func intentAllowAmbiguousBody(body []byte) bool {
 		}
 	}
 	return present > 1
+}
+
+// intentAllowMixedTextBlocks reports whether the turn's content is a block
+// list whose text-bearing blocks are not all of one kind (bare strings, "text",
+// "input_text", "output_text", or untyped parts).
+func intentAllowMixedTextBlocks(turn gjson.Result) bool {
+	for _, key := range []string{"content", "parts"} {
+		blocks := turn.Get(key)
+		if blocks.IsObject() {
+			blocks = blocks.Get("parts")
+		}
+		if !blocks.IsArray() {
+			continue
+		}
+		kind, seen := "", false
+		for _, block := range blocks.Array() {
+			blockKind := "\x00string"
+			if block.Type != gjson.String {
+				blockKind = block.Get("type").String()
+				if !isIntentTextBlockType(blockKind) {
+					continue
+				}
+			}
+			if seen && blockKind != kind {
+				return true
+			}
+			kind, seen = blockKind, true
+		}
+	}
+	return false
 }
 
 // ---- storage ----

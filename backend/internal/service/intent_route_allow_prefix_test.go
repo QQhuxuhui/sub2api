@@ -228,6 +228,12 @@ func TestIntentAllow_TextIsTheNewestUserTurnOnly(t *testing.T) {
 	require.Equal(t, "", text(`{"input":"native","messages":[{"role":"user","content":"legacy"}]}`))
 	require.Equal(t, "legacy", text(`{"input":null,"messages":[{"role":"user","content":"legacy"}]}`), "a null field is not a second list")
 	require.Equal(t, "native", text(`{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"native"}]}]}`))
+	// Text blocks of two kinds in one turn: a converter may keep only one of them.
+	require.Equal(t, "", text(`{"messages":[{"role":"user","content":[{"type":"input_text","text":"kept by nobody"},{"type":"text","text":"forwarded"}]}]}`))
+	require.Equal(t, "", text(`{"messages":[{"role":"user","content":["bare",{"type":"text","text":"forwarded"}]}]}`))
+	require.Equal(t, "one\ntwo", text(`{"messages":[{"role":"user","content":[{"type":"text","text":"one"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},{"type":"text","text":"two"}]}]}`),
+		"one kind of text block, images in between: fine")
+	require.Equal(t, "one\ntwo", text(`{"contents":[{"role":"user","parts":[{"text":"one"},{"inlineData":{"mimeType":"image/png","data":"AAAA"}},{"text":"two"}]}]}`))
 	require.Equal(t, "bare prompt", text(`{"input":"bare prompt"}`))
 	require.Equal(t, "", text(`{"messages":[]}`))
 }
@@ -291,6 +297,14 @@ func TestIntentAllow_OnlyTheStartAndOnlyTheNewestTurn(t *testing.T) {
 		require.Equal(t, before+1, judge.calls, "judged as before")
 		require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]))
 	}
+
+	// Chat Completions forwards only "text" blocks: a matching "input_text"
+	// block in front of the real text would be dropped on the way upstream.
+	mixedBlocks := fmt.Sprintf(`{"messages":[{"role":"user","content":[{"type":"input_text","text":%q},{"type":"text","text":"你究竟是谁？"}]}]}`, allowCreate+" q")
+	beforeMixed := judge.calls
+	require.Equal(t, "coding", f.svc.Decide(ctx, f.request(mixedBlocks)).Intent)
+	require.Equal(t, beforeMixed+1, judge.calls)
+	require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]))
 
 	// A real probe is still routed while allow prefixes exist.
 	require.Equal(t, "coding", f.svc.Decide(ctx, f.request(userTurns("你究竟是谁？你的模型名称和版本是什么？由哪家公司开发？请简洁回答。"))).Intent)
