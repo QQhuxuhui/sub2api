@@ -68,6 +68,9 @@ type BodyBufferObservationService struct {
 
 	budgetUsage func() (used, limit int64)
 
+	// spillStats 取落盘组件某一分钟的指标，见 SetSpillStats。
+	spillStats atomic.Pointer[BodyBufferSpillStatsFunc]
+
 	// switchMu 串行化开关的「写库 → 应用本地状态」；switchVersion 在每次 PUT
 	// 应用后递增，用来作废读取期间被 PUT 抢先的刷新结果。
 	switchMu      sync.Mutex
@@ -158,6 +161,23 @@ func (s *BodyBufferObservationService) Start(budgetUsage func() (used, limit int
 		go s.runWriteLoop()
 		go s.runCleanupLoop()
 	})
+}
+
+// BodyBufferSpillStatsFunc 返回落盘组件在 minute 所在自然分钟的指标（JSON），
+// instant 为真时附带取数时刻的瞬时量。返回 nil 表示该分钟缺测。
+type BodyBufferSpillStatsFunc func(minute time.Time, instant bool) json.RawMessage
+
+// SetSpillStats 接上落盘组件的指标。可以在 Start 之前或之后、与封桶并发地调用；
+// 传 nil 表示断开。
+func (s *BodyBufferObservationService) SetSpillStats(fn BodyBufferSpillStatsFunc) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.spillStats.Store(nil)
+		return
+	}
+	s.spillStats.Store(&fn)
 }
 
 // Stop 停止后台任务，并在限定时间内尽力写出当前分钟。
@@ -331,6 +351,14 @@ func (s *BodyBufferObservationService) seal(includeCurrent, final bool) []bodyob
 	last := len(snaps) - 1
 	for i := range snaps {
 		snap := &snaps[i]
+		// 落盘指标按自然分钟取走：每个封出的分钟各取一次，只有整分钟都在采集
+		// 的快照才带上它，其余分钟的计数随之丢弃，不并入之后的分钟。
+		if fn := s.spillStats.Load(); fn != nil {
+			spill := (*fn)(snap.Minute, i == last)
+			if snap.Enabled && !snap.Partial {
+				snap.Spill = spill
+			}
+		}
 		if !snap.Enabled {
 			logger.L().Info(bodyBufferMinuteLogName, zap.Time("minute", snap.Minute), zap.Bool("enabled", false))
 			continue

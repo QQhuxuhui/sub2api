@@ -955,6 +955,7 @@ var ProviderSet = wire.NewSet(
 	ProvideOpsAlertEvaluatorService,
 	ProvideOpsCleanupService,
 	NewBodyBufferObservationService,
+	ProvideRequestBodySpill,
 	ProvideOpsScheduledReportService,
 	NewEmailService,
 	NewNotificationEmailService,

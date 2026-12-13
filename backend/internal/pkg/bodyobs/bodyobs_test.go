@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -526,4 +527,31 @@ func TestBodyBufferHeapObjects(t *testing.T) {
 	heap, ok := HeapObjectsBytes()
 	require.True(t, ok)
 	require.Positive(t, heap)
+}
+
+// Spill 为空时快照 JSON 里没有这个字段；非空时原样输出。
+func TestBodyBufferSnapshotSpillField(t *testing.T) {
+	snap := Snapshot{V: SnapshotVersion}
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "spill") {
+		t.Fatalf("empty spill must be omitted: %s", raw)
+	}
+	snap.Spill = json.RawMessage(`{"v":1,"admitted":3}`)
+	raw, err = json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"spill":{"v":1,"admitted":3}`) {
+		t.Fatalf("spill must be embedded verbatim: %s", raw)
+	}
+	var back Snapshot
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatal(err)
+	}
+	if string(back.Spill) != `{"v":1,"admitted":3}` {
+		t.Fatalf("round trip lost spill: %s", back.Spill)
+	}
 }

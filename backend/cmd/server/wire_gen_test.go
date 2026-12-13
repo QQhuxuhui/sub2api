@@ -59,6 +59,7 @@ func TestProvideCleanup_WithMinimalDependencies_NoPanic(t *testing.T) {
 		&service.OpsAlertEvaluatorService{},
 		&service.OpsCleanupService{},
 		nil, // bodyBufferObservation
+		nil, // requestBodySpill
 		&service.OpsScheduledReportService{},
 		opsSystemLogSinkSvc,
 		nil, // opsService

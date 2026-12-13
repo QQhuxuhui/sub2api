@@ -1,6 +1,7 @@
 package bodyobs
 
 import (
+	"encoding/json"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -184,6 +185,10 @@ type Snapshot struct {
 
 	QueueDroppedMinutes int64 `json:"queue_dropped_minutes,omitempty"`
 	WriteFailures       int64 `json:"write_failures,omitempty"`
+
+	// Spill 是落盘存储组件这一分钟的指标，由持有聚合器的服务原样填入；本包不
+	// 解释它的内容。没有落盘组件或该分钟缺测时为空，不出现在 JSON 里。
+	Spill json.RawMessage `json:"spill,omitempty"`
 }
 
 // SnapshotVersion 是快照结构的版本号。
