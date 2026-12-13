@@ -2,9 +2,11 @@ package bodyspill
 
 import (
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -106,7 +108,13 @@ func open(cfg Config, fs fileSystem, clk clock) (*Store, error) {
 		return nil, err
 	}
 	// 规范化一次，之后的检查、清理与建文件都用同一个路径。末尾的斜杠会让
-	// Lstat 穿过符号链接，必须在检查之前去掉。
+	// Lstat 穿过符号链接，必须在检查之前去掉。含 ".." 的路径不接受：Clean 在
+	// 解析符号链接之前折叠它，得到的可能是另一个目录。
+	for _, part := range strings.Split(filepath.ToSlash(cfg.Dir), "/") {
+		if part == ".." {
+			return nil, errors.New("bodyspill: spill dir must not contain \"..\"")
+		}
+	}
 	cfg.Dir = filepath.Clean(cfg.Dir)
 	if err := fs.cleanup(cfg.Dir); err != nil {
 		return nil, fmt.Errorf("bodyspill: prepare dir: %w", err)

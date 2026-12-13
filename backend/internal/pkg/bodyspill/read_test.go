@@ -689,3 +689,42 @@ func TestRead_FailureAfterDeadlineIsATimeout(t *testing.T) {
 		fx.idle()
 	})
 }
+
+// 归还预算的回调卡住：已超时的调用方不等它；放行后预算只归还一次。
+func TestRead_BlockedBudgetReleaseDoesNotHoldTheCaller(t *testing.T) {
+	fx := newFixture(t)
+	h := fx.stored(pattern(1000))
+	var once sync.Once
+	fx.fs.set(func(fs *fakeFS) {
+		fs.onReadAt = func(*fakeFile, int64) error {
+			once.Do(func() { fx.clk.Skip(2 * time.Second) })
+			return nil
+		}
+	})
+	entered, proceed := make(chan struct{}), make(chan struct{})
+	var released counter
+	acquire := func(context.Context, int64) (func(), error) {
+		return func() {
+			close(entered)
+			<-proceed
+			released.inc()
+		}, nil
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, err := h.Read(deadlineCtx{context.Background(), fx.clk.Now().Add(time.Second)}, acquire)
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, ErrReadTimeout)
+	case <-time.After(waitLimit):
+		t.Fatal("a timed-out read must not wait for the budget release callback")
+	}
+	waitClosed(t, entered, "release callback to start")
+	require.Zero(t, released.get())
+	close(proceed)
+	eventually(t, func() bool { return released.get() == 1 }, "the budget is returned once")
+	h.Close(Result{})
+	fx.idle()
+}

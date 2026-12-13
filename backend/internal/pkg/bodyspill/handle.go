@@ -481,8 +481,9 @@ func (h *Handle) readWorker(ctx context.Context, acquire AcquireFunc, st *readSt
 	<-s.readSem
 	h.res.release()
 
+	// 裁决与唤醒在锁内完成；归还预算是外部回调，可能阻塞，放到解锁之后，否则
+	// 会卡住已经超时、正要取这把锁返回的调用方。
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	if st.phase == readWaiting && !expired() {
 		st.phase = readDelivered
 		st.err = err
@@ -490,17 +491,19 @@ func (h *Handle) readWorker(ctx context.Context, acquire AcquireFunc, st *readSt
 			st.lease = &ReadLease{data: buf, release: release}
 		}
 		close(st.ready)
+		st.mu.Unlock()
 		return
 	}
 	// 调用方已因超时离开，或交付时期限已到：期限优先。成功的结果不交付，失败
 	// 的结果也统一报超时，不把过期之后才出现的错误归到别的故障类型。
-	if release != nil {
-		release()
-	}
 	if st.phase == readWaiting {
 		st.phase = readDelivered
 		st.err = ErrReadTimeout
 		close(st.ready)
+	}
+	st.mu.Unlock()
+	if release != nil {
+		release()
 	}
 }
 

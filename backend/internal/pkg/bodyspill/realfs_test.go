@@ -271,3 +271,25 @@ func TestRealFS_KilledBeforeUnlinkIsCleanedOnNextOpen(t *testing.T) {
 	openReal(t, dir)
 	require.Empty(t, dirNames(t, dir))
 }
+
+// 路径里的 ".." 会在解析符号链接之前被折叠成另一个目录：一律拒绝，两边都不碰。
+func TestRealFS_RefusesDotDot(t *testing.T) {
+	base := t.TempDir()
+	volume := filepath.Join(t.TempDir(), "volume")
+	require.NoError(t, os.MkdirAll(filepath.Join(volume, "version"), 0o700))
+	require.NoError(t, os.MkdirAll(filepath.Join(volume, "spill"), 0o700))
+	require.NoError(t, os.MkdirAll(filepath.Join(base, "spill"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(volume, "spill", "spill-real.tmp"), nil, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(base, "spill", "spill-other.tmp"), nil, 0o600))
+	require.NoError(t, os.Symlink(filepath.Join(volume, "version"), filepath.Join(base, "link")))
+
+	// 系统把它解析到 volume/spill，Clean 会把它折叠成 base/spill。
+	_, err := Open(realConfig(filepath.Join(base, "link") + "/../spill"))
+	require.Error(t, err)
+	require.Equal(t, []string{"spill-real.tmp"}, dirNames(t, filepath.Join(volume, "spill")))
+	require.Equal(t, []string{"spill-other.tmp"}, dirNames(t, filepath.Join(base, "spill")))
+
+	_, err = Open(realConfig(base + "/spill/../spill"))
+	require.Error(t, err)
+	require.Equal(t, []string{"spill-other.tmp"}, dirNames(t, filepath.Join(base, "spill")))
+}
