@@ -391,9 +391,20 @@ func (h *Handle) read(ctx context.Context, acquire AcquireFunc) (lease *ReadLeas
 		return ok && !s.clk.Now().Before(deadline)
 	}
 
+	// 两处等待都要能被期限唤醒，而不只是被 ctx 的取消回调唤醒。
+	timeout, stopTimeout := h.deadlineSignal(ctx)
+	defer stopTimeout()
+
+	if expired() {
+		h.res.release()
+		return nil, true, ErrReadTimeout
+	}
 	select {
 	case s.readSem <- struct{}{}:
 	case <-ctx.Done():
+		h.res.release()
+		return nil, true, ErrReadTimeout
+	case <-timeout:
 		h.res.release()
 		return nil, true, ErrReadTimeout
 	}
@@ -409,6 +420,7 @@ func (h *Handle) read(ctx context.Context, acquire AcquireFunc) (lease *ReadLeas
 	select {
 	case <-st.ready:
 	case <-ctx.Done():
+	case <-timeout:
 	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -417,6 +429,23 @@ func (h *Handle) read(ctx context.Context, acquire AcquireFunc) (lease *ReadLeas
 	}
 	st.phase = readTimedOut
 	return nil, true, ErrReadTimeout
+}
+
+// deadlineSignal 返回一个在 ctx 的截止时间到达时（按 Store 时钟）关闭的信号。ctx
+// 没有截止时间时信号永不触发。
+func (h *Handle) deadlineSignal(ctx context.Context) (signal <-chan struct{}, stop func()) {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return nil, func() {}
+	}
+	ch := make(chan struct{})
+	wait := deadline.Sub(h.s.clk.Now())
+	if wait <= 0 {
+		close(ch)
+		return ch, func() {}
+	}
+	stopTimer := h.s.clk.AfterFunc(wait, func() { close(ch) })
+	return ch, func() { stopTimer() }
 }
 
 // readWorker 持有读名额与文件引用，完成预算申请、读取与校验，再把结果交付或在
@@ -454,7 +483,7 @@ func (h *Handle) readWorker(ctx context.Context, acquire AcquireFunc, st *readSt
 
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if st.phase == readWaiting && !(err == nil && expired()) {
+	if st.phase == readWaiting && !expired() {
 		st.phase = readDelivered
 		st.err = err
 		if err == nil {
@@ -463,7 +492,8 @@ func (h *Handle) readWorker(ctx context.Context, acquire AcquireFunc, st *readSt
 		close(st.ready)
 		return
 	}
-	// 调用方已因超时离开，或交付时期限已到：期限优先，不交付。
+	// 调用方已因超时离开，或交付时期限已到：期限优先。成功的结果不交付，失败
+	// 的结果也统一报超时，不把过期之后才出现的错误归到别的故障类型。
 	if release != nil {
 		release()
 	}

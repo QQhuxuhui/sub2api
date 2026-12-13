@@ -3,6 +3,7 @@ package bodyspill
 import (
 	"crypto/rand"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"sync"
 	"time"
@@ -104,6 +105,9 @@ func open(cfg Config, fs fileSystem, clk clock) (*Store, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
+	// 规范化一次，之后的检查、清理与建文件都用同一个路径。末尾的斜杠会让
+	// Lstat 穿过符号链接，必须在检查之前去掉。
+	cfg.Dir = filepath.Clean(cfg.Dir)
 	if err := fs.cleanup(cfg.Dir); err != nil {
 		return nil, fmt.Errorf("bodyspill: prepare dir: %w", err)
 	}

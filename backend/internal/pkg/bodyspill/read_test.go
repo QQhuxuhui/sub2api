@@ -569,3 +569,123 @@ func TestConfig_Validate(t *testing.T) {
 		require.Error(t, err, name)
 	}
 }
+
+// 取消回调迟迟不来时，等读名额与等读协程都由期限唤醒。
+func TestRead_DeadlineWakesWaits(t *testing.T) {
+	t.Run("already expired while the slots are taken", func(t *testing.T) {
+		fx := newFixture(t, func(c *Config) { c.MaxReaders = 1 })
+		h := fx.stored(pattern(1000))
+		fx.s.readSem <- struct{}{}
+		var b budget
+		_, err := h.Read(deadlineCtx{context.Background(), fx.clk.Now()}, b.acquire)
+		require.ErrorIs(t, err, ErrReadTimeout)
+		<-fx.s.readSem
+		acquired, _ := b.counts()
+		require.Zero(t, acquired)
+		h.Close(Result{})
+		fx.idle()
+	})
+
+	t.Run("expires while waiting for a slot", func(t *testing.T) {
+		fx := newFixture(t, func(c *Config) { c.MaxReaders = 1 })
+		h := fx.stored(pattern(1000))
+		fx.s.readSem <- struct{}{}
+		result := make(chan error, 1)
+		go func() {
+			_, err := h.Read(deadlineCtx{context.Background(), fx.clk.Now().Add(time.Second)}, (&budget{}).acquire)
+			result <- err
+		}()
+		eventually(t, func() bool {
+			fx.s.mu.Lock()
+			defer fx.s.mu.Unlock()
+			return h.res.refs == 2
+		}, "the read is waiting for a slot")
+		fx.clk.Advance(time.Second)
+		select {
+		case err := <-result:
+			require.ErrorIs(t, err, ErrReadTimeout)
+		case <-time.After(waitLimit):
+			t.Fatal("the deadline must wake a read that waits for a slot")
+		}
+		<-fx.s.readSem
+		h.Close(Result{})
+		fx.idle()
+	})
+
+	for name, block := range map[string]func(fx *fixture, b *budget, entered, release chan struct{}){
+		"expires while acquire is stuck": func(_ *fixture, b *budget, entered, release chan struct{}) {
+			b.hook = func(context.Context) { close(entered); <-release }
+		},
+		"expires while the read is stuck": func(fx *fixture, _ *budget, entered, release chan struct{}) {
+			var once sync.Once
+			fx.fs.set(func(fs *fakeFS) {
+				fs.onReadAt = func(*fakeFile, int64) error {
+					once.Do(func() { close(entered) })
+					<-release
+					return nil
+				}
+			})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newFixture(t)
+			h := fx.stored(pattern(1000))
+			entered, release := make(chan struct{}), make(chan struct{})
+			b := &budget{}
+			block(fx, b, entered, release)
+			result := make(chan error, 1)
+			go func() {
+				_, err := h.Read(deadlineCtx{context.Background(), fx.clk.Now().Add(time.Second)}, b.acquire)
+				result <- err
+			}()
+			waitClosed(t, entered, "worker to block")
+			fx.clk.Advance(time.Second)
+			select {
+			case err := <-result:
+				require.ErrorIs(t, err, ErrReadTimeout)
+			case <-time.After(waitLimit):
+				t.Fatal("the deadline must wake a read whose worker is stuck")
+			}
+			close(release)
+			h.Close(Result{})
+			fx.idle()
+			eventually(t, func() bool { a, r := b.counts(); return a == 1 && r == 1 }, "the budget is returned exactly once")
+			require.Empty(t, fx.s.readSem)
+		})
+	}
+}
+
+// 过了期限才出现的失败也统一报超时，不归到别的故障类型。
+func TestRead_FailureAfterDeadlineIsATimeout(t *testing.T) {
+	t.Run("acquire fails late", func(t *testing.T) {
+		fx := newFixture(t)
+		h := fx.stored(pattern(1000))
+		b := &budget{err: errInjected, hook: func(context.Context) { fx.clk.Skip(2 * time.Second) }}
+		_, err := h.Read(deadlineCtx{context.Background(), fx.clk.Now().Add(time.Second)}, b.acquire)
+		require.ErrorIs(t, err, ErrReadTimeout)
+		require.NotErrorIs(t, err, ErrAcquire)
+		require.Equal(t, map[string]int64{"timeout": 1}, fx.take().ReadFailed)
+		h.Close(Result{})
+		fx.idle()
+	})
+
+	t.Run("read fails late", func(t *testing.T) {
+		fx := newFixture(t)
+		h := fx.stored(pattern(1000))
+		fx.fs.set(func(fs *fakeFS) {
+			fs.onReadAt = func(*fakeFile, int64) error {
+				fx.clk.Skip(2 * time.Second)
+				return errInjected
+			}
+		})
+		var b budget
+		_, err := h.Read(deadlineCtx{context.Background(), fx.clk.Now().Add(time.Second)}, b.acquire)
+		require.ErrorIs(t, err, ErrReadTimeout)
+		require.NotErrorIs(t, err, ErrReadFailed)
+		acquired, released := b.counts()
+		require.Equal(t, 1, acquired)
+		require.Equal(t, 1, released)
+		h.Close(Result{})
+		fx.idle()
+	})
+}

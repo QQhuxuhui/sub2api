@@ -147,9 +147,12 @@ func TestRealFS_RefusesSymlinkedDir(t *testing.T) {
 	link := filepath.Join(base, "link")
 	require.NoError(t, os.Symlink(target, link))
 
-	_, err := Open(realConfig(link))
-	require.Error(t, err)
-	require.Equal(t, []string{"spill-1.tmp"}, dirNames(t, target), "nothing behind the link was touched")
+	// 末尾的斜杠会让系统调用穿过链接；规范化之后同样被拒绝。
+	for _, dir := range []string{link, link + "/", link + "//", link + "/."} {
+		_, err := Open(realConfig(dir))
+		require.Error(t, err, dir)
+		require.Equal(t, []string{"spill-1.tmp"}, dirNames(t, target), "nothing behind the link was touched (%s)", dir)
+	}
 }
 
 // ---- 子进程：强杀后不留残留 ----
