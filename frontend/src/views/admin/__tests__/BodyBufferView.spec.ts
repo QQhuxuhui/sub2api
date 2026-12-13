@@ -1,10 +1,11 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import BodyBufferView from '../BodyBufferView.vue'
-import { metrics, point, pointData } from '@/components/admin/bodyBuffer/__tests__/bodyBufferFixtures'
+import { GIB, metrics, point, pointData } from '@/components/admin/bodyBuffer/__tests__/bodyBufferFixtures'
 
-const { getMetrics, getSettings, updateSettings, getAll, showError } = vi.hoisted(() => ({
+const { getMetrics, getGroups, getSettings, updateSettings, getAll, showError } = vi.hoisted(() => ({
   getMetrics: vi.fn(),
+  getGroups: vi.fn(),
   getSettings: vi.fn(),
   updateSettings: vi.fn(),
   getAll: vi.fn(),
@@ -13,7 +14,7 @@ const { getMetrics, getSettings, updateSettings, getAll, showError } = vi.hoiste
 
 vi.mock('@/api/admin', () => ({
   adminAPI: {
-    bodyBuffer: { getMetrics, getSettings, updateSettings },
+    bodyBuffer: { getMetrics, getGroups, getSettings, updateSettings },
     groups: { getAll }
   }
 }))
@@ -28,7 +29,8 @@ vi.mock('vue-i18n', async () => {
 })
 
 vi.mock('vue-chartjs', () => ({
-  Line: { name: 'Line', props: ['data', 'options'], template: '<div data-test="line-chart" />' }
+  Line: { name: 'Line', props: ['data', 'options'], template: '<div data-test="line-chart" />' },
+  Bar: { name: 'Bar', props: ['data', 'options'], template: '<div data-test="bar-chart" />' }
 }))
 
 const SelectStub = {
@@ -38,20 +40,45 @@ const SelectStub = {
   template: '<div />'
 }
 
+const ConfirmDialogStub = {
+  name: 'ConfirmDialog',
+  props: ['show', 'title', 'message', 'danger'],
+  emits: ['confirm', 'cancel'],
+  template: '<div v-if="show" data-test="confirm-dialog" />'
+}
+
+type Wrapper = ReturnType<typeof mountView>
+
 function mountView() {
   return mount(BodyBufferView, {
-    global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Select: SelectStub } }
+    global: {
+      stubs: { AppLayout: { template: '<div><slot /></div>' }, Select: SelectStub, ConfirmDialog: ConfirmDialogStub }
+    }
   })
 }
 
-function chartDatasets(wrapper: ReturnType<typeof mountView>, testId: string) {
-  const chart = wrapper.find(`[data-test="${testId}"]`)
-  const line = wrapper
-    .findAllComponents({ name: 'Line' })
-    .find((candidate) => chart.element.contains(candidate.element))
-  if (!line) throw new Error(`no line chart rendered inside ${testId}`)
-  return (line.props('data') as { datasets: Array<{ data: Array<number | null>; pointBackgroundColor: string[]; borderColor: string }> }).datasets
+async function openMore(wrapper: Wrapper) {
+  const details = wrapper.find('[data-test="body-buffer-more"]')
+  ;(details.element as HTMLDetailsElement).open = true
+  await details.trigger('toggle')
 }
+
+function chartDatasets(wrapper: Wrapper, testId: string, kind: 'Line' | 'Bar' = 'Line') {
+  const chart = wrapper.find(`[data-test="${testId}"]`)
+  const found = wrapper.findAllComponents({ name: kind }).find((candidate) => chart.element.contains(candidate.element))
+  if (!found) throw new Error(`no ${kind} chart rendered inside ${testId}`)
+  return (
+    found.props('data') as {
+      datasets: Array<{ data: Array<number | null>; pointBackgroundColor: string[]; borderColor: string; borderDash?: number[] }>
+    }
+  ).datasets
+}
+
+const groupRows = [
+  { group_id: 4, requests: 400, rejected: 30, large_requests: 40, large_rejected: 30 },
+  { group_id: 9, requests: 100, rejected: 2, large_requests: 0, large_rejected: 0 },
+  { group_id: 7, requests: 900, rejected: 0, large_requests: 0, large_rejected: 0 }
+]
 
 describe('BodyBufferView', () => {
   beforeEach(() => {
@@ -59,6 +86,7 @@ describe('BodyBufferView', () => {
     getSettings.mockResolvedValue({ enabled: true })
     updateSettings.mockImplementation(async (payload: { enabled: boolean }) => payload)
     getAll.mockResolvedValue([{ id: 4, name: 'G4', platform: 'openai' }])
+    getGroups.mockResolvedValue({ groups: groupRows, truncated: false })
     getMetrics.mockResolvedValue(
       metrics([point(0, pointData()), point(1, null), point(2, pointData(), true), point(3, pointData())])
     )
@@ -68,11 +96,10 @@ describe('BodyBufferView', () => {
     vi.useRealTimers()
   })
 
-  it('loads the last hour on mount and renders tiles, badges and charts', async () => {
+  it('answers at a glance: status, rejected requests and buffer memory', async () => {
     const wrapper = mountView()
     await flushPromises()
 
-    expect(getSettings).toHaveBeenCalledTimes(1)
     expect(getMetrics).toHaveBeenCalledTimes(1)
     const [params, options] = getMetrics.mock.calls[0]
     const start = Date.parse(params.start_time)
@@ -81,39 +108,130 @@ describe('BodyBufferView', () => {
     expect(Math.abs(Date.now() - end)).toBeLessThan(60 * 1000)
     expect(params).not.toHaveProperty('group_id')
     expect(options.signal).toBeInstanceOf(AbortSignal)
+    expect(getGroups).toHaveBeenCalledWith({ start_time: params.start_time, end_time: params.end_time }, options)
 
-    expect(wrapper.find('[data-test="body-buffer-empty"]').exists()).toBe(false)
-    expect(wrapper.findAll('[data-test="line-chart"]')).toHaveLength(4)
+    const status = wrapper.find('[data-test="body-buffer-status"]')
+    expect(status.attributes('data-status')).toBe('ok')
+    expect(status.text()).toBe('admin.bodyBuffer.status.ok')
 
-    // 预算 2/8 GiB；>5MiB 4 个请求拒 2 个。
-    const budget = wrapper.find('[data-test="body-buffer-tile-budget"]').text()
-    expect(budget).toContain('25.0%')
-    expect(budget).toContain('2.00 GiB / 8.00 GiB')
-    expect(wrapper.find('[data-test="body-buffer-tile-heap"]').text()).toContain('4.00 GiB')
-    expect(wrapper.find('[data-test="body-buffer-tile-container"]').text()).toContain('6.00 GiB')
-    const reject = wrapper.find('[data-test="body-buffer-tile-reject"]').text()
-    expect(reject).toContain('50.0%')
-    expect(reject).toContain('2 / 4')
+    // 摘要里 114 个请求、3 个被拒（1 + 2）。
+    expect(wrapper.find('[data-test="body-buffer-rejected-count"]').text()).toBe('3')
+    const share = wrapper.find('[data-test="body-buffer-rejected-share"]').text()
+    expect(share).toContain('2.6%')
+    expect(share).toContain('114')
 
-    expect(wrapper.find('[data-test="body-buffer-unknown-rejected"]').text()).toContain('3')
-    expect(wrapper.find('[data-test="body-buffer-wait-samples"]').text()).toContain('12')
-    expect(wrapper.find('[data-test="body-buffer-wait-missing"]').text()).toContain('7')
-    expect(wrapper.find('[data-test="body-buffer-incomplete"]').text()).toContain('1')
-    expect(wrapper.find('[data-test="body-buffer-chart-memory"]').text()).toContain('admin.bodyBuffer.badges.global')
-    expect(wrapper.find('[data-test="body-buffer-chart-retry"]').text()).toContain('admin.bodyBuffer.badges.http')
+    // 最近的缓冲内存 2 / 8 GiB。
+    expect(wrapper.find('[data-test="body-buffer-memory-percent"]').text()).toBe('25%')
+    expect(wrapper.find('[data-test="body-buffer-memory-detail"]').text()).toBe('2.0 GiB / 8.0 GiB')
+    expect(wrapper.find('[role="progressbar"]').attributes('aria-valuenow')).toBe('25')
+
+    // 首屏只有两张图：被拒个数（柱）与缓冲内存（已用 + 上限虚线）。
+    expect(wrapper.findAll('[data-test="bar-chart"]')).toHaveLength(1)
+    expect(wrapper.findAll('[data-test="line-chart"]')).toHaveLength(1)
+    expect(chartDatasets(wrapper, 'body-buffer-chart-rejected', 'Bar')[0].data).toEqual([3, null, 3, 3])
+    const buffer = chartDatasets(wrapper, 'body-buffer-chart-buffer')
+    expect(buffer.map((d) => d.data)).toEqual([
+      [2, null, 2, 2],
+      [8, null, 8, 8]
+    ])
+    expect(buffer[1].borderDash).toEqual([6, 4])
+
+    // 技术细节与开关默认收起。
+    expect(wrapper.find('[data-test="body-buffer-toggle"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="body-buffer-chart-wait"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
-  it('breaks the line at missing buckets and draws incomplete points hollow', async () => {
+  it.each([
+    ['rejecting', { rejected: 5 }, true],
+    ['tight', { budget_used: 7 * GIB }, true],
+    ['ok', {}, true],
+    ['unknown', { requests: 0, budget_used: null, budget_limit: null }, true],
+    ['off', { requests: 0, budget_used: null, budget_limit: null }, false]
+  ])('shows the %s status', async (expected, recentOverrides, recording) => {
+    getSettings.mockResolvedValue({ enabled: recording })
+    getMetrics.mockResolvedValue(metrics([point(0, pointData())], {}, recentOverrides))
     const wrapper = mountView()
     await flushPromises()
 
+    const status = wrapper.find('[data-test="body-buffer-status"]')
+    expect(status.attributes('data-status')).toBe(expected)
+    expect(status.text()).toBe(`admin.bodyBuffer.status.${expected}`)
+    wrapper.unmount()
+  })
+
+  it('says there is nothing to show instead of drawing an empty chart when nothing was rejected', async () => {
+    const calm = pointData({
+      sizes: {
+        unknown: { n: 0, b: 0 },
+        le_1m: { n: 100, b: 1 },
+        le_5m: { n: 10, b: 1 },
+        gt_5m: { n: 4, b: 1 }
+      }
+    })
+    getMetrics.mockResolvedValue(metrics([point(0, calm), point(1, calm)], { sizes: calm.sizes }))
+    const wrapper = mountView()
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="body-buffer-rejected-count"]').text()).toBe('0')
+    expect(wrapper.find('[data-test="body-buffer-rejected-share"]').text()).toBe('admin.bodyBuffer.rejected.of 114')
+    expect(wrapper.findAll('[data-test="bar-chart"]')).toHaveLength(0)
+    expect(wrapper.find('[data-test="body-buffer-bar-zero"]').text()).toBe('admin.bodyBuffer.rejected.none')
+    wrapper.unmount()
+  })
+
+  it('lists the affected groups and narrows to one on click', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+
+    const rows = wrapper.findAll('[data-test="body-buffer-group-row"]')
+    expect(rows).toHaveLength(2) // 没有被拒的分组不列出
+    expect(rows[0].text()).toContain('G4')
+    expect(rows[0].text()).toContain('400')
+    expect(rows[0].text()).toContain('30')
+    expect(rows[0].text()).toContain('7.5%')
+    expect(rows[1].text()).toContain('#9') // 不认识的分组显示编号
+
+    await rows[0].find('button').trigger('click')
+    await flushPromises()
+
+    expect(getMetrics).toHaveBeenCalledTimes(2)
+    expect(getMetrics.mock.calls[1][0].group_id).toBe(4)
+    expect(getGroups).toHaveBeenCalledTimes(1) // 已经选了分组，不再取拆分
+    expect(wrapper.find('[data-test="body-buffer-groups"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('says so plainly when no group was rejected, and survives a failed breakdown', async () => {
+    getGroups.mockResolvedValue({ groups: [groupRows[2]], truncated: false })
+    const wrapper = mountView()
+    await flushPromises()
+    expect(wrapper.find('[data-test="body-buffer-groups-none"]').text()).toBe('admin.bodyBuffer.groups.none')
+    wrapper.unmount()
+
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    getGroups.mockRejectedValue(new Error('boom'))
+    const failed = mountView()
+    await flushPromises()
+    expect(failed.find('[data-test="body-buffer-rejected-count"]').text()).toBe('3')
+    expect(failed.find('[data-test="body-buffer-groups-none"]').exists()).toBe(true)
+    expect(showError).not.toHaveBeenCalled()
+    consoleError.mockRestore()
+    failed.unmount()
+  })
+
+  it('keeps the technical charts and badges under "more"', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+    await openMore(wrapper)
+
+    expect(wrapper.findAll('[data-test="line-chart"]')).toHaveLength(5)
     const memory = chartDatasets(wrapper, 'body-buffer-chart-memory')
     expect(memory).toHaveLength(3)
     expect(memory[0].data).toEqual([2, null, 2, 2])
+    // 不完整的点画成空心，缺测断线。
     expect(memory[0].pointBackgroundColor[0]).toBe(memory[0].borderColor)
     expect(memory[0].pointBackgroundColor[2]).not.toBe(memory[0].borderColor)
-    expect(memory[0].pointBackgroundColor[3]).toBe(memory[0].borderColor)
 
     expect(chartDatasets(wrapper, 'body-buffer-chart-reject').map((d) => d.data)).toEqual([
       [0, null, 0, 0],
@@ -125,6 +243,13 @@ describe('BodyBufferView', () => {
       [4, null, 4, 4]
     ])
     expect(chartDatasets(wrapper, 'body-buffer-chart-retry')[0].data).toEqual([75, null, 75, 75])
+
+    expect(wrapper.find('[data-test="body-buffer-heap"]').text()).toContain('4.00 GiB')
+    expect(wrapper.find('[data-test="body-buffer-container"]').text()).toContain('6.00 GiB')
+    expect(wrapper.find('[data-test="body-buffer-unknown-rejected"]').text()).toContain('3')
+    expect(wrapper.find('[data-test="body-buffer-wait-samples"]').text()).toContain('12')
+    expect(wrapper.find('[data-test="body-buffer-wait-missing"]').text()).toContain('7')
+    expect(wrapper.find('[data-test="body-buffer-incomplete"]').text()).toContain('1')
     wrapper.unmount()
   })
 
@@ -136,39 +261,53 @@ describe('BodyBufferView', () => {
     expect(wrapper.find('[data-test="body-buffer-empty"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="body-buffer-empty"]').text()).toContain('admin.bodyBuffer.empty')
     expect(wrapper.findAll('[data-test="line-chart"]')).toHaveLength(0)
+    expect(wrapper.findAll('[data-test="bar-chart"]')).toHaveLength(0)
     wrapper.unmount()
   })
 
-  it('saves the collection switch and reflects the saved value', async () => {
+  it('asks before it stops recording, and stops only on confirm', async () => {
     const wrapper = mountView()
     await flushPromises()
+    await openMore(wrapper)
     const toggle = wrapper.find('[data-test="body-buffer-toggle"]')
     expect(toggle.attributes('aria-checked')).toBe('true')
 
     await toggle.trigger('click')
-    expect(toggle.attributes('aria-checked')).toBe('false')
-    await flushPromises()
+    expect(wrapper.find('[data-test="confirm-dialog"]').exists()).toBe(true)
+    expect(updateSettings).not.toHaveBeenCalled()
+    expect(toggle.attributes('aria-checked')).toBe('true')
 
+    wrapper.findComponent(ConfirmDialogStub).vm.$emit('cancel')
+    await flushPromises()
+    expect(wrapper.find('[data-test="confirm-dialog"]').exists()).toBe(false)
+    expect(updateSettings).not.toHaveBeenCalled()
+
+    await toggle.trigger('click')
+    wrapper.findComponent(ConfirmDialogStub).vm.$emit('confirm')
+    await flushPromises()
     expect(updateSettings).toHaveBeenCalledWith({ enabled: false })
     expect(toggle.attributes('aria-checked')).toBe('false')
     expect(showError).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
-  it('rolls the switch back and reports the error when saving fails', async () => {
+  it('starts recording without asking, and rolls back when saving fails', async () => {
+    getSettings.mockResolvedValue({ enabled: false })
     let rejectSave: (reason: unknown) => void = () => {}
     updateSettings.mockImplementation(() => new Promise((_, reject) => (rejectSave = reject)))
     const wrapper = mountView()
     await flushPromises()
+    await openMore(wrapper)
     const toggle = wrapper.find('[data-test="body-buffer-toggle"]')
 
     await toggle.trigger('click')
-    expect(toggle.attributes('aria-checked')).toBe('false')
+    expect(wrapper.find('[data-test="confirm-dialog"]').exists()).toBe(false)
+    expect(updateSettings).toHaveBeenCalledWith({ enabled: true })
+    expect(toggle.attributes('aria-checked')).toBe('true')
+
     rejectSave({ response: { data: { message: 'boom' } } })
     await flushPromises()
-
-    expect(updateSettings).toHaveBeenCalledWith({ enabled: false })
-    expect(toggle.attributes('aria-checked')).toBe('true')
+    expect(toggle.attributes('aria-checked')).toBe('false')
     expect(showError).toHaveBeenCalledWith('boom')
     wrapper.unmount()
   })
@@ -179,10 +318,11 @@ describe('BodyBufferView', () => {
     updateSettings.mockResolvedValue({ enabled: true })
     const wrapper = mountView()
     await flushPromises()
+    await openMore(wrapper)
     const toggle = wrapper.find('[data-test="body-buffer-toggle"]')
     expect(toggle.attributes('aria-checked')).toBe('false')
 
-    // 初始读取还没返回，用户先把采集打开并保存成功。
+    // 初始读取还没返回，用户先把记录打开并保存成功。
     await toggle.trigger('click')
     await flushPromises()
     expect(updateSettings).toHaveBeenCalledWith({ enabled: true })
@@ -208,6 +348,8 @@ describe('BodyBufferView', () => {
     expect(showError).toHaveBeenCalledWith('boom')
     // 选择器已是分组 4，页面不得继续展示上一个分组的数据。
     expect(wrapper.find('[data-test="body-buffer-empty"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="body-buffer-rejected-count"]').text()).toBe('—')
+    expect(wrapper.find('[data-test="body-buffer-status"]').attributes('data-status')).toBe('unknown')
     wrapper.unmount()
   })
 
@@ -238,14 +380,18 @@ describe('BodyBufferView', () => {
     wrapper.unmount()
   })
 
-  it('refreshes every minute and stops after unmount', async () => {
+  it('refreshes every minute without nagging, and stops on unmount', async () => {
     vi.useFakeTimers()
     const wrapper = mountView()
     await flushPromises()
     expect(getMetrics).toHaveBeenCalledTimes(1)
 
+    getMetrics.mockRejectedValueOnce(new Error('background failure'))
     await vi.advanceTimersByTimeAsync(60_000)
     expect(getMetrics).toHaveBeenCalledTimes(2)
+    expect(showError).not.toHaveBeenCalled()
+    // 后台刷新失败时保留上一次成功的结果。
+    expect(wrapper.find('[data-test="body-buffer-rejected-count"]').text()).toBe('3')
 
     wrapper.unmount()
     await vi.advanceTimersByTimeAsync(180_000)

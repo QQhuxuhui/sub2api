@@ -1,16 +1,20 @@
 import { describe, expect, it } from 'vitest'
 import {
   budgetUsageRatio,
+  bufferStatus,
   buildBodyBufferSeries,
   bytesToGiB,
   cellRejectRate,
   cellRejected,
   formatBucketLabel,
+  formatCount,
   formatGiB,
   formatPercent,
+  recentUsageRatio,
+  sizesTotal,
   waitMissingCount
 } from '../bodyBufferSeries'
-import { GIB, cell, mem, point, pointData, summary } from './bodyBufferFixtures'
+import { GIB, cell, mem, point, pointData, recent, summary } from './bodyBufferFixtures'
 
 describe('bodyBufferSeries', () => {
   it('sums the three reject reasons and treats omitted ones as zero', () => {
@@ -96,6 +100,31 @@ describe('bodyBufferSeries', () => {
     expect(budgetUsageRatio(null)).toBeNull()
     expect(waitMissingCount(summary())).toBe(7)
     expect(waitMissingCount(null)).toBe(0)
+  })
+
+  it('counts rejected requests per bucket and carries the buffer limit', () => {
+    const series = buildBodyBufferSeries([point(0, pointData()), point(1, null)])
+    expect(series.rejected).toEqual([3, null])
+    expect(series.memory.limit).toEqual([8, null])
+    expect(sizesTotal(pointData().sizes)).toEqual({ requests: 114, rejected: 3 })
+    expect(sizesTotal(null)).toEqual({ requests: 0, rejected: 0 })
+    expect(formatCount(1234567)).toBe('1,234,567')
+    expect(formatCount(null)).toBe('—')
+  })
+
+  it('derives the page status from the last few minutes', () => {
+    // 有请求被拒压过一切；否则缓冲内存到八成算紧张。
+    expect(bufferStatus(recent({ rejected: 1, budget_used: GIB }))).toBe('rejecting')
+    expect(bufferStatus(recent({ budget_used: 6.4 * GIB }))).toBe('tight')
+    expect(bufferStatus(recent({ budget_used: 6.3 * GIB }))).toBe('ok')
+    // 有请求但没有内存样本：照常算正常；两样都没有才是没数据。
+    expect(bufferStatus(recent({ budget_used: null, budget_limit: null }))).toBe('ok')
+    expect(bufferStatus(recent({ requests: 0, budget_used: null, budget_limit: null }))).toBe('unknown')
+    expect(bufferStatus(null)).toBe('unknown')
+
+    expect(recentUsageRatio(recent())).toBe(0.25)
+    expect(recentUsageRatio(recent({ budget_limit: 0 }))).toBeNull()
+    expect(recentUsageRatio(null)).toBeNull()
   })
 
   it('adds the date to axis labels only for ranges longer than a day', () => {

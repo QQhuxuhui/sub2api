@@ -11,6 +11,8 @@ export interface BodyBufferChartSeries {
   label: string
   color: string
   data: SeriesValue[]
+  /** 画成细虚线（用于上限这类参考线） */
+  dashed?: boolean
 }
 
 interface Props {
@@ -67,8 +69,9 @@ const chartData = computed(() => {
       data: s.data,
       borderColor: s.color,
       backgroundColor: s.color,
-      borderWidth: 2,
-      tension: 0.25,
+      borderWidth: s.dashed ? 1.5 : 2,
+      borderDash: s.dashed ? [6, 4] : [],
+      tension: s.dashed ? 0 : 0.25,
       fill: false,
       spanGaps: false,
       pointRadius: s.data.map((v, i) => {

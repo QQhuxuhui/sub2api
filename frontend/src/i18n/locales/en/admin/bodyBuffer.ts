@@ -1,13 +1,35 @@
 export default {
   bodyBuffer: {
-    title: 'Request Body Buffer',
-    toggle: 'Collect',
+    title: 'Buffer Monitor',
+    status: {
+      ok: 'Healthy',
+      tight: 'Memory tight',
+      rejecting: 'Rejecting requests',
+      unknown: 'No data',
+      off: 'Not recording'
+    },
     ranges: { '1h': '1 hour', '6h': '6 hours', '24h': '24 hours', '7d': '7 days' },
     allGroups: 'All groups',
-    tiles: { budget: 'Budget usage', heap: 'Go heap', container: 'Container memory', largeReject: 'Large rejected' },
-    charts: { memory: 'Memory', reject: 'Reject rate', wait: 'Upstream wait', retry: 'Retry success' },
+    rejected: { title: 'Rejected requests', of: 'of', none: 'No requests were rejected in this period' },
+    memory: { title: 'Buffer memory', used: 'Used', limit: 'Limit' },
+    groups: {
+      title: 'Affected groups',
+      none: 'No group was rejected',
+      group: 'Group',
+      requests: 'Requests',
+      rejected: 'Rejected',
+      share: 'Share',
+      unknown: 'Unknown group'
+    },
+    more: {
+      title: 'More metrics',
+      record: 'Record statistics',
+      stopTitle: 'Stop recording?',
+      stopMessage: 'This page will stop receiving new data.'
+    },
+    charts: { memory: 'Memory detail', reject: 'Reject rate by size', wait: 'Upstream wait', retry: 'Retry success' },
     series: {
-      budget: 'Budget',
+      budget: 'Buffer',
       heap: 'Go heap',
       container: 'Container',
       le1m: '≤1MB',

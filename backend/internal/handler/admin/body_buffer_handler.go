@@ -59,6 +59,33 @@ func (h *BodyBufferHandler) GetMetrics(c *gin.Context) {
 	}
 }
 
+// GetGroups GET /admin/body-buffer/groups?start_time&end_time
+func (h *BodyBufferHandler) GetGroups(c *gin.Context) {
+	if h.observation == nil {
+		response.Error(c, 503, "Request body buffer observation is not available")
+		return
+	}
+	start, err := time.Parse(time.RFC3339, strings.TrimSpace(c.Query("start_time")))
+	if err != nil {
+		response.BadRequest(c, "Invalid start_time")
+		return
+	}
+	end, err := time.Parse(time.RFC3339, strings.TrimSpace(c.Query("end_time")))
+	if err != nil {
+		response.BadRequest(c, "Invalid end_time")
+		return
+	}
+	groups, err := h.observation.Groups(c.Request.Context(), start, end)
+	switch {
+	case errors.Is(err, service.ErrBodyBufferInvalidRange):
+		response.BadRequest(c, "Invalid time range")
+	case err != nil:
+		response.ErrorFrom(c, err)
+	default:
+		response.Success(c, groups)
+	}
+}
+
 // GetSettings GET /admin/body-buffer/settings
 func (h *BodyBufferHandler) GetSettings(c *gin.Context) {
 	enabled, _ := h.observation.Enabled()

@@ -4,6 +4,7 @@ import type {
   BodyBufferMetrics,
   BodyBufferPoint,
   BodyBufferPointData,
+  BodyBufferRecent,
   BodyBufferSummary
 } from '@/api/admin/bodyBuffer'
 
@@ -69,8 +70,17 @@ export function summary(overrides: Partial<BodyBufferSummary> = {}): BodyBufferS
   }
 }
 
-export function metrics(points: BodyBufferPoint[], summaryOverrides: Partial<BodyBufferSummary> = {}): BodyBufferMetrics {
+export function recent(overrides: Partial<BodyBufferRecent> = {}): BodyBufferRecent {
+  return { minutes: 10, requests: 114, rejected: 0, budget_used: 2 * GIB, budget_limit: 8 * GIB, ...overrides }
+}
+
+export function metrics(
+  points: BodyBufferPoint[],
+  summaryOverrides: Partial<BodyBufferSummary> = {},
+  recentOverrides: Partial<BodyBufferRecent> = {}
+): BodyBufferMetrics {
   return {
+    recent: recent(recentOverrides),
     effective_start: '2026-12-13T00:00:00Z',
     effective_end: '2026-12-13T01:00:00Z',
     bucket_seconds: 60,

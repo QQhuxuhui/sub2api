@@ -1,13 +1,35 @@
 export default {
   bodyBuffer: {
-    title: '请求体缓冲',
-    toggle: '采集',
+    title: '缓冲区监控',
+    status: {
+      ok: '正常',
+      tight: '内存紧张',
+      rejecting: '有请求被拒',
+      unknown: '暂无数据',
+      off: '未记录'
+    },
     ranges: { '1h': '1 小时', '6h': '6 小时', '24h': '24 小时', '7d': '7 天' },
     allGroups: '全部分组',
-    tiles: { budget: '预算占用', heap: 'Go 堆', container: '容器内存', largeReject: '大请求被拒' },
-    charts: { memory: '内存', reject: '被拒比例', wait: '等上游响应', retry: '重试成功率' },
+    rejected: { title: '被拒请求', of: '共', none: '这段时间没有请求被拒' },
+    memory: { title: '缓冲内存', used: '已用', limit: '上限' },
+    groups: {
+      title: '受影响的分组',
+      none: '没有分组被拒',
+      group: '分组',
+      requests: '请求',
+      rejected: '被拒',
+      share: '占比',
+      unknown: '未知分组'
+    },
+    more: {
+      title: '更多指标',
+      record: '记录统计数据',
+      stopTitle: '停止记录？',
+      stopMessage: '停止后这个页面不再有新数据。'
+    },
+    charts: { memory: '内存明细', reject: '各大小被拒比例', wait: '等上游响应', retry: '重试成功率' },
     series: {
-      budget: '预算',
+      budget: '缓冲',
       heap: 'Go 堆',
       container: '容器',
       le1m: '≤1MB',

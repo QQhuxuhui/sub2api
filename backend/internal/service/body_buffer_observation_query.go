@@ -133,6 +133,41 @@ type BodyBufferSummary struct {
 	Mem   BodyBufferMem   `json:"mem"`
 }
 
+// BodyBufferRecent 是有效区间最后几分钟的情况，供页面的状态指示使用。口径固定
+// 为 http_body（仍受分组筛选）。BudgetUsed、BudgetLimit 取其中最近一个有内存
+// 样本的分钟，没有样本时为 nil。
+type BodyBufferRecent struct {
+	Minutes     int      `json:"minutes"`
+	Requests    int64    `json:"requests"`
+	Rejected    int64    `json:"rejected"`
+	BudgetUsed  *float64 `json:"budget_used"`
+	BudgetLimit *float64 `json:"budget_limit"`
+}
+
+// bodyBufferRecentMinutes 是状态指示回看的分钟数。
+const bodyBufferRecentMinutes = 10
+
+// BodyBufferGroupRow 是一个分组在区间内的请求与预算拒绝（http_body 口径）。
+type BodyBufferGroupRow struct {
+	GroupID       int64 `json:"group_id"`
+	Requests      int64 `json:"requests"`
+	Rejected      int64 `json:"rejected"`
+	LargeRequests int64 `json:"large_requests"`
+	LargeRejected int64 `json:"large_rejected"`
+}
+
+// BodyBufferGroups 是按分组的拆分，按被拒数从多到少排列。
+type BodyBufferGroups struct {
+	EffectiveStart time.Time            `json:"effective_start"`
+	EffectiveEnd   time.Time            `json:"effective_end"`
+	Groups         []BodyBufferGroupRow `json:"groups"`
+	// Truncated 表示某些分钟的分组明细超出上限被截断，列表可能不全。
+	Truncated bool `json:"truncated"`
+}
+
+// bodyBufferGroupsLimit 是分组拆分最多返回的行数。
+const bodyBufferGroupsLimit = 20
+
 // BodyBufferCoverage 说明各项统计的覆盖范围。
 type BodyBufferCoverage struct {
 	RetryRoutes     []string `json:"retry_routes"`
@@ -150,6 +185,7 @@ type BodyBufferMetrics struct {
 	Family         string             `json:"family"`
 	Points         []BodyBufferPoint  `json:"points"`
 	Summary        BodyBufferSummary  `json:"summary"`
+	Recent         BodyBufferRecent   `json:"recent"`
 	Coverage       BodyBufferCoverage `json:"coverage"`
 }
 
@@ -180,19 +216,15 @@ func (s *BodyBufferObservationService) Metrics(ctx context.Context, q BodyBuffer
 		}
 	}
 
-	start := q.Start.UTC().Truncate(time.Minute)
-	end := q.End.UTC().Truncate(time.Minute)
-	if sealedEnd := s.clock().UTC().Truncate(time.Minute); end.After(sealedEnd) {
-		end = sealedEnd
-	}
-	if !end.After(start) || end.Sub(start) > bodyBufferMaxQueryRange {
-		return nil, ErrBodyBufferInvalidRange
+	start, end, err := s.normalizeBodyBufferRange(q.Start, q.End)
+	if err != nil {
+		return nil, err
 	}
 
 	// 逐行读取并立即合并：同一时刻只持有一分钟的原始 JSON，跨行保留的只有合并后
 	// 的每分钟结果与「应到进程」表。用不到的明细已在数据库里去掉。
 	merger := newBodyBufferMerger(start, end, q.GroupID, familyName)
-	err := s.repo.ScanMinutes(ctx, start.Add(-bodyBufferPresenceLookback), end, q.GroupID != nil, merger.addRow)
+	err = s.repo.ScanMinutes(ctx, start.Add(-bodyBufferPresenceLookback), end, q.GroupID != nil, merger.addRow)
 	if err != nil {
 		return nil, err
 	}
@@ -239,6 +271,22 @@ func (s *BodyBufferObservationService) Metrics(ctx context.Context, q BodyBuffer
 		out.Points = append(out.Points, point)
 	}
 
+	// 状态指示：有效区间的最后几分钟。
+	for at := end.Add(-time.Minute); !at.Before(start) && out.Recent.Minutes < bodyBufferRecentMinutes; at = at.Add(-time.Minute) {
+		out.Recent.Minutes++
+		minute := minutes[at]
+		if minute == nil || !minute.hasSnapshot {
+			continue
+		}
+		for _, cell := range []bodyobs.Cell{minute.summarySizes.Unknown, minute.summarySizes.LE1M, minute.summarySizes.LE5M, minute.summarySizes.GT5M} {
+			out.Recent.Requests += cell.Requests
+			out.Recent.Rejected += cell.Rejected()
+		}
+		if out.Recent.BudgetUsed == nil && minute.complete && minute.budgetUsed != nil {
+			out.Recent.BudgetUsed, out.Recent.BudgetLimit = minute.budgetUsed, minute.budgetLimit
+		}
+	}
+
 	out.Summary.MinutesExpected = total.expected
 	out.Summary.MinutesPresent = total.present
 	if data := total.pointData(); data != nil {
@@ -252,6 +300,87 @@ func (s *BodyBufferObservationService) Metrics(ctx context.Context, q BodyBuffer
 			rate := float64(large.Rejected()) / float64(large.Requests)
 			out.Summary.LargeRejectRate = &rate
 		}
+	}
+	return out, nil
+}
+
+// normalizeBodyBufferRange 把起止向下取整到 UTC 分钟，结束再截到最近一个已结束
+// 的分钟。
+func (s *BodyBufferObservationService) normalizeBodyBufferRange(start, end time.Time) (time.Time, time.Time, error) {
+	start = start.UTC().Truncate(time.Minute)
+	end = end.UTC().Truncate(time.Minute)
+	if sealedEnd := s.clock().UTC().Truncate(time.Minute); end.After(sealedEnd) {
+		end = sealedEnd
+	}
+	if !end.After(start) || end.Sub(start) > bodyBufferMaxQueryRange {
+		return start, end, ErrBodyBufferInvalidRange
+	}
+	return start, end, nil
+}
+
+// Groups 返回 [start, end) 内各分组的请求与预算拒绝（http_body 口径），按被拒数
+// 从多到少排列，最多 bodyBufferGroupsLimit 行。
+func (s *BodyBufferObservationService) Groups(ctx context.Context, start, end time.Time) (*BodyBufferGroups, error) {
+	if s == nil || s.repo == nil {
+		return nil, errors.New("request body buffer observation is not available")
+	}
+	start, end, err := s.normalizeBodyBufferRange(start, end)
+	if err != nil {
+		return nil, err
+	}
+	out := &BodyBufferGroups{EffectiveStart: start, EffectiveEnd: end, Groups: []BodyBufferGroupRow{}}
+	httpBody := bodyobs.FamilyHTTPBody.String()
+	gt5m := bodyobs.SizeGT5M.String()
+	rows := make(map[int64]*BodyBufferGroupRow)
+	err = s.repo.ScanMinutes(ctx, start, end, true, func(row BodyBufferMinuteRow) error {
+		for _, raw := range row.Instances {
+			var snap struct {
+				Groups          []bodyobs.GroupEntry `json:"groups"`
+				GroupsTruncated bool                 `json:"groups_truncated"`
+			}
+			if err := json.Unmarshal(raw, &snap); err != nil {
+				return err
+			}
+			if snap.GroupsTruncated {
+				out.Truncated = true
+			}
+			for _, e := range snap.Groups {
+				if e.Family != httpBody {
+					continue
+				}
+				r := rows[e.Group]
+				if r == nil {
+					r = &BodyBufferGroupRow{GroupID: e.Group}
+					rows[e.Group] = r
+				}
+				r.Requests += e.Requests
+				r.Rejected += e.Rejected()
+				if e.Size == gt5m {
+					r.LargeRequests += e.Requests
+					r.LargeRejected += e.Rejected()
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		out.Groups = append(out.Groups, *r)
+	}
+	sort.Slice(out.Groups, func(i, j int) bool {
+		a, b := out.Groups[i], out.Groups[j]
+		if a.Rejected != b.Rejected {
+			return a.Rejected > b.Rejected
+		}
+		if a.Requests != b.Requests {
+			return a.Requests > b.Requests
+		}
+		return a.GroupID < b.GroupID
+	})
+	if len(out.Groups) > bodyBufferGroupsLimit {
+		out.Groups = out.Groups[:bodyBufferGroupsLimit]
 	}
 	return out, nil
 }

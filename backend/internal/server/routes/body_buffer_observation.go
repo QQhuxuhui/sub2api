@@ -148,6 +148,7 @@ func registerBodyBufferRoutes(adminGroup *gin.RouterGroup, h *handler.Handlers) 
 	group := adminGroup.Group("/body-buffer")
 	{
 		group.GET("/metrics", bodyBuffer.GetMetrics)
+		group.GET("/groups", bodyBuffer.GetGroups)
 		group.GET("/settings", bodyBuffer.GetSettings)
 		group.PUT("/settings", bodyBuffer.UpdateSettings)
 	}

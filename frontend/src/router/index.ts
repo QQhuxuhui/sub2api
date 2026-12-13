@@ -456,7 +456,7 @@ const routes: RouteRecordRaw[] = [
     meta: {
       requiresAuth: true,
       requiresAdmin: true,
-      title: 'Request Body Buffer',
+      title: 'Buffer Monitor',
       titleKey: 'admin.bodyBuffer.title'
     }
   },

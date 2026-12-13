@@ -66,6 +66,7 @@ func newBodyBufferHandlerRouter(h *BodyBufferHandler) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	router.GET("/metrics", h.GetMetrics)
+	router.GET("/groups", h.GetGroups)
 	router.GET("/settings", h.GetSettings)
 	router.PUT("/settings", h.UpdateSettings)
 	return router
@@ -132,6 +133,17 @@ func TestBodyBufferHandlerMetrics(t *testing.T) {
 	require.Equal(t, start.Add(-10*time.Minute), repo.listStart, "向前多读 10 分钟作实例覆盖的前置状态")
 	require.Equal(t, end, repo.listEnd)
 
+	require.Equal(t, int64(10), data.Get("recent.minutes").Int())
+	require.Equal(t, gjson.Null, data.Get("recent.budget_used").Type)
+
+	groupsTarget := strings.Replace(target, "/metrics", "/groups", 1)
+	gw := bodyBufferDo(router, http.MethodGet, groupsTarget, "")
+	require.Equal(t, http.StatusOK, gw.Code, gw.Body.String())
+	require.Equal(t, int64(0), gjson.GetBytes(gw.Body.Bytes(), "data.groups.#").Int())
+	require.True(t, gjson.GetBytes(gw.Body.Bytes(), "data.groups").IsArray(), "没有数据时是空数组而不是 null")
+	require.Equal(t, http.StatusBadRequest, bodyBufferDo(router, http.MethodGet, "/groups", "").Code)
+	require.Equal(t, http.StatusBadRequest, bodyBufferDo(router, http.MethodGet, "/groups?start_time="+end.Format(time.RFC3339)+"&end_time="+start.Format(time.RFC3339), "").Code)
+
 	// 响应必须是合法 JSON（不含 NaN/Inf）。
 	var decoded map[string]any
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &decoded))
@@ -155,6 +167,7 @@ func TestBodyBufferHandlerWithoutService(t *testing.T) {
 	now := time.Now().UTC()
 	target := "/metrics?start_time=" + now.Add(-time.Hour).Format(time.RFC3339) + "&end_time=" + now.Format(time.RFC3339)
 	require.Equal(t, http.StatusServiceUnavailable, bodyBufferDo(router, http.MethodGet, target, "").Code)
+	require.Equal(t, http.StatusServiceUnavailable, bodyBufferDo(router, http.MethodGet, strings.Replace(target, "/metrics", "/groups", 1), "").Code)
 	require.Equal(t, http.StatusServiceUnavailable, bodyBufferDo(router, http.MethodPut, "/settings", `{"enabled":true}`).Code)
 	w := bodyBufferDo(router, http.MethodGet, "/settings", "")
 	require.Equal(t, http.StatusOK, w.Code)

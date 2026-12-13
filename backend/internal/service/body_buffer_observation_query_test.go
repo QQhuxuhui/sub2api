@@ -433,6 +433,84 @@ func TestBodyBufferMetricsScansOnceWithProjection(t *testing.T) {
 	require.Equal(t, int64(len(marks)), grouped.Summary.Sizes.GT5M.Requests)
 }
 
+// 状态指示用的「最近情况」：只看有效区间的最后 10 分钟，口径固定为 http_body。
+func TestBodyBufferMetricsRecent(t *testing.T) {
+	repo := newBodyBufferFakeRepo()
+	minute := func(i int) time.Time { return bodyBufferT0.Add(time.Duration(i) * time.Minute) }
+	for i := 0; i < 30; i++ {
+		snap := bbSnap(bbProcA, minute(i), int64(100+i), 100, 100)
+		cell := bodyobs.Cell{Requests: 10}
+		if i == 5 || i == 25 {
+			cell.RejectIngress = 2 // 第 5 分钟在窗口外，第 25 分钟在最近 10 分钟内
+		}
+		snap.Totals = []bodyobs.TotalEntry{
+			{Family: "http_body", Size: "le_1m", Cell: cell},
+			{Family: "google", Size: "gt_5m", Cell: bodyobs.Cell{Requests: 99, RejectIngress: 99}},
+		}
+		if i == 29 {
+			snap.Mem, snap.SampledAt = nil, nil // 最后一分钟没有内存样本，取前一分钟的
+		}
+		repo.put(t, minute(i), bbProcA.id, snap)
+	}
+	out := bbMetrics(t, repo, minute(30).Add(time.Second), BodyBufferMetricsQuery{Start: minute(0), End: minute(30), Family: "google"})
+	require.Equal(t, 10, out.Recent.Minutes)
+	require.Equal(t, int64(100), out.Recent.Requests, "不混入 Gemini，也不随 family 筛选变化")
+	require.Equal(t, int64(2), out.Recent.Rejected)
+	require.InDelta(t, 128, *out.Recent.BudgetUsed, 1e-9)
+	require.InDelta(t, 1000, *out.Recent.BudgetLimit, 1e-9)
+
+	// 区间比 10 分钟短时只看区间内的分钟；没有数据时为零且内存缺测。
+	short := bbMetrics(t, repo, minute(40).Add(time.Second), BodyBufferMetricsQuery{Start: minute(35), End: minute(38)})
+	require.Equal(t, 3, short.Recent.Minutes)
+	require.Zero(t, short.Recent.Requests)
+	require.Nil(t, short.Recent.BudgetUsed)
+}
+
+func TestBodyBufferGroupsBreakdown(t *testing.T) {
+	repo := newBodyBufferFakeRepo()
+	minute := func(i int) time.Time { return bodyBufferT0.Add(time.Duration(i) * time.Minute) }
+	for i := 0; i < 3; i++ {
+		snap := bbSnap(bbProcA, minute(i), 1, 1, 1)
+		snap.Groups = []bodyobs.GroupEntry{
+			{Group: 4, Family: "http_body", Size: "gt_5m", Cell: bodyobs.Cell{Requests: 10, RejectIngress: 2, RejectPatch: 1}},
+			{Group: 4, Family: "http_body", Size: "le_1m", Cell: bodyobs.Cell{Requests: 100}},
+			{Group: 9, Family: "google", Size: "gt_5m", Cell: bodyobs.Cell{Requests: 50, RejectIngress: 50}},
+			{Group: 3, Family: "http_body", Size: "le_5m", Cell: bodyobs.Cell{Requests: 20, RejectHandoff: 1}},
+			{Group: 7, Family: "http_body", Size: "le_1m", Cell: bodyobs.Cell{Requests: 500}},
+		}
+		snap.GroupsTruncated = i == 1
+		repo.put(t, minute(i), bbProcA.id, snap)
+	}
+	svc, _ := newBodyBufferTestService(repo, &bodyBufferFakeSettings{}, minute(3).Add(time.Second))
+	out, err := svc.Groups(context.Background(), minute(0).Add(20*time.Second), minute(10))
+	require.NoError(t, err)
+	require.Equal(t, minute(0), out.EffectiveStart)
+	require.Equal(t, minute(3), out.EffectiveEnd)
+	require.True(t, out.Truncated)
+	require.Equal(t, []BodyBufferGroupRow{
+		{GroupID: 4, Requests: 330, Rejected: 9, LargeRequests: 30, LargeRejected: 9},
+		{GroupID: 3, Requests: 60, Rejected: 3},
+		{GroupID: 7, Requests: 1500},
+	}, out.Groups, "只算 http_body，按被拒数从多到少")
+	require.True(t, repo.scanCalls[len(repo.scanCalls)-1].includeGroups)
+
+	_, err = svc.Groups(context.Background(), minute(5), minute(1))
+	require.ErrorIs(t, err, ErrBodyBufferInvalidRange)
+
+	// 行数上限。
+	big := newBodyBufferFakeRepo()
+	snap := bbSnap(bbProcA, minute(0), 1, 1, 1)
+	for g := 1; g <= bodyBufferGroupsLimit+5; g++ {
+		snap.Groups = append(snap.Groups, bodyobs.GroupEntry{Group: int64(g), Family: "http_body", Size: "le_1m", Cell: bodyobs.Cell{Requests: int64(g)}})
+	}
+	big.put(t, minute(0), bbProcA.id, snap)
+	bigSvc, _ := newBodyBufferTestService(big, &bodyBufferFakeSettings{}, minute(1).Add(time.Second))
+	top, err := bigSvc.Groups(context.Background(), minute(0), minute(1))
+	require.NoError(t, err)
+	require.Len(t, top.Groups, bodyBufferGroupsLimit)
+	require.Equal(t, int64(bodyBufferGroupsLimit+5), top.Groups[0].GroupID)
+}
+
 func TestBodyBufferWaitQuantile(t *testing.T) {
 	require.Nil(t, bodyBufferWaitQuantile(bodyobs.WaitStats{}, 0.5))
 

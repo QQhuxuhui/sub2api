@@ -3,7 +3,13 @@
  * 缺测一律为 null（图表据此断线），不要用 0 顶替。
  */
 
-import type { BodyBufferCell, BodyBufferPoint, BodyBufferSummary } from '@/api/admin/bodyBuffer'
+import type {
+  BodyBufferCell,
+  BodyBufferPoint,
+  BodyBufferRecent,
+  BodyBufferSizeCells,
+  BodyBufferSummary
+} from '@/api/admin/bodyBuffer'
 
 export type SeriesValue = number | null
 
@@ -16,8 +22,10 @@ export interface BodyBufferSeries {
   incomplete: boolean[]
   /** 是否至少有一个展示桶带数据 */
   hasData: boolean
-  /** GiB */
-  memory: { budget: SeriesValue[]; heap: SeriesValue[]; container: SeriesValue[] }
+  /** 各展示桶里因缓冲区满被拒的请求数 */
+  rejected: SeriesValue[]
+  /** GiB；limit 是缓冲内存的上限 */
+  memory: { budget: SeriesValue[]; limit: SeriesValue[]; heap: SeriesValue[]; container: SeriesValue[] }
   /** 百分比 0–100 */
   reject: { le1m: SeriesValue[]; le5m: SeriesValue[]; gt5m: SeriesValue[] }
   /** 秒 */
@@ -59,7 +67,8 @@ export function buildBodyBufferSeries(points: BodyBufferPoint[] | null | undefin
     buckets: [],
     incomplete: [],
     hasData: false,
-    memory: { budget: [], heap: [], container: [] },
+    rejected: [],
+    memory: { budget: [], limit: [], heap: [], container: [] },
     reject: { le1m: [], le5m: [], gt5m: [] },
     wait: { p50: [], p90: [] },
     retry: []
@@ -69,7 +78,9 @@ export function buildBodyBufferSeries(points: BodyBufferPoint[] | null | undefin
     series.buckets.push(point.bucket_start)
     series.incomplete.push(point.incomplete === true)
     if (data) series.hasData = true
+    series.rejected.push(data ? sizesTotal(data.sizes).rejected : null)
     series.memory.budget.push(data ? bytesToGiB(data.mem?.budget_used?.avg) : null)
+    series.memory.limit.push(data ? bytesToGiB(data.mem?.budget_limit?.avg) : null)
     series.memory.heap.push(data ? bytesToGiB(data.mem?.heap_objects?.avg) : null)
     series.memory.container.push(data ? bytesToGiB(data.mem?.container?.avg) : null)
     series.reject.le1m.push(data ? ratioToPercent(cellRejectRate(data.sizes?.le_1m)) : null)
@@ -80,6 +91,48 @@ export function buildBodyBufferSeries(points: BodyBufferPoint[] | null | undefin
     series.retry.push(data ? ratioToPercent(data.retry?.success_rate) : null)
   }
   return series
+}
+
+/** 四个大小档合计的请求数与被拒数。 */
+export function sizesTotal(sizes: BodyBufferSizeCells | null | undefined): { requests: number; rejected: number } {
+  let requests = 0
+  let rejected = 0
+  for (const cell of [sizes?.unknown, sizes?.le_1m, sizes?.le_5m, sizes?.gt_5m]) {
+    if (!cell) continue
+    requests += isNumber(cell.n) ? cell.n : 0
+    rejected += cellRejected(cell)
+  }
+  return { requests, rejected }
+}
+
+export type BufferStatus = 'rejecting' | 'tight' | 'ok' | 'unknown'
+
+/** 缓冲内存用到这个比例以上算「紧张」。 */
+export const BUFFER_TIGHT_RATIO = 0.8
+
+/** 最近几分钟缓冲内存占上限的比例（0–1）；没有样本或上限为 0 时为 null。 */
+export function recentUsageRatio(recent: BodyBufferRecent | null | undefined): SeriesValue {
+  const used = recent?.budget_used
+  const limit = recent?.budget_limit
+  if (!isNumber(used) || !isNumber(limit) || limit <= 0) return null
+  return used / limit
+}
+
+/**
+ * 页面顶部的状态：最近几分钟有请求被拒 → rejecting；缓冲内存用到八成以上 → tight；
+ * 既没有请求也没有内存样本 → unknown（没有在记录，或刚开始记录）；否则 ok。
+ */
+export function bufferStatus(recent: BodyBufferRecent | null | undefined): BufferStatus {
+  if (!recent) return 'unknown'
+  if (recent.rejected > 0) return 'rejecting'
+  const ratio = recentUsageRatio(recent)
+  if (ratio !== null && ratio >= BUFFER_TIGHT_RATIO) return 'tight'
+  if (ratio === null && recent.requests <= 0) return 'unknown'
+  return 'ok'
+}
+
+export function formatCount(value: number | null | undefined): string {
+  return isNumber(value) ? Math.round(value).toLocaleString('en-US') : '—'
 }
 
 /** 预算占用峰值 / 上限（0–1）；任一缺测或上限为 0 时为 null。 */

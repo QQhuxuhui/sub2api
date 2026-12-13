@@ -88,6 +88,15 @@ export interface BodyBufferCoverage {
   wait_is_global: boolean
 }
 
+/** 有效区间最后几分钟的情况，供状态指示使用。 */
+export interface BodyBufferRecent {
+  minutes: number
+  requests: number
+  rejected: number
+  budget_used: number | null
+  budget_limit: number | null
+}
+
 export interface BodyBufferMetrics {
   effective_start: string
   effective_end: string
@@ -95,7 +104,24 @@ export interface BodyBufferMetrics {
   family: string
   points: BodyBufferPoint[]
   summary: BodyBufferSummary
+  recent: BodyBufferRecent
   coverage: BodyBufferCoverage
+}
+
+/** 一个分组在区间内的请求与因缓冲区满被拒的数量。 */
+export interface BodyBufferGroupRow {
+  group_id: number
+  requests: number
+  rejected: number
+  large_requests: number
+  large_rejected: number
+}
+
+export interface BodyBufferGroups {
+  effective_start: string
+  effective_end: string
+  groups: BodyBufferGroupRow[]
+  truncated: boolean
 }
 
 export interface BodyBufferMetricsParams {
@@ -126,6 +152,17 @@ export async function getMetrics(
   return { ...data, points: data.points || [] }
 }
 
+export async function getGroups(
+  params: Pick<BodyBufferMetricsParams, 'start_time' | 'end_time'>,
+  options: BodyBufferRequestOptions = {}
+): Promise<BodyBufferGroups> {
+  const { data } = await apiClient.get<BodyBufferGroups>('/admin/body-buffer/groups', {
+    params,
+    signal: options.signal
+  })
+  return { ...data, groups: data.groups || [] }
+}
+
 export async function getSettings(): Promise<BodyBufferSettings> {
   const { data } = await apiClient.get<BodyBufferSettings>('/admin/body-buffer/settings')
   return data
@@ -136,6 +173,6 @@ export async function updateSettings(payload: BodyBufferSettings): Promise<BodyB
   return data
 }
 
-export const bodyBufferAPI = { getMetrics, getSettings, updateSettings }
+export const bodyBufferAPI = { getMetrics, getGroups, getSettings, updateSettings }
 
 export default bodyBufferAPI
