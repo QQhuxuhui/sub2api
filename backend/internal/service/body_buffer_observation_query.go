@@ -588,6 +588,11 @@ func (a *bodyBufferAccumulator) addMinute(m *bodyBufferMinute) {
 		return
 	}
 	a.present++
+	if m.budgetUsed == nil || m.heap == nil || m.container == nil {
+		// 进程都到齐了但内存样本不全：计数完整，三层内存的样本数会少于分钟数。
+		// 标为不完整，避免这样的窗口被当成合格的基线。
+		a.incomplete = true
+	}
 	a.budgetUsed.add(m.budgetUsed)
 	a.budgetLimit.add(m.budgetLimit)
 	a.heap.add(m.heap)

@@ -281,6 +281,26 @@ func TestBodyBufferMetricsMemoryMerge(t *testing.T) {
 		require.Nil(t, point.Data.Mem.HeapObjects.Peak)
 		require.Nil(t, point.Data.Mem.Container.Peak)
 		require.Zero(t, point.Data.Mem.Container.Samples)
+		require.True(t, point.Incomplete, "内存缺测的点不得算完整")
+		require.Equal(t, 1, point.MinutesPresent, "实例覆盖仍然齐全")
+	})
+
+	t.Run("60 分钟里缺一个内存样本：窗口不能当作合格基线", func(t *testing.T) {
+		repo := newBodyBufferFakeRepo()
+		for i := 0; i < 60; i++ {
+			at := bodyBufferT0.Add(time.Duration(i) * time.Minute)
+			snap := bbSnap(bbProcA, at, 100, 100, 100)
+			if i == 30 {
+				snap.Mem, snap.SampledAt = nil, nil
+			}
+			repo.put(t, at, bbProcA.id, snap)
+		}
+		end := bodyBufferT0.Add(time.Hour)
+		out := bbMetrics(t, repo, end.Add(time.Second), BodyBufferMetricsQuery{Start: bodyBufferT0, End: end})
+		require.Equal(t, 60, out.Summary.MinutesPresent)
+		require.Equal(t, 1, out.Summary.IncompletePoints)
+		require.True(t, out.Points[30].Incomplete)
+		require.Equal(t, 59, out.Summary.Mem.BudgetUsed.Samples)
 	})
 
 	t.Run("没有内存样本的分钟不参与内存统计", func(t *testing.T) {
@@ -289,6 +309,7 @@ func TestBodyBufferMetricsMemoryMerge(t *testing.T) {
 		repo.put(t, bodyBufferT0, bbProcA.id, snap)
 		out := bbMetrics(t, repo, now, q)
 		require.Equal(t, 1, out.Points[0].MinutesPresent)
+		require.True(t, out.Points[0].Incomplete)
 		require.Nil(t, out.Points[0].Data.Mem.BudgetUsed.Avg)
 	})
 }
