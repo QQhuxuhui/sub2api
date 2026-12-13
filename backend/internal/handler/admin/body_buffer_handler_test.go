@@ -53,9 +53,9 @@ func (r *bodyBufferHandlerRepo) UpsertInstanceSnapshot(context.Context, time.Tim
 	return nil
 }
 
-func (r *bodyBufferHandlerRepo) ListMinutes(_ context.Context, start, end time.Time) ([]service.BodyBufferMinuteRow, error) {
+func (r *bodyBufferHandlerRepo) ScanMinutes(_ context.Context, start, end time.Time, _ bool, _ func(service.BodyBufferMinuteRow) error) error {
 	r.listStart, r.listEnd = start, end
-	return nil, nil
+	return nil
 }
 
 func (r *bodyBufferHandlerRepo) DeleteMinutesBefore(context.Context, time.Time, int) (int64, error) {

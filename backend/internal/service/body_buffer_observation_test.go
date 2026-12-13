@@ -22,7 +22,7 @@ type bodyBufferFakeRepo struct {
 	upsertErr []error // 依次消耗；用完后成功
 	block     chan struct{}
 	deletes   []int64
-	listCalls [][2]time.Time
+	scanCalls []bodyBufferScanCall
 }
 
 func newBodyBufferFakeRepo() *bodyBufferFakeRepo {
@@ -55,19 +55,45 @@ func (r *bodyBufferFakeRepo) UpsertInstanceSnapshot(ctx context.Context, bucketS
 	return nil
 }
 
-func (r *bodyBufferFakeRepo) ListMinutes(_ context.Context, start, end time.Time) ([]BodyBufferMinuteRow, error) {
+// ScanMinutes 模拟仓储在数据库里做的投影：去掉入口明细，按需去掉分组明细。
+func (r *bodyBufferFakeRepo) ScanMinutes(_ context.Context, start, end time.Time, includeGroups bool, fn func(BodyBufferMinuteRow) error) error {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.listCalls = append(r.listCalls, [2]time.Time{start, end})
+	r.scanCalls = append(r.scanCalls, bodyBufferScanCall{start: start, end: end, includeGroups: includeGroups})
 	var out []BodyBufferMinuteRow
 	for at, instances := range r.rows {
 		if at.Before(start) || !at.Before(end) {
 			continue
 		}
-		out = append(out, BodyBufferMinuteRow{BucketStart: at, Instances: instances})
+		projected := make(map[string]json.RawMessage, len(instances))
+		for id, raw := range instances {
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &fields); err != nil {
+				r.mu.Unlock()
+				return err
+			}
+			delete(fields, "entrances")
+			if !includeGroups {
+				delete(fields, "groups")
+				delete(fields, "retry_groups")
+			}
+			trimmed, _ := json.Marshal(fields)
+			projected[id] = trimmed
+		}
+		out = append(out, BodyBufferMinuteRow{BucketStart: at, Instances: projected})
 	}
+	r.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool { return out[i].BucketStart.Before(out[j].BucketStart) })
-	return out, nil
+	for _, row := range out {
+		if err := fn(row); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type bodyBufferScanCall struct {
+	start, end    time.Time
+	includeGroups bool
 }
 
 func (r *bodyBufferFakeRepo) DeleteMinutesBefore(_ context.Context, cutoff time.Time, limit int) (int64, error) {

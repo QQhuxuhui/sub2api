@@ -47,7 +47,9 @@ type BodyBufferMinuteRow struct {
 // BodyBufferRepository 是请求体缓冲观测的持久化接口。
 type BodyBufferRepository interface {
 	UpsertInstanceSnapshot(ctx context.Context, bucketStart time.Time, instanceID string, snapshot []byte) error
-	ListMinutes(ctx context.Context, start, end time.Time) ([]BodyBufferMinuteRow, error)
+	// ScanMinutes 按时间升序逐行回调 [start, end) 内的分钟行，不把整段结果留在内存里。
+	// 返回的快照不含入口明细；includeGroups 为 false 时也不含分组明细。fn 返回错误即中止。
+	ScanMinutes(ctx context.Context, start, end time.Time, includeGroups bool, fn func(BodyBufferMinuteRow) error) error
 	DeleteMinutesBefore(ctx context.Context, cutoff time.Time, limit int) (int64, error)
 }
 

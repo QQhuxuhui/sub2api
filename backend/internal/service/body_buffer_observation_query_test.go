@@ -401,41 +401,36 @@ func TestBodyBufferMetricsInstanceCoverage(t *testing.T) {
 	})
 }
 
-// 长区间分段读取：每段首尾相接、不重不漏，结果与一次读完一致。
-func TestBodyBufferMetricsReadsInChunks(t *testing.T) {
+// 查询逐行读取：只发一次扫描，回看段从 start-10 分钟开始；只有带分组的查询才要
+// 分组明细；入口明细从不读取。
+func TestBodyBufferMetricsScansOnceWithProjection(t *testing.T) {
 	repo := newBodyBufferFakeRepo()
 	start := bodyBufferT0
 	end := start.Add(25 * time.Hour)
-	// 在每个分段边界两侧各放一分钟数据，另外跨边界放一个只在边界前出现的进程。
-	marks := []time.Time{
-		start, start.Add(bodyBufferQueryChunk - bodyBufferPresenceLookback - time.Minute),
-		start.Add(bodyBufferQueryChunk - bodyBufferPresenceLookback), end.Add(-time.Minute),
-	}
+	marks := []time.Time{start, start.Add(6 * time.Hour), start.Add(6*time.Hour + time.Minute), end.Add(-time.Minute)}
 	for _, at := range marks {
 		snap := bbSnap(bbProcA, at, 100, 100, 100)
 		snap.Totals = []bodyobs.TotalEntry{{Family: "http_body", Size: "gt_5m", Cell: bodyobs.Cell{Requests: 1, RejectPatch: 1}}}
+		snap.Groups = []bodyobs.GroupEntry{{Group: 4, Family: "http_body", Size: "gt_5m", Cell: bodyobs.Cell{Requests: 1, RejectPatch: 1}}}
+		snap.Entrances = []bodyobs.EntranceEntry{{Group: 4, Entrance: "POST /v1/responses", Size: "gt_5m", Cell: bodyobs.Cell{Requests: 1}}}
 		repo.put(t, at, bbProcA.id, snap)
 	}
-	boundary := marks[1]
-	repo.put(t, boundary, bbProcB.id, bbSnap(bbProcB, boundary, 50, 50, 50))
+	// 只在回看段出现过的进程：窗口第一分钟算不完整。
+	repo.put(t, start.Add(-time.Minute), bbProcB.id, bbSnap(bbProcB, start.Add(-time.Minute), 50, 50, 50))
 
 	svc, _ := newBodyBufferTestService(repo, &bodyBufferFakeSettings{}, end.Add(time.Second))
 	out, err := svc.Metrics(context.Background(), BodyBufferMetricsQuery{Start: start, End: end})
 	require.NoError(t, err)
-
-	require.GreaterOrEqual(t, len(repo.listCalls), 5)
-	require.Equal(t, start.Add(-bodyBufferPresenceLookback), repo.listCalls[0][0])
-	for i := 1; i < len(repo.listCalls); i++ {
-		require.Equal(t, repo.listCalls[i-1][1], repo.listCalls[i][0], "分段必须首尾相接")
-		require.LessOrEqual(t, repo.listCalls[i][1].Sub(repo.listCalls[i][0]), bodyBufferQueryChunk)
-	}
-	require.Equal(t, end, repo.listCalls[len(repo.listCalls)-1][1])
-
+	require.Equal(t, []bodyBufferScanCall{{start: start.Add(-bodyBufferPresenceLookback), end: end, includeGroups: false}}, repo.scanCalls)
 	require.Equal(t, int64(len(marks)), out.Summary.Sizes.GT5M.Requests)
-	require.Equal(t, int64(len(marks)), out.Summary.Sizes.GT5M.RejectPatch)
 	require.Equal(t, 3600, out.BucketSeconds)
-	// 应到进程的状态要跨分段保留：B 在边界前出现过一次，边界后的那一分钟算不完整。
-	require.Equal(t, len(marks)-1, out.Summary.MinutesPresent)
+	require.Equal(t, len(marks)-1, out.Summary.MinutesPresent, "应到进程的状态跨行保留")
+	require.Equal(t, 25*60, out.Summary.MinutesExpected)
+
+	grouped, err := svc.Metrics(context.Background(), BodyBufferMetricsQuery{Start: start, End: end, GroupID: bbInt64(4)})
+	require.NoError(t, err)
+	require.True(t, repo.scanCalls[1].includeGroups)
+	require.Equal(t, int64(len(marks)), grouped.Summary.Sizes.GT5M.Requests)
 }
 
 func TestBodyBufferWaitQuantile(t *testing.T) {

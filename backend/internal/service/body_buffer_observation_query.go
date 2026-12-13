@@ -24,8 +24,6 @@ const (
 	// bodyBufferPresenceLookback 是判定「应到进程」的回看时长：此前这么久内出现
 	// 过、之后没有写出 final 快照的进程，在当前分钟应当有快照。
 	bodyBufferPresenceLookback = 10 * time.Minute
-	// bodyBufferQueryChunk 是查询时每次从库里读取的时间跨度。
-	bodyBufferQueryChunk = 6 * time.Hour
 	// BodyBufferFamilyAll 表示不按入口族筛选。
 	BodyBufferFamilyAll = "all"
 )
@@ -191,22 +189,14 @@ func (s *BodyBufferObservationService) Metrics(ctx context.Context, q BodyBuffer
 		return nil, ErrBodyBufferInvalidRange
 	}
 
-	// 分段读取并逐分钟合并：只保留合并后的每分钟结果，原始 JSON 随每段释放，
-	// 七天、高基数的查询不会把整段明细同时留在内存里。
+	// 逐行读取并立即合并：同一时刻只持有一分钟的原始 JSON，跨行保留的只有合并后
+	// 的每分钟结果与「应到进程」表。用不到的明细已在数据库里去掉。
 	merger := newBodyBufferMerger(start, end, q.GroupID, familyName)
-	for chunkStart := start.Add(-bodyBufferPresenceLookback); chunkStart.Before(end); chunkStart = chunkStart.Add(bodyBufferQueryChunk) {
-		chunkEnd := chunkStart.Add(bodyBufferQueryChunk)
-		if chunkEnd.After(end) {
-			chunkEnd = end
-		}
-		rows, err := s.repo.ListMinutes(ctx, chunkStart, chunkEnd)
-		if err != nil {
-			return nil, err
-		}
-		if err := merger.addChunk(rows, chunkStart, chunkEnd); err != nil {
-			return nil, err
-		}
+	err := s.repo.ScanMinutes(ctx, start.Add(-bodyBufferPresenceLookback), end, q.GroupID != nil, merger.addRow)
+	if err != nil {
+		return nil, err
 	}
+	merger.finish()
 	minutes := merger.out
 
 	bucketSeconds := bodyBufferBucketSeconds(end.Sub(start))
@@ -314,7 +304,7 @@ func bodyBufferProcKeyOf(snap bodyBufferQuerySnapshot) bodyBufferProcKey {
 	return bodyBufferProcKey{host: snap.Host, pid: snap.PID, startedAt: snap.ProcStartedAt.UnixNano()}
 }
 
-// bodyBufferMerger 按时间顺序逐分钟合并快照。跨段保留的状态只有「应到进程」表
+// bodyBufferMerger 按时间顺序逐分钟合并快照。跨行保留的状态只有「应到进程」表
 // 与已经合并好的每分钟结果。
 type bodyBufferMerger struct {
 	start, end time.Time
@@ -323,6 +313,8 @@ type bodyBufferMerger struct {
 	// lastSeen 记录每个进程最近一次出现的分钟；写出 final 快照的进程被移除。
 	lastSeen map[bodyBufferProcKey]time.Time
 	out      map[time.Time]*bodyBufferMinute
+	// cursor 是下一个待处理的分钟；之前的分钟都已处理。
+	cursor time.Time
 }
 
 func newBodyBufferMerger(start, end time.Time, groupID *int64, family string) *bodyBufferMerger {
@@ -333,72 +325,78 @@ func newBodyBufferMerger(start, end time.Time, groupID *int64, family string) *b
 		family:   family,
 		lastSeen: make(map[bodyBufferProcKey]time.Time),
 		out:      make(map[time.Time]*bodyBufferMinute),
+		cursor:   start.Add(-bodyBufferPresenceLookback),
 	}
 }
 
-// addChunk 合并 [chunkStart, chunkEnd) 这一段。各段必须按时间顺序、首尾相接地
-// 传入，第一段从 start-回看时长 开始。
-func (m *bodyBufferMerger) addChunk(rows []BodyBufferMinuteRow, chunkStart, chunkEnd time.Time) error {
-	byMinute := make(map[time.Time]map[string]json.RawMessage, len(rows))
-	for _, row := range rows {
-		byMinute[row.BucketStart.UTC().Truncate(time.Minute)] = row.Instances
+// addRow 合并一行。行必须按时间升序传入；行与行之间没有数据的分钟按空分钟处理。
+func (m *bodyBufferMerger) addRow(row BodyBufferMinuteRow) error {
+	at := row.BucketStart.UTC().Truncate(time.Minute)
+	if at.Before(m.cursor) || !at.Before(m.end) {
+		return nil
 	}
-	for at := chunkStart; at.Before(chunkEnd); at = at.Add(time.Minute) {
-		instances := byMinute[at]
-		delete(byMinute, at) // 尽早释放这一分钟的原始 JSON
-		ids := make([]string, 0, len(instances))
-		for id := range instances {
-			ids = append(ids, id)
-		}
-		sort.Strings(ids)
-		snaps := make([]bodyBufferQuerySnapshot, 0, len(ids))
-		for _, id := range ids {
-			var snap bodyBufferQuerySnapshot
-			if err := json.Unmarshal(instances[id], &snap); err != nil {
-				return err
-			}
-			if at.Before(m.start) || m.groupID == nil {
-				// 回看段只用来判定应到进程；不带分组的查询不需要分组明细。
-				snap.Groups, snap.RetryGroups = nil, nil
-			}
-			snaps = append(snaps, snap)
-		}
+	m.advanceTo(at)
+	m.cursor = at.Add(time.Minute)
 
-		present := make(map[bodyBufferProcKey]bool, len(snaps))
-		for _, snap := range snaps {
-			present[bodyBufferProcKeyOf(snap)] = true
+	ids := make([]string, 0, len(row.Instances))
+	for id := range row.Instances {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	snaps := make([]bodyBufferQuerySnapshot, 0, len(ids))
+	for _, id := range ids {
+		var snap bodyBufferQuerySnapshot
+		if err := json.Unmarshal(row.Instances[id], &snap); err != nil {
+			return err
 		}
-		complete := len(snaps) > 0
-		for key, seen := range m.lastSeen {
-			if at.Sub(seen) > bodyBufferPresenceLookback {
-				// 连续缺席超过回看时长且没有 final 快照：视为已异常退出。
-				delete(m.lastSeen, key)
-				continue
-			}
-			if !present[key] {
-				complete = false
-			}
-		}
-		for _, snap := range snaps {
-			key := bodyBufferProcKeyOf(snap)
-			if snap.Final {
-				delete(m.lastSeen, key)
-			} else {
-				m.lastSeen[key] = at
-			}
-		}
-		if at.Before(m.start) {
+		snaps = append(snaps, snap)
+	}
+	return m.addMinute(at, snaps)
+}
+
+// finish 处理最后一行之后直到区间结束的空分钟。
+func (m *bodyBufferMerger) finish() { m.advanceTo(m.end) }
+
+func (m *bodyBufferMerger) advanceTo(at time.Time) {
+	for ; m.cursor.Before(at); m.cursor = m.cursor.Add(time.Minute) {
+		_ = m.addMinute(m.cursor, nil) // 空分钟不会出错
+	}
+}
+
+func (m *bodyBufferMerger) addMinute(at time.Time, snaps []bodyBufferQuerySnapshot) error {
+	present := make(map[bodyBufferProcKey]bool, len(snaps))
+	for _, snap := range snaps {
+		present[bodyBufferProcKeyOf(snap)] = true
+	}
+	complete := len(snaps) > 0
+	for key, seen := range m.lastSeen {
+		if at.Sub(seen) > bodyBufferPresenceLookback {
+			// 连续缺席超过回看时长且没有 final 快照：视为已异常退出。
+			delete(m.lastSeen, key)
 			continue
 		}
-		minute := &bodyBufferMinute{hasSnapshot: len(snaps) > 0, complete: complete}
-		if len(snaps) > 0 {
-			if err := m.mergeSnapshots(minute, snaps); err != nil {
-				return err
-			}
+		if !present[key] {
+			complete = false
 		}
-		m.out[at] = minute
 	}
-	return nil
+	for _, snap := range snaps {
+		key := bodyBufferProcKeyOf(snap)
+		if snap.Final {
+			delete(m.lastSeen, key)
+		} else {
+			m.lastSeen[key] = at
+		}
+	}
+	if at.Before(m.start) {
+		// 回看段只用来判定应到进程。
+		return nil
+	}
+	minute := &bodyBufferMinute{hasSnapshot: len(snaps) > 0, complete: complete}
+	m.out[at] = minute
+	if len(snaps) == 0 {
+		return nil
+	}
+	return m.mergeSnapshots(minute, snaps)
 }
 
 func (m *bodyBufferMerger) mergeSnapshots(minute *bodyBufferMinute, snaps []bodyBufferQuerySnapshot) error {
