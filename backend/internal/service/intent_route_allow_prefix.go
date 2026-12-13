@@ -153,10 +153,12 @@ func (s *intentAllowSnapshot) match(text string) (int64, bool) {
 // before):
 //   - exactly one message list in the body ("messages", "input", "contents"
 //     or "prompt"): with two, which one is forwarded depends on the endpoint;
-//   - a single-turn request: one user message, the last item, with nothing but
-//     system and developer items before it. A conversation gets no allowance:
-//     converters on the way upstream drop, lift out and merge items, and what
-//     the newest user message starts with can no longer be told from here;
+//   - a list of exactly one item, the user's message. A conversation gets no
+//     allowance, and neither does a request that puts system or developer
+//     items in the list (instructions belong in the body's own field for
+//     them): converters on the way upstream drop, lift out, merge and re-role
+//     items - some turn a developer item into a user message - and what the
+//     newest user message starts with can no longer be told from here;
 //   - the list's own way of carrying text, read from its own field only
 //     (see intentAllowMessageText);
 //   - no key twice, and no key that differs from a standard one only in case,
@@ -199,19 +201,10 @@ func intentAllowText(view intentRequestView) string {
 		return ""
 	}
 	items := list.Array()
-	if len(items) == 0 {
+	if len(items) != 1 {
 		return ""
 	}
-	for _, item := range items[:len(items)-1] {
-		fields, ok := intentAllowFields(item, "role")
-		if !ok {
-			return ""
-		}
-		if role := fields["role"]; role.Type != gjson.String || (role.Str != "system" && role.Str != "developer") {
-			return ""
-		}
-	}
-	last, ok := intentAllowFields(items[len(items)-1], "role", "type", "content", "parts")
+	last, ok := intentAllowFields(items[0], "role", "type", "content", "parts")
 	if !ok {
 		return ""
 	}
@@ -263,7 +256,8 @@ func intentAllowFields(object gjson.Result, names ...string) (map[string]gjson.R
 //
 // The other list's field next to it, a bare string among the blocks, a text
 // block of another kind, or a Gemini part that is a function call or response
-// all mean the message is not in its standard form.
+// a block that is neither its text kind nor an image, or a Gemini part that is
+// a function call or response all mean the message is not in its standard form.
 func intentAllowMessageText(message map[string]gjson.Result, source string) string {
 	field, other, native := "content", "parts", "text"
 	switch source {
@@ -287,7 +281,7 @@ func intentAllowMessageText(message map[string]gjson.Result, source string) stri
 	}
 	var b strings.Builder
 	for _, block := range content.Array() {
-		fields, ok := intentAllowFields(block, "type", "text", "functionCall", "functionResponse")
+		fields, ok := intentAllowFields(block, "type", "text", "functionCall", "functionResponse", "inlineData", "inline_data", "fileData", "file_data")
 		if !ok {
 			return ""
 		}
@@ -299,17 +293,24 @@ func intentAllowMessageText(message map[string]gjson.Result, source string) stri
 			kind = blockType.Str
 		}
 		if kind != native {
-			if isIntentTextBlockType(kind) {
-				return "" // a text block of a kind this list does not use
+			// Only blocks known to be images may sit next to the text. Any
+			// other kind (a document, a file, something unknown) may be turned
+			// into text ahead of it by a converter.
+			if !intentAllowImageBlock(kind, source) {
+				return ""
 			}
-			continue // an image, a file: not text
+			continue
 		}
 		if source == "contents" && (fields["functionCall"].Exists() || fields["functionResponse"].Exists()) {
 			return ""
 		}
 		text := fields["text"]
 		if !text.Exists() {
-			continue // a Gemini part without text: inline data
+			// A Gemini part without text must be inline or referenced data.
+			if source == "contents" && (fields["inlineData"].Exists() || fields["inline_data"].Exists() || fields["fileData"].Exists() || fields["file_data"].Exists()) {
+				continue
+			}
+			return ""
 		}
 		if text.Type != gjson.String {
 			return ""
@@ -322,6 +323,18 @@ func intentAllowMessageText(message map[string]gjson.Result, source string) stri
 		}
 	}
 	return b.String()
+}
+
+// intentAllowImageBlock reports whether a block type is an image in the
+// list's own vocabulary: the only non-text blocks an allowed message may hold.
+func intentAllowImageBlock(kind, source string) bool {
+	switch source {
+	case "messages":
+		return kind == "image_url" || kind == "image"
+	case "input":
+		return kind == "input_image"
+	}
+	return false
 }
 
 // ---- storage ----
