@@ -139,19 +139,17 @@ func (s *intentAllowSnapshot) match(text string) (int64, bool) {
 	return 0, false
 }
 
-// intentAllowText is the text of the newest user turn, injected blocks
-// removed. Unlike recentUserTexts it does not look further back when that turn
-// has no text: a turn carrying only images or tool output must not inherit
-// the previous turn's allowance.
+// intentAllowText is the text of the request's last turn when the user wrote
+// it, injected blocks removed. Unlike recentUserTexts it never looks further
+// back: a last turn that carries only images, or that is a tool result or an
+// assistant message, must not inherit an earlier turn's allowance.
 func intentAllowText(view intentRequestView) string {
 	turns := view.turns()
-	for i := len(turns) - 1; i >= 0; i-- {
-		if isIntentUserRole(turns[i].Get("role").String()) {
-			return stripIntentInjectedText(view.turnText(turns, i))
+	if n := len(turns); n > 0 {
+		if !isIntentUserRole(turns[n-1].Get("role").String()) {
+			return ""
 		}
-	}
-	if len(turns) > 0 {
-		return ""
+		return stripIntentInjectedText(view.turnText(turns, n-1))
 	}
 	for _, text := range view.recentUserTexts(1) {
 		// No turns at all: only the bare string input/prompt fallback is left.

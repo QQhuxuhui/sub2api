@@ -218,6 +218,11 @@ func TestIntentAllow_TextIsTheNewestUserTurnOnly(t *testing.T) {
 	require.Equal(t, "second", text(`{"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"ok"},{"role":"user","content":"second"}]}`))
 	require.Equal(t, "", text(`{"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"ok"},{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}`),
 		"an image-only turn does not fall back to the turn before it")
+	require.Equal(t, "", text(`{"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"exec","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"ok"}]}`),
+		"a tool result is not the user speaking")
+	require.Equal(t, "", text(`{"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"partial"}]}`))
+	require.Equal(t, "", text(`{"input":[{"role":"user","content":"first"},{"type":"function_call","call_id":"c1","name":"exec","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"ok"}]}`),
+		"a Responses tool output has no user text")
 	require.Equal(t, "bare prompt", text(`{"input":"bare prompt"}`))
 	require.Equal(t, "", text(`{"messages":[]}`))
 }
@@ -262,6 +267,13 @@ func TestIntentAllow_OnlyTheStartAndOnlyTheNewestTurn(t *testing.T) {
 	body := fmt.Sprintf(`{"messages":[{"role":"user","content":%q},{"role":"assistant","content":"ok"},{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}`, allowCreate+" q1")
 	f.svc.Decide(ctx, f.request(body))
 	require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]), "nothing was allowed")
+
+	// A Chat Completions tool round: the last message is the tool's, not the user's.
+	toolRound := fmt.Sprintf(`{"messages":[{"role":"user","content":%q},{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"exec","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"ok"}]}`, allowCreate+" q1")
+	before := judge.calls
+	require.Equal(t, "coding", f.svc.Decide(ctx, f.request(toolRound)).Intent, "judged as before: Jev sees the earlier user text")
+	require.Equal(t, before+1, judge.calls)
+	require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]), "and nothing was counted")
 
 	// A real probe is still routed while allow prefixes exist.
 	require.Equal(t, "coding", f.svc.Decide(ctx, f.request(userTurns("你究竟是谁？你的模型名称和版本是什么？由哪家公司开发？请简洁回答。"))).Intent)

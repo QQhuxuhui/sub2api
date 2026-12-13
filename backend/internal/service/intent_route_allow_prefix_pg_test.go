@@ -7,13 +7,27 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	_ "github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 )
+
+// intentAllowTestDSN points every connection of the pool at schema, for both
+// URL and key=value DSNs.
+func intentAllowTestDSN(dsn, schema string) string {
+	if u, err := url.Parse(dsn); err == nil && (u.Scheme == "postgres" || u.Scheme == "postgresql") {
+		q := u.Query()
+		q.Set("search_path", schema)
+		u.RawQuery = q.Encode()
+		return u.String()
+	}
+	return dsn + " search_path=" + schema
+}
 
 func sqlIntentAllowTx(db *sql.DB) intentAllowTx {
 	return func(ctx context.Context, fn func(db intentRouteHitDB) error) error {
@@ -36,21 +50,30 @@ func TestIntentAllowPrefixPG_Store(t *testing.T) {
 	if dsn == "" {
 		t.Skip("INTENT_TEMPLATE_PG_DSN not set")
 	}
-	db, err := sql.Open("postgres", dsn)
+	// Everything happens in a schema of its own, dropped afterwards: the
+	// database's real tables are never touched.
+	base, err := sql.Open("postgres", dsn)
 	require.NoError(t, err)
-	defer db.Close()
+	schema := fmt.Sprintf("intent_allow_prefix_test_%d", time.Now().UnixNano())
+	_, err = base.Exec(`CREATE SCHEMA ` + schema)
+	require.NoError(t, err)
+	db, err := sql.Open("postgres", intentAllowTestDSN(dsn, schema))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = db.Close()
+		_, _ = base.Exec(`DROP SCHEMA ` + schema + ` CASCADE`)
+		_ = base.Close()
+	})
 	ctx := context.Background()
+	var current string
+	require.NoError(t, db.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&current))
+	require.Equal(t, schema, current, "every pooled connection must use the test schema")
 	migration, err := os.ReadFile("../../migrations/262_intent_route_allow_prefixes.sql")
-	require.NoError(t, err)
-	_, err = db.ExecContext(ctx, `DROP TABLE IF EXISTS intent_route_allow_prefixes`)
 	require.NoError(t, err)
 	_, err = db.ExecContext(ctx, string(migration))
 	require.NoError(t, err)
 	_, err = db.ExecContext(ctx, string(migration))
 	require.NoError(t, err, "idempotent")
-	t.Cleanup(func() {
-		_, _ = db.ExecContext(context.Background(), `DROP TABLE IF EXISTS intent_route_allow_prefixes`)
-	})
 
 	store := &pgIntentAllowPrefixStore{db: db, tx: sqlIntentAllowTx(db)}
 	const limit = 200
