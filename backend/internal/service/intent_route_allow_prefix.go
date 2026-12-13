@@ -149,10 +149,15 @@ func (s *intentAllowSnapshot) match(text string) (int64, bool) {
 // doubt gets none and goes through keywords and Jev as before:
 //   - more than one message list in the body ("messages" next to "input"):
 //     which one is forwarded depends on the endpoint;
-//   - a last turn that is not the user's (a tool result, an assistant message),
-//     or that has no text (images only) - it must not inherit an earlier turn;
-//   - a user turn right before it: converters merge consecutive user turns,
-//     and the text would end up in the middle of the merged message;
+//   - a last item that is not plainly a user message (a tool result, an
+//     assistant message, a Responses item of another type, a missing role
+//     outside Gemini), or that has no text (images only) - it must not inherit
+//     an earlier turn, and a converter may drop it;
+//   - anything but an assistant message with text between it and an earlier
+//     user message: converters lift system and developer items out and merge
+//     the user turns left next to each other, so the text would end up in the
+//     middle of the merged message. Only system and developer items may sit
+//     between the last user message and that assistant message (or the start);
 //   - text blocks that are not the list's own kind ("text" in messages,
 //     "input_text" in input, untyped parts in contents): a converter on the
 //     way upstream may drop the others.
@@ -171,13 +176,38 @@ func intentAllowText(view intentRequestView) string {
 		return ""
 	}
 	last := turns[n-1]
-	if !isIntentUserRole(last.Get("role").String()) || !intentAllowNativeBlocks(last, source) {
+	if !intentAllowUserMessage(last, source) || !intentAllowNativeBlocks(last, source) {
 		return ""
 	}
-	if n > 1 && isIntentUserRole(turns[n-2].Get("role").String()) {
+	for i := n - 2; i >= 0; i-- {
+		role := turns[i].Get("role").String()
+		if role == "system" || role == "developer" {
+			continue
+		}
+		if (role == "assistant" || role == "model") && intentAllowMessageItem(turns[i]) && view.turnText(turns, i) != "" {
+			break
+		}
 		return ""
 	}
 	return stripIntentInjectedText(view.turnText(turns, n-1))
+}
+
+// intentAllowMessageItem reports whether an item of a message list is a
+// message: Responses input also carries reasoning, function_call and other
+// typed items, which converters handle differently or drop.
+func intentAllowMessageItem(turn gjson.Result) bool {
+	itemType := turn.Get("type").String()
+	return itemType == "" || itemType == "message"
+}
+
+// intentAllowUserMessage reports whether the item is plainly a user message.
+// Only Gemini ("contents") lets the role be left out.
+func intentAllowUserMessage(turn gjson.Result, source string) bool {
+	if !intentAllowMessageItem(turn) {
+		return false
+	}
+	role := turn.Get("role").String()
+	return role == "user" || (role == "" && source == "contents")
 }
 
 // intentAllowSource names the one field the request's messages come from, or

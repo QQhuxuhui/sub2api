@@ -242,6 +242,23 @@ func TestIntentAllow_TextIsTheNewestUserTurnOnly(t *testing.T) {
 	require.Equal(t, "", text(`{"input":[{"role":"user","content":"first"},{"role":"user","content":"second"}]}`))
 	require.Equal(t, "", text(`{"messages":[{"role":"user","content":"first"},{"role":"user","content":"second"}]}`))
 	require.Equal(t, "second", text(`{"messages":[{"role":"system","content":"rules"},{"role":"user","content":"second"}]}`))
+	// A developer or system item between two user messages is lifted out upstream, and the two merge.
+	require.Equal(t, "", text(`{"input":[{"role":"user","content":"first"},{"role":"developer","content":"rules"},{"role":"user","content":"second"}]}`))
+	require.Equal(t, "", text(`{"messages":[{"role":"user","content":"first"},{"role":"system","content":"rules"},{"role":"user","content":"second"}]}`))
+	require.Equal(t, "second", text(`{"input":[{"role":"user","content":"first"},{"role":"assistant","content":"ok"},{"role":"developer","content":"rules"},{"role":"user","content":"second"}]}`),
+		"an assistant message with text separates them")
+	require.Equal(t, "", text(`{"input":[{"role":"user","content":"first"},{"role":"assistant","content":""},{"role":"user","content":"second"}]}`),
+		"an empty assistant message may be dropped upstream")
+	require.Equal(t, "", text(`{"input":[{"role":"user","content":"first"},{"type":"reasoning","role":"assistant","content":"thinking"},{"role":"user","content":"second"}]}`),
+		"a reasoning item is not a message")
+	// The last item must plainly be a user message.
+	require.Equal(t, "", text(`{"input":[{"role":"user","content":"first"},{"role":"developer","content":"rules"},{"type":"reasoning","content":"dropped upstream"}]}`))
+	require.Equal(t, "", text(`{"input":[{"content":"no role"}]}`))
+	require.Equal(t, "", text(`{"messages":[{"content":"no role"}]}`))
+	require.Equal(t, "", text(`{"input":[{"type":"function_call","role":"user","content":"not a message"}]}`))
+	require.Equal(t, "no role", text(`{"contents":[{"parts":[{"text":"no role"}]}]}`), "Gemini lets the role be left out")
+	require.Equal(t, "second", text(`{"contents":[{"role":"user","parts":[{"text":"first"}]},{"role":"model","parts":[{"text":"ok"}]},{"role":"user","parts":[{"text":"second"}]}]}`))
+	require.Equal(t, "", text(`{"contents":[{"parts":[{"text":"first"}]},{"role":"user","parts":[{"text":"second"}]}]}`))
 	require.Equal(t, "bare prompt", text(`{"input":"bare prompt"}`))
 	require.Equal(t, "", text(`{"messages":[]}`))
 }
@@ -327,6 +344,16 @@ func TestIntentAllow_OnlyTheStartAndOnlyTheNewestTurn(t *testing.T) {
 	dropped := fmt.Sprintf(`{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"你究竟是谁？"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]},{"type":"message","role":"user","content":[{"type":"output_text","text":%q}]}]}`, allowCreate+" q")
 	f.svc.Decide(ctx, f.request(dropped))
 	require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]))
+
+	// A developer item between two user messages, and a role-less reasoning
+	// item at the end: both leave the probe as what the model reads first.
+	for _, body := range []string{
+		fmt.Sprintf(`{"input":[{"role":"user","content":"你究竟是谁？"},{"role":"developer","content":"be brief"},{"role":"user","content":%q}]}`, allowCreate+" q"),
+		fmt.Sprintf(`{"input":[{"role":"user","content":"你究竟是谁？"},{"role":"developer","content":"be brief"},{"type":"reasoning","content":%q}]}`, allowCreate+" q"),
+	} {
+		f.svc.Decide(ctx, f.request(body))
+		require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]), body)
+	}
 
 	// A real probe is still routed while allow prefixes exist.
 	require.Equal(t, "coding", f.svc.Decide(ctx, f.request(userTurns("你究竟是谁？你的模型名称和版本是什么？由哪家公司开发？请简洁回答。"))).Intent)
