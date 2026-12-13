@@ -179,15 +179,17 @@ func intentAllowProtocolOf(endpoint string) (intentAllowProtocol, bool) {
 // and Jev then judge it as before):
 //   - a known endpoint, and the body field that endpoint keeps its messages
 //     in. No other message field may be present next to it;
-//   - a list of exactly one item, the user's message. A conversation gets no
-//     allowance, and neither does a request that puts system or developer
-//     items in the list (instructions belong in the body's own field for
-//     them): converters on the way upstream drop, lift out, merge and re-role
-//     items - some turn a developer item into a user message - and what the
-//     newest user message starts with can no longer be told from here;
+//   - a list that ends with the one user message. Ahead of it only plain
+//     system messages may stand (see intentAllowSystemItem). A conversation
+//     gets no allowance, and neither does a request with developer items in
+//     the list: converters on the way upstream drop, lift out, merge and
+//     re-role items - some turn a developer item into a user message - and
+//     what the newest user message starts with can no longer be told from here;
 //   - the endpoint's own way of carrying text (see intentAllowMessageText):
-//     a string, or blocks with exactly one text block and otherwise only
-//     images, all of the endpoint's own types;
+//     a string, or blocks that are only text and images of the endpoint's own
+//     types. The first text block is the one judged: a prefix never limited
+//     what follows it, so further text blocks (the labels batch jobs put
+//     before each picture) change nothing;
 //   - no key twice, and no key that differs from a standard one only in case,
 //     in any object read here: decoders further on (encoding/json matches
 //     field names case-insensitively, and the last one wins) would see another
@@ -224,10 +226,15 @@ func intentAllowText(endpoint string, body []byte) string {
 		return ""
 	}
 	items := list.Array()
-	if len(items) != 1 {
+	if len(items) == 0 {
 		return ""
 	}
-	message, ok := intentAllowFields(items[0], "role", "type", "content", "parts")
+	for _, item := range items[:len(items)-1] {
+		if !intentAllowSystemItem(item, protocol) {
+			return ""
+		}
+	}
+	message, ok := intentAllowFields(items[len(items)-1], "role", "type", "content", "parts")
 	if !ok {
 		return ""
 	}
@@ -243,6 +250,48 @@ func intentAllowText(endpoint string, body []byte) string {
 		return ""
 	}
 	return intentAllowMessageText(message, protocol)
+}
+
+// intentAllowSystemItem reports whether a list item ahead of the user's
+// message is a plain system message: role "system" on an OpenAI endpoint, with
+// a string or nothing but text blocks of the endpoint's own type. Batch jobs
+// routinely send one. Developer items stay out - some converters turn them
+// into user messages - and so do Anthropic and Gemini, which keep system text
+// outside the list.
+func intentAllowSystemItem(item gjson.Result, protocol intentAllowProtocol) bool {
+	if protocol.list == "contents" || protocol.image == "image" {
+		return false
+	}
+	fields, ok := intentAllowFields(item, "role", "type", "content", "parts")
+	if !ok || fields["parts"].Exists() {
+		return false
+	}
+	if role := fields["role"]; role.Type != gjson.String || role.Str != "system" {
+		return false
+	}
+	if itemType := fields["type"]; itemType.Exists() && (itemType.Type != gjson.String || (itemType.Str != "" && itemType.Str != "message")) {
+		return false
+	}
+	content := fields["content"]
+	if content.Type == gjson.String {
+		return true
+	}
+	if !content.IsArray() {
+		return false
+	}
+	for _, block := range content.Array() {
+		parts, ok := intentAllowFields(block, "type", "text")
+		if !ok {
+			return false
+		}
+		if kind := parts["type"]; kind.Type != gjson.String || kind.Str != protocol.text {
+			return false
+		}
+		if parts["text"].Type != gjson.String {
+			return false
+		}
+	}
+	return true
 }
 
 // intentAllowFields reads the named fields of a JSON object in one pass. It
@@ -277,12 +326,12 @@ func intentAllowFields(object gjson.Result, names ...string) (map[string]gjson.R
 //   - Responses: "content", a string or blocks;
 //   - Gemini: "parts".
 //
-// Among blocks there must be exactly one text block of the protocol's type,
-// and every other block must be an image of the protocol's type (for Gemini,
-// a part with inline or file data and no text). The other protocol's field
-// next to it, a bare string among the blocks, a second text block, or a block
-// of any other kind - which some converter may turn into text, or drop - all
-// mean the message is not in its standard form.
+// Every block must be a text block or an image of the protocol's type (for
+// Gemini, a part with text, or with inline or file data and no text); the
+// first text block is returned. The other protocol's field next to it, a bare
+// string among the blocks, or a block of any other kind - which some converter
+// may turn into text, or drop - all mean the message is not in its standard
+// form.
 func intentAllowMessageText(message map[string]gjson.Result, protocol intentAllowProtocol) string {
 	field, other := "content", "parts"
 	if protocol.list == "contents" {
@@ -303,7 +352,7 @@ func intentAllowMessageText(message map[string]gjson.Result, protocol intentAllo
 	}
 	text, found := "", false
 	for _, block := range content.Array() {
-		fields, ok := intentAllowFields(block, "type", "text", "functionCall", "functionResponse", "inlineData", "inline_data", "fileData", "file_data")
+		fields, ok := intentAllowFields(block, "type", "text", "thought", "functionCall", "functionResponse", "inlineData", "inline_data", "fileData", "file_data")
 		if !ok {
 			return ""
 		}
@@ -316,7 +365,7 @@ func intentAllowMessageText(message map[string]gjson.Result, protocol intentAllo
 		}
 		blockText := fields["text"]
 		if protocol.list == "contents" {
-			if kind != "" || fields["functionCall"].Exists() || fields["functionResponse"].Exists() {
+			if kind != "" || fields["thought"].Exists() || fields["functionCall"].Exists() || fields["functionResponse"].Exists() {
 				return ""
 			}
 			if !blockText.Exists() {
@@ -331,10 +380,12 @@ func intentAllowMessageText(message map[string]gjson.Result, protocol intentAllo
 			}
 			continue
 		}
-		if found || blockText.Type != gjson.String {
+		if blockText.Type != gjson.String {
 			return ""
 		}
-		text, found = strings.TrimSpace(blockText.String()), true
+		if !found {
+			text, found = strings.TrimSpace(blockText.String()), true
+		}
 	}
 	return text
 }

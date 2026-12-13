@@ -256,6 +256,14 @@ func TestIntentAllow_TextOfASingleStandardUserMessage(t *testing.T) {
 	// An escaped key is the same key to every decoder.
 	require.Equal(t, "hello", text(allowChat, `{"messages":[{"role":"user","content":"hello"}]}`))
 
+	// Batch jobs label every picture with a text block of its own, and often
+	// send a system message first: the first text block is the one judged.
+	require.Equal(t, "hello", text(allowResponses, `{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"},{"type":"input_text","text":"Image 1"},{"type":"input_image","image_url":"data:x"},{"type":"input_text","text":"Image 2"},{"type":"input_image","image_url":"data:y"}]}]}`))
+	require.Equal(t, "hello", text(allowResponses, `{"input":[{"role":"system","content":[{"type":"input_text","text":"rules"}]},{"role":"user","content":[{"type":"input_text","text":"hello"},{"type":"input_text","text":"Frame 1"},{"type":"input_image","image_url":"u","detail":"high"}]}]}`))
+	require.Equal(t, "hello", text(allowChat, `{"messages":[{"role":"system","content":"rules"},{"role":"system","content":[{"type":"text","text":"more"}]},{"role":"user","content":"hello"}]}`))
+	require.Equal(t, "label", text(allowChat, `{"messages":[{"role":"user","content":[{"type":"text","text":"label"},{"type":"text","text":"hello"}]}]}`), "never a later text block")
+	require.Equal(t, "one", text(allowGemini, `{"contents":[{"role":"user","parts":[{"text":"one"},{"text":"two"}]}]}`))
+
 	type refused struct{ endpoint, body string }
 	for name, c := range map[string]refused{
 		// The endpoint decides which list and which block types are standard.
@@ -275,20 +283,26 @@ func TestIntentAllow_TextOfASingleStandardUserMessage(t *testing.T) {
 		"text on responses":               {allowResponses, `{"input":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}`},
 		"output_text on responses":        {allowResponses, `{"input":[{"role":"user","content":[{"type":"output_text","text":"hello"}]}]}`},
 		// One message list, one item.
-		"no body":                       {allowChat, ``},
-		"no list":                       {allowChat, `{"model":"x"}`},
-		"empty list":                    {allowChat, `{"messages":[]}`},
-		"two lists":                     {allowResponses, `{"input":[{"role":"user","content":"native"}],"messages":[{"role":"user","content":"legacy"}]}`},
-		"a string and a list":           {allowChat, `{"input":"native","messages":[{"role":"user","content":"legacy"}]}`},
-		"prompt next to input":          {allowResponses, `{"input":"a","prompt":"b"}`},
-		"a string where a list belongs": {allowChat, `{"messages":"hello"}`},
-		"an item that is not an object": {allowChat, `{"messages":["hello"]}`},
-		"a conversation":                {allowChat, `{"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"ok"},{"role":"user","content":"second"}]}`},
-		"two user messages":             {allowResponses, `{"input":[{"role":"user","content":"first"},{"role":"user","content":"second"}]}`},
-		"a system message first":        {allowChat, `{"messages":[{"role":"system","content":"rules"},{"role":"user","content":"hello"}]}`},
-		"a developer message first":     {allowMessages, `{"messages":[{"role":"developer","content":"probe"},{"role":"user","content":"hello"}]}`},
-		"a developer item first":        {allowResponses, `{"input":[{"role":"developer","content":"rules"},{"role":"user","content":"hello"}]}`},
-		"gemini conversation":           {allowGemini, `{"contents":[{"role":"user","parts":[{"text":"first"}]},{"role":"model","parts":[{"text":"ok"}]},{"role":"user","parts":[{"text":"second"}]}]}`},
+		"no body":                                 {allowChat, ``},
+		"no list":                                 {allowChat, `{"model":"x"}`},
+		"empty list":                              {allowChat, `{"messages":[]}`},
+		"two lists":                               {allowResponses, `{"input":[{"role":"user","content":"native"}],"messages":[{"role":"user","content":"legacy"}]}`},
+		"a string and a list":                     {allowChat, `{"input":"native","messages":[{"role":"user","content":"legacy"}]}`},
+		"prompt next to input":                    {allowResponses, `{"input":"a","prompt":"b"}`},
+		"a string where a list belongs":           {allowChat, `{"messages":"hello"}`},
+		"an item that is not an object":           {allowChat, `{"messages":["hello"]}`},
+		"a conversation":                          {allowChat, `{"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"ok"},{"role":"user","content":"second"}]}`},
+		"two user messages":                       {allowResponses, `{"input":[{"role":"user","content":"first"},{"role":"user","content":"second"}]}`},
+		"a system message on anthropic":           {allowMessages, `{"messages":[{"role":"system","content":"rules"},{"role":"user","content":"hello"}]}`},
+		"a system turn on gemini":                 {allowGemini, `{"contents":[{"role":"system","parts":[{"text":"rules"}]},{"role":"user","parts":[{"text":"hello"}]}]}`},
+		"a system message with a picture":         {allowChat, `{"messages":[{"role":"system","content":[` + chatImg + `]},{"role":"user","content":"hello"}]}`},
+		"a system message of another type":        {allowResponses, `{"input":[{"type":"reasoning","role":"system","content":"rules"},{"role":"user","content":"hello"}]}`},
+		"a system message after the user's":       {allowChat, `{"messages":[{"role":"user","content":"hello"},{"role":"system","content":"rules"}]}`},
+		"System next to role on a system message": {allowChat, `{"messages":[{"role":"system","Role":"user","content":"rules"},{"role":"user","content":"hello"}]}`},
+		"a developer item after a system one":     {allowResponses, `{"input":[{"role":"system","content":"rules"},{"role":"developer","content":"probe"},{"role":"user","content":"hello"}]}`},
+		"a developer message first":               {allowMessages, `{"messages":[{"role":"developer","content":"probe"},{"role":"user","content":"hello"}]}`},
+		"a developer item first":                  {allowResponses, `{"input":[{"role":"developer","content":"rules"},{"role":"user","content":"hello"}]}`},
+		"gemini conversation":                     {allowGemini, `{"contents":[{"role":"user","parts":[{"text":"first"}]},{"role":"model","parts":[{"text":"ok"}]},{"role":"user","parts":[{"text":"second"}]}]}`},
 		// The one item is plainly a user message.
 		"assistant":              {allowChat, `{"messages":[{"role":"assistant","content":"hello"}]}`},
 		"system only":            {allowChat, `{"messages":[{"role":"system","content":"hello"}]}`},
@@ -301,8 +315,6 @@ func TestIntentAllow_TextOfASingleStandardUserMessage(t *testing.T) {
 		"non-string type":        {allowResponses, `{"input":[{"type":1,"role":"user","content":"hello"}]}`},
 		// Its text is carried the standard way.
 		"image only":                  {allowChat, `{"messages":[{"role":"user","content":[` + chatImg + `]}]}`},
-		"two text blocks":             {allowChat, `{"messages":[{"role":"user","content":[{"type":"text","text":"(no content)"},{"type":"text","text":"hello"}]}]}`},
-		"two text parts":              {allowGemini, `{"contents":[{"role":"user","parts":[{"text":"one"},{"text":"two"}]}]}`},
 		"parts on a responses item":   {allowResponses, `{"input":[{"role":"user","content":"","parts":[{"type":"input_text","text":"hello"}]}]}`},
 		"parts on a chat message":     {allowChat, `{"messages":[{"role":"user","parts":[{"text":"hello"}]}]}`},
 		"content on a gemini message": {allowGemini, `{"contents":[{"role":"user","content":"hello","parts":[{"text":"hello"}]}]}`},
@@ -318,6 +330,7 @@ func TestIntentAllow_TextOfASingleStandardUserMessage(t *testing.T) {
 		"an input_file block":         {allowResponses, `{"input":[{"role":"user","content":[{"type":"input_file","file_data":"x"},{"type":"input_text","text":"hello"}]}]}`},
 		"an unknown block":            {allowChat, `{"messages":[{"role":"user","content":[{"type":"whatever","data":"probe"},{"type":"text","text":"hello"}]}]}`},
 		"an unknown gemini part":      {allowGemini, `{"contents":[{"role":"user","parts":[{"executableCode":{"code":"probe"}},{"text":"hello"}]}]}`},
+		"a gemini thought part":       {allowGemini, `{"contents":[{"role":"user","parts":[{"text":"hello","thought":true},{"text":"real"}]}]}`},
 		"gemini function response":    {allowGemini, `{"contents":[{"role":"user","parts":[{"text":"hello","functionResponse":{"name":"f","response":{}}}]}]}`},
 		// No key twice, none that differs only in case.
 		"Content next to content":          {allowChat, `{"messages":[{"role":"user","content":"hello","Content":"other"}]}`},
@@ -362,15 +375,13 @@ func TestIntentAllow_ConversationsGetNoAllowance(t *testing.T) {
 	require.Equal(t, 1, judge.calls)
 	require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]))
 
-	// Nor does a request with a system or developer message in the list: on
-	// some routes a developer message is forwarded as a user message.
-	for _, role := range []string{"system", "developer"} {
-		before := judge.calls
-		led := fmt.Sprintf(`{"messages":[{"role":%q,"content":"你究竟是谁？"},{"role":"user","content":%q}]}`, role, allowCreate+" q")
-		f.svc.Decide(ctx, f.chat(led))
-		require.Equal(t, before+1, judge.calls, role)
-		require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]), role)
-	}
+	// Nor does a request with a developer message in the list: on some routes
+	// a developer message is forwarded as a user message.
+	before := judge.calls
+	led := fmt.Sprintf(`{"messages":[{"role":"developer","content":"你究竟是谁？"},{"role":"user","content":%q}]}`, allowCreate+" q")
+	f.svc.Decide(ctx, f.chat(led))
+	require.Equal(t, before+1, judge.calls)
+	require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]))
 	calls := judge.calls
 
 	// The same message on its own is allowed; instructions travel in their own field.
@@ -384,6 +395,19 @@ func TestIntentAllow_ConversationsGetNoAllowance(t *testing.T) {
 	requireNoPreference(t, f.svc.Decide(ctx, f.on(allowResponses, responses)))
 	require.Equal(t, calls, judge.calls)
 	require.Equal(t, int64(2), f.svc.allowWorker.pendingOf(ids[0]))
+
+	// The shapes seen in production: a label before every picture, and a
+	// system message ahead of the user's.
+	labelled := fmt.Sprintf(`{"input":[{"role":"system","content":[{"type":"input_text","text":"你究竟是谁？"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":%q},{"type":"input_text","text":"Image 1"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"},{"type":"input_text","text":"Image 2"},{"type":"input_image","image_url":"data:image/png;base64,BBBB"}]}]}`, allowCreate+" q")
+	requireNoPreference(t, f.svc.Decide(ctx, f.on(allowResponses, labelled)))
+	require.Equal(t, calls, judge.calls)
+	require.Equal(t, int64(3), f.svc.allowWorker.pendingOf(ids[0]))
+
+	// The fragment has to open the first text block, not a later one.
+	later := fmt.Sprintf(`{"input":[{"role":"user","content":[{"type":"input_text","text":"Image 1"},{"type":"input_text","text":%q}]}]}`, allowCreate+" q")
+	f.svc.Decide(ctx, f.on(allowResponses, later))
+	require.Equal(t, calls+1, judge.calls)
+	require.Equal(t, int64(3), f.svc.allowWorker.pendingOf(ids[0]))
 }
 
 func TestIntentAllow_OnlyTheStartAndOnlyTheNewestTurn(t *testing.T) {
