@@ -141,120 +141,134 @@ func (s *intentAllowSnapshot) match(text string) (int64, bool) {
 	return 0, false
 }
 
-// intentAllowText is the text an allowance may be judged on: the request's
-// last turn, when the user wrote it, injected blocks removed.
+// intentAllowText is the text an allowance may be judged on, or "" when the
+// request gets none.
 //
 // A request is only ever allowed on text the model is certain to receive as
-// the start of the newest user message, so every shape that leaves room for
-// doubt gets none and goes through keywords and Jev as before:
-//   - more than one message list in the body ("messages" next to "input"):
-//     which one is forwarded depends on the endpoint;
-//   - a last item that is not plainly a user message (a tool result, an
-//     assistant message, a Responses item of another type, a missing role
-//     outside Gemini), or that has no text (images only) - it must not inherit
-//     an earlier turn, and a converter may drop it;
-//   - anything but an assistant message with text between it and an earlier
-//     user message: converters lift system and developer items out and merge
-//     the user turns left next to each other, so the text would end up in the
-//     middle of the merged message. Only system and developer items may sit
-//     between the last user message and that assistant message (or the start);
-//   - text blocks that are not the list's own kind ("text" in messages,
-//     "input_text" in input, untyped parts in contents): a converter on the
-//     way upstream may drop the others.
+// the start of its one user message. The readers the keywords and Jev use are
+// deliberately generous about where text may be; this one is the opposite. It
+// accepts a single shape per kind of request and nothing else:
+//   - exactly one message list in the body ("messages", "input", "contents"
+//     or "prompt"): with two, which one is forwarded depends on the endpoint;
+//   - a single-turn request: one user message, the last item, with nothing but
+//     system and developer items before it. A conversation gets no allowance:
+//     converters on the way upstream drop, lift out and merge items, and what
+//     the newest user message starts with can no longer be told from here;
+//   - the list's own way of carrying text, read from its own field only
+//     (see intentAllowMessageText).
 func intentAllowText(view intentRequestView) string {
-	source, ok := intentAllowSource(view.body)
+	source, list, ok := intentAllowSource(view.body)
 	if !ok {
 		return ""
 	}
-	turns := view.turns()
-	n := len(turns)
-	if n == 0 {
-		// No turns at all: only the bare string input/prompt is left.
-		for _, text := range view.recentUserTexts(1) {
-			return text
+	if list.Type == gjson.String {
+		// The bare string form of input / prompt.
+		if source == "input" || source == "prompt" {
+			return stripIntentInjectedText(strings.TrimSpace(list.String()))
 		}
 		return ""
 	}
-	last := turns[n-1]
-	if !intentAllowUserMessage(last, source) || !intentAllowNativeBlocks(last, source) {
+	if !list.IsArray() || source == "prompt" {
 		return ""
 	}
-	for i := n - 2; i >= 0; i-- {
-		role := turns[i].Get("role").String()
-		if role == "system" || role == "developer" {
-			continue
-		}
-		if (role == "assistant" || role == "model") && intentAllowMessageItem(turns[i]) && view.turnText(turns, i) != "" {
-			break
-		}
+	items := list.Array()
+	if len(items) == 0 {
 		return ""
 	}
-	return stripIntentInjectedText(view.turnText(turns, n-1))
-}
-
-// intentAllowMessageItem reports whether an item of a message list is a
-// message: Responses input also carries reasoning, function_call and other
-// typed items, which converters handle differently or drop.
-func intentAllowMessageItem(turn gjson.Result) bool {
-	itemType := turn.Get("type").String()
-	return itemType == "" || itemType == "message"
-}
-
-// intentAllowUserMessage reports whether the item is plainly a user message.
-// Only Gemini ("contents") lets the role be left out.
-func intentAllowUserMessage(turn gjson.Result, source string) bool {
-	if !intentAllowMessageItem(turn) {
-		return false
+	for _, item := range items[:len(items)-1] {
+		if role := item.Get("role").String(); role != "system" && role != "developer" {
+			return ""
+		}
 	}
-	role := turn.Get("role").String()
-	return role == "user" || (role == "" && source == "contents")
+	last := items[len(items)-1]
+	if itemType := last.Get("type").String(); itemType != "" && itemType != "message" {
+		return ""
+	}
+	// Only Gemini lets the role be left out.
+	if role := last.Get("role").String(); role != "user" && !(role == "" && source == "contents") {
+		return ""
+	}
+	return stripIntentInjectedText(intentAllowMessageText(last, source))
 }
 
-// intentAllowSource names the one field the request's messages come from, or
-// reports false when more than one of them is present and not null.
-func intentAllowSource(body []byte) (string, bool) {
-	source, present := "", 0
+// intentAllowSource returns the one field the request's messages come from
+// and its value, or false when none or more than one is present and not null.
+func intentAllowSource(body []byte) (string, gjson.Result, bool) {
+	var source string
+	var value gjson.Result
+	present := 0
 	for _, path := range []string{"messages", "contents", "input", "prompt"} {
 		if !jsonBodyMayHaveKey(body, path) {
 			continue
 		}
 		if r := gjson.GetBytes(body, path); r.Exists() && r.Type != gjson.Null {
-			source = path
+			source, value = path, r
 			present++
 		}
 	}
-	return source, present <= 1
+	return source, value, present == 1
 }
 
-// intentAllowNativeBlocks reports whether every text-bearing block of the turn
-// is of the kind its message list uses natively. A plain string content has
-// no blocks and passes.
-func intentAllowNativeBlocks(turn gjson.Result, source string) bool {
-	native := "text"
+// intentAllowMessageText reads a user message's text the one way its list
+// carries it, and returns "" for anything else:
+//   - messages: "content", a string or blocks whose text is in "text" blocks;
+//   - input:    "content", a string or blocks whose text is in "input_text" blocks;
+//   - contents: "parts", untyped parts with a "text".
+//
+// The other list's field next to it, a bare string among the blocks, a text
+// block of another kind, or a Gemini part that is a function call or response
+// all mean the message is not in its standard form.
+func intentAllowMessageText(message gjson.Result, source string) string {
+	field, other, native := "content", "parts", "text"
 	switch source {
 	case "input":
 		native = "input_text"
 	case "contents":
-		native = ""
+		field, other, native = "parts", "content", ""
 	}
-	for _, key := range []string{"content", "parts"} {
-		blocks := turn.Get(key)
-		if blocks.IsObject() {
-			blocks = blocks.Get("parts")
+	if message.Get(other).Exists() {
+		return ""
+	}
+	content := message.Get(field)
+	if content.Type == gjson.String {
+		if source == "contents" {
+			return ""
 		}
-		if !blocks.IsArray() {
-			continue
+		return strings.TrimSpace(content.String())
+	}
+	if !content.IsArray() {
+		return ""
+	}
+	var b strings.Builder
+	for _, block := range content.Array() {
+		if !block.IsObject() {
+			return ""
 		}
-		for _, block := range blocks.Array() {
-			if block.Type == gjson.String {
-				return false
+		kind := block.Get("type").String()
+		if kind != native {
+			if isIntentTextBlockType(kind) {
+				return "" // a text block of a kind this list does not use
 			}
-			if kind := block.Get("type").String(); isIntentTextBlockType(kind) && kind != native {
-				return false
+			continue // an image, a file: not text
+		}
+		if source == "contents" && (block.Get("functionCall").Exists() || block.Get("functionResponse").Exists()) {
+			return ""
+		}
+		text := block.Get("text")
+		if !text.Exists() {
+			continue // a Gemini part without text: inline data
+		}
+		if text.Type != gjson.String {
+			return ""
+		}
+		if trimmed := strings.TrimSpace(text.String()); trimmed != "" {
+			if b.Len() > 0 {
+				_ = b.WriteByte('\n')
 			}
+			_, _ = b.WriteString(trimmed)
 		}
 	}
-	return true
+	return b.String()
 }
 
 // ---- storage ----

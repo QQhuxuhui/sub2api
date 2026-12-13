@@ -13,7 +13,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/Wei-Shaw/sub2api/internal/domain"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
@@ -213,54 +212,64 @@ func TestIntentAllow_SnapshotMatch(t *testing.T) {
 	require.False(t, ok)
 }
 
-func TestIntentAllow_TextIsTheNewestUserTurnOnly(t *testing.T) {
+// The text an allowance is judged on: one shape per kind of request.
+func TestIntentAllow_TextOfASingleStandardUserMessage(t *testing.T) {
 	text := func(body string) string { return intentAllowText(newIntentRequestView([]byte(body))) }
-	require.Equal(t, "second", text(`{"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"ok"},{"role":"user","content":"second"}]}`))
-	require.Equal(t, "", text(`{"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"ok"},{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}`),
-		"an image-only turn does not fall back to the turn before it")
-	require.Equal(t, "", text(`{"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"exec","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"ok"}]}`),
-		"a tool result is not the user speaking")
-	require.Equal(t, "", text(`{"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"partial"}]}`))
-	require.Equal(t, "", text(`{"input":[{"role":"user","content":"first"},{"type":"function_call","call_id":"c1","name":"exec","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"ok"}]}`),
-		"a Responses tool output has no user text")
-	// Two message lists: which one is forwarded depends on the endpoint, so neither is trusted.
-	require.Equal(t, "", text(`{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"native"}]}],"messages":[{"role":"user","content":"legacy"}]}`))
-	require.Equal(t, "", text(`{"input":"native","messages":[{"role":"user","content":"legacy"}]}`))
-	require.Equal(t, "legacy", text(`{"input":null,"messages":[{"role":"user","content":"legacy"}]}`), "a null field is not a second list")
-	require.Equal(t, "native", text(`{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"native"}]}]}`))
-	// Text blocks of two kinds in one turn: a converter may keep only one of them.
-	require.Equal(t, "", text(`{"messages":[{"role":"user","content":[{"type":"input_text","text":"kept by nobody"},{"type":"text","text":"forwarded"}]}]}`))
-	require.Equal(t, "", text(`{"messages":[{"role":"user","content":["bare",{"type":"text","text":"forwarded"}]}]}`))
-	require.Equal(t, "one\ntwo", text(`{"messages":[{"role":"user","content":[{"type":"text","text":"one"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},{"type":"text","text":"two"}]}]}`),
-		"one kind of text block, images in between: fine")
-	require.Equal(t, "one\ntwo", text(`{"contents":[{"role":"user","parts":[{"text":"one"},{"inlineData":{"mimeType":"image/png","data":"AAAA"}},{"text":"two"}]}]}`))
-	// One kind of text block, but not the list's own: a converter may drop the whole turn.
-	require.Equal(t, "", text(`{"input":[{"type":"message","role":"user","content":[{"type":"output_text","text":"dropped upstream"}]}]}`))
-	require.Equal(t, "", text(`{"messages":[{"role":"user","content":[{"type":"input_text","text":"dropped upstream"}]}]}`))
-	require.Equal(t, "", text(`{"contents":[{"role":"user","parts":[{"type":"text","text":"not a gemini part"}]}]}`))
-	// A user turn right before the last one: converters merge the two.
-	require.Equal(t, "", text(`{"input":[{"role":"user","content":"first"},{"role":"user","content":"second"}]}`))
-	require.Equal(t, "", text(`{"messages":[{"role":"user","content":"first"},{"role":"user","content":"second"}]}`))
-	require.Equal(t, "second", text(`{"messages":[{"role":"system","content":"rules"},{"role":"user","content":"second"}]}`))
-	// A developer or system item between two user messages is lifted out upstream, and the two merge.
-	require.Equal(t, "", text(`{"input":[{"role":"user","content":"first"},{"role":"developer","content":"rules"},{"role":"user","content":"second"}]}`))
-	require.Equal(t, "", text(`{"messages":[{"role":"user","content":"first"},{"role":"system","content":"rules"},{"role":"user","content":"second"}]}`))
-	require.Equal(t, "second", text(`{"input":[{"role":"user","content":"first"},{"role":"assistant","content":"ok"},{"role":"developer","content":"rules"},{"role":"user","content":"second"}]}`),
-		"an assistant message with text separates them")
-	require.Equal(t, "", text(`{"input":[{"role":"user","content":"first"},{"role":"assistant","content":""},{"role":"user","content":"second"}]}`),
-		"an empty assistant message may be dropped upstream")
-	require.Equal(t, "", text(`{"input":[{"role":"user","content":"first"},{"type":"reasoning","role":"assistant","content":"thinking"},{"role":"user","content":"second"}]}`),
-		"a reasoning item is not a message")
-	// The last item must plainly be a user message.
-	require.Equal(t, "", text(`{"input":[{"role":"user","content":"first"},{"role":"developer","content":"rules"},{"type":"reasoning","content":"dropped upstream"}]}`))
-	require.Equal(t, "", text(`{"input":[{"content":"no role"}]}`))
-	require.Equal(t, "", text(`{"messages":[{"content":"no role"}]}`))
-	require.Equal(t, "", text(`{"input":[{"type":"function_call","role":"user","content":"not a message"}]}`))
-	require.Equal(t, "no role", text(`{"contents":[{"parts":[{"text":"no role"}]}]}`), "Gemini lets the role be left out")
-	require.Equal(t, "second", text(`{"contents":[{"role":"user","parts":[{"text":"first"}]},{"role":"model","parts":[{"text":"ok"}]},{"role":"user","parts":[{"text":"second"}]}]}`))
-	require.Equal(t, "", text(`{"contents":[{"parts":[{"text":"first"}]},{"role":"user","parts":[{"text":"second"}]}]}`))
+	const img = `{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}`
+
+	// Chat Completions / Anthropic messages.
+	require.Equal(t, "hello", text(`{"messages":[{"role":"user","content":" hello "}]}`))
+	require.Equal(t, "hello", text(`{"messages":[{"role":"system","content":"rules"},{"role":"developer","content":"more"},{"role":"user","content":"hello"}]}`))
+	require.Equal(t, "one\ntwo", text(`{"messages":[{"role":"user","content":[{"type":"text","text":"one"},`+img+`,{"type":"text","text":" two "}]}]}`))
+	// Responses.
+	require.Equal(t, "native", text(`{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"native"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}]}`))
+	require.Equal(t, "native", text(`{"input":[{"role":"developer","content":"rules"},{"role":"user","content":"native"}]}`))
 	require.Equal(t, "bare prompt", text(`{"input":"bare prompt"}`))
-	require.Equal(t, "", text(`{"messages":[]}`))
+	require.Equal(t, "bare prompt", text(`{"prompt":" bare prompt "}`))
+	// Gemini.
+	require.Equal(t, "one\ntwo", text(`{"contents":[{"role":"user","parts":[{"text":"one"},{"inlineData":{"mimeType":"image/png","data":"AAAA"}},{"text":"two"}]}]}`))
+	require.Equal(t, "no role", text(`{"contents":[{"parts":[{"text":"no role"}]}]}`), "Gemini lets the role be left out")
+
+	for name, body := range map[string]string{
+		"no body":                         ``,
+		"no list":                         `{"model":"x"}`,
+		"empty list":                      `{"messages":[]}`,
+		"two lists":                       `{"input":[{"role":"user","content":"native"}],"messages":[{"role":"user","content":"legacy"}]}`,
+		"a string and a list":             `{"input":"native","messages":[{"role":"user","content":"legacy"}]}`,
+		"prompt and input":                `{"input":"a","prompt":"b"}`,
+		"a string where a list belongs":   `{"messages":"hello"}`,
+		"a prompt list":                   `{"prompt":["a","b"]}`,
+		"a conversation":                  `{"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"ok"},{"role":"user","content":"second"}]}`,
+		"two user messages":               `{"input":[{"role":"user","content":"first"},{"role":"user","content":"second"}]}`,
+		"developer between user messages": `{"input":[{"role":"user","content":"first"},{"role":"developer","content":"rules"},{"role":"user","content":"second"}]}`,
+		"assistant that may be dropped":   `{"input":[{"role":"user","content":"first"},{"role":"assistant","content":[{"type":"input_text","text":"ok"}]},{"role":"user","content":"second"}]}`,
+		"a role-less item first":          `{"input":[{"content":"first"},{"role":"user","content":"second"}]}`,
+		"image only":                      `{"messages":[{"role":"user","content":[` + img + `]}]}`,
+		"tool result last":                `{"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"exec","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":"ok"}]}`,
+		"assistant last":                  `{"messages":[{"role":"assistant","content":"hello"}]}`,
+		"system only":                     `{"messages":[{"role":"system","content":"hello"}]}`,
+		"no role outside gemini":          `{"messages":[{"content":"hello"}]}`,
+		"no role in responses":            `{"input":[{"content":"hello"}]}`,
+		"a reasoning item":                `{"input":[{"type":"reasoning","role":"user","content":"hello"}]}`,
+		"a function call output":          `{"input":[{"type":"function_call_output","call_id":"c1","output":"hello"}]}`,
+		"parts on a responses message":    `{"input":[{"role":"user","content":"","parts":[{"type":"input_text","text":"hello"}]}]}`,
+		"parts on a chat message":         `{"messages":[{"role":"user","parts":[{"text":"hello"}]}]}`,
+		"content on a gemini message":     `{"contents":[{"role":"user","content":"hello","parts":[{"text":"hello"}]}]}`,
+		"string content on gemini":        `{"contents":[{"role":"user","parts":"hello"}]}`,
+		"input_text in chat":              `{"messages":[{"role":"user","content":[{"type":"input_text","text":"hello"}]}]}`,
+		"text in responses":               `{"input":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}`,
+		"output_text in responses":        `{"input":[{"role":"user","content":[{"type":"output_text","text":"hello"}]}]}`,
+		"mixed kinds":                     `{"messages":[{"role":"user","content":[{"type":"input_text","text":"dropped"},{"type":"text","text":"kept"}]}]}`,
+		"untyped block in chat":           `{"messages":[{"role":"user","content":[{"text":"hello"}]}]}`,
+		"typed part in gemini":            `{"contents":[{"role":"user","parts":[{"type":"text","text":"hello"}]}]}`,
+		"bare string block":               `{"messages":[{"role":"user","content":["hello"]}]}`,
+		"object content":                  `{"messages":[{"role":"user","content":{"text":"hello"}}]}`,
+		"non-string text":                 `{"messages":[{"role":"user","content":[{"type":"text","text":{"value":"hello"}}]}]}`,
+		"gemini function response":        `{"contents":[{"role":"user","parts":[{"text":"hello","functionResponse":{"name":"f","response":{}}}]}]}`,
+		"gemini conversation":             `{"contents":[{"role":"user","parts":[{"text":"first"}]},{"role":"model","parts":[{"text":"ok"}]},{"role":"user","parts":[{"text":"second"}]}]}`,
+	} {
+		require.Equal(t, "", text(body), name)
+	}
 }
 
 // ---- request path ----
@@ -278,12 +287,27 @@ func TestIntentAllow_HitBeatsKeywordsAndJev(t *testing.T) {
 	require.Equal(t, int64(1), f.svc.allowWorker.pendingOf(ids[0]))
 }
 
-func TestIntentAllow_LongConversationsAreAllowedToo(t *testing.T) {
-	f, judge, _ := newJevFixture(t, 0.95, func(j *domain.IntentJevConfig) { j.MaxTurns = 3 })
+// Only single-turn requests are allowed: in a conversation, converters on the
+// way upstream decide what the newest user message really starts with.
+func TestIntentAllow_ConversationsGetNoAllowance(t *testing.T) {
+	f, judge, _ := newJevFixture(t, 0.95, nil)
 	_, ids := allowOn(t, f, allowCreate)
-	requireNoPreference(t, f.svc.Decide(context.Background(), f.request(userTurns("一", "二", allowCreate+" q"))))
-	require.Zero(t, judge.calls)
+	ctx := context.Background()
+	require.Equal(t, "coding", f.svc.Decide(ctx, f.request(userTurns("第一句", allowCreate+" q"))).Intent, "judged by Jev as before")
+	require.Equal(t, 1, judge.calls)
+	require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]))
+
+	// The same message on its own, with a system message in front, is allowed.
+	single := fmt.Sprintf(`{"messages":[{"role":"system","content":"be brief"},{"role":"user","content":%q}]}`, allowCreate+" q")
+	requireNoPreference(t, f.svc.Decide(ctx, f.request(single)))
+	require.Equal(t, 1, judge.calls)
 	require.Equal(t, int64(1), f.svc.allowWorker.pendingOf(ids[0]))
+
+	// And so is the Responses form with images, the shape batch jobs send.
+	responses := fmt.Sprintf(`{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":%q},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}]}`, allowCreate+" q")
+	requireNoPreference(t, f.svc.Decide(ctx, f.request(responses)))
+	require.Equal(t, 1, judge.calls)
+	require.Equal(t, int64(2), f.svc.allowWorker.pendingOf(ids[0]))
 }
 
 func TestIntentAllow_OnlyTheStartAndOnlyTheNewestTurn(t *testing.T) {
