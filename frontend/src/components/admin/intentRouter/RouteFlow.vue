@@ -32,7 +32,7 @@ import type { RuleForm, Tone } from './ruleUtils'
 interface FlowNode { key: string; title: string; state: string; tone: Tone; branches: { text: string; muted?: boolean }[] }
 
 const { t } = useI18n()
-const { form, savedRouter, jevStatus } = useIntentRouter()
+const { form, savedRouter, jevStatus, allowPrefixCount } = useIntentRouter()
 
 function active(rule: RuleForm) {
   return isActiveRule({ enabled: rule.enabled, name: rule.name, account_ids: rule.target === 'accounts' ? rule.account_ids : [], api_key_id: rule.target === 'key' ? rule.api_key_id : 0 })
@@ -61,9 +61,17 @@ const jevNode = computed((): Pick<FlowNode, 'tone' | 'state'> => {
 const classifierOn = computed(() => form.classifier_model.trim() !== '' && savedRouter.value?.classifier_api_key_configured === true &&
   form.rules.some((r) => active(r) && r.description.trim() !== ''))
 
+// Allow prefixes are global and come first: a hit is never routed.
+const allowNode = computed((): FlowNode => {
+  const n = allowPrefixCount.value
+  const state = n === null ? t('intentRouter.flow.loadFailed') : n > 0 ? t('intentRouter.flow.allowCount', { n }) : t('intentRouter.flow.none')
+  return { key: 'allow', title: t('intentRouter.flow.allow'), tone: n === null ? 'amber' : n > 0 ? 'green' : 'gray', state, branches: [{ text: t('intentRouter.flow.allowToOrdinary') }] }
+})
+
 const nodes = computed((): FlowNode[] => {
   const toTarget = t('intentRouter.flow.toTarget')
   const list: FlowNode[] = [
+    allowNode.value,
     {
       key: 'keyword', title: t('intentRouter.flow.keyword'),
       tone: keywordRules.value > 0 ? 'green' : 'gray',

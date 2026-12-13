@@ -334,8 +334,13 @@ type IntentRouterService struct {
 	templateSink  intentTemplateSink                // nil keeps no doubtful verdicts
 	templateFlips *intentTemplateFlips              // nil detects no flips
 	templates     atomic.Pointer[map[string]string] // judged templates: key -> probe|health|normal
-	judge         intentProbeJudge                  // Jev; nil judges nothing
-	jevStats      intentJevStats                    // nil keeps no Jev statistics
+	// Allow prefixes: messages that are never routed (intent_route_allow_prefix.go).
+	allowStore    intentAllowPrefixStore // nil: no allow prefixes
+	allowMu       sync.Mutex             // spans query and publish of a snapshot reload
+	allowPrefixes atomic.Pointer[intentAllowSnapshot]
+	allowWorker   *intentAllowWorker // nil counts no hits
+	judge         intentProbeJudge   // Jev; nil judges nothing
+	jevStats      intentJevStats     // nil keeps no Jev statistics
 	jevMu         sync.Mutex
 	jevHealth     map[int64]*intentJevHealth
 	// roll returns 0-99 for Jev sampling; tests make it deterministic.
@@ -400,7 +405,7 @@ func NewIntentRouterService(entClient *dbent.Client, rdb *redis.Client, cfg *con
 		templateLog.Start()
 		templateSink = templateLog
 	}
-	return &IntentRouterService{
+	svc := &IntentRouterService{
 		entClient:     entClient,
 		store:         store,
 		smoothStore:   smoothStore,
@@ -422,6 +427,12 @@ func NewIntentRouterService(entClient *dbent.Client, rdb *redis.Client, cfg *con
 		now:      time.Now,
 		spawn:    func(work func()) { go work() },
 	}
+	if entClient != nil {
+		svc.allowStore = newEntIntentAllowPrefixStore(entClient)
+		svc.allowWorker = newIntentAllowWorker(svc.allowStore, svc.reloadAllowPrefixes)
+		svc.allowWorker.Start()
+	}
+	return svc
 }
 
 // Enabled reports whether the group has a usable router. It is the only cost
@@ -514,6 +525,10 @@ func (s *IntentRouterService) classify(ctx context.Context, cfg *intentRouterCon
 	// The last intentKeywordUserTurns user messages are searched, newest first,
 	// so a keyword in the newer one wins over the rule order. An older message
 	// is only searched while the newer ones are short follow-ups.
+	// An allow prefix comes before everything else: such a request is not routed.
+	if s.allowPrefixHit(view) {
+		return nil
+	}
 	texts := view.recentUserTexts(intentKeywordUserTurns)
 	for turn, text := range texts {
 		if turn > 0 && utf8.RuneCountInString(texts[turn-1]) >= intentKeywordFollowUpChars {

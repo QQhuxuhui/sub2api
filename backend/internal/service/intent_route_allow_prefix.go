@@ -1,0 +1,643 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	dbent "github.com/Wei-Shaw/sub2api/ent"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
+)
+
+// Allow prefixes are the opposite of every other intent-routing input: a
+// request whose latest user message starts with one is NOT routed, whatever
+// keywords, judged templates or Jev would say. They exist for batch jobs whose
+// messages share a fixed opening instruction but differ after it, which Jev
+// scores as probes and the full-text template judgement can never match.
+//
+// They are global (every group with a router), entered by an admin, and
+// compared after lowercasing and collapsing whitespace only: digits and
+// punctuation must match exactly, so an entry never allows more than it says.
+
+const (
+	intentAllowPrefixMinRunes = 20
+	intentAllowPrefixMaxRunes = 512
+	intentAllowPrefixLimit    = 200
+
+	intentAllowFlushEvery  = 5 * time.Second
+	intentAllowReloadEvery = 15 * time.Second
+	intentAllowOpTimeout   = 5 * time.Second
+
+	intentAllowPrefixLockID = 742319830262
+)
+
+// IntentRouteAllowPrefix is one entry as the admin sees it.
+type IntentRouteAllowPrefix struct {
+	ID               int64     `json:"id"`
+	Prefix           string    `json:"prefix"`
+	NormalizedPrefix string    `json:"normalized_prefix"`
+	Enabled          bool      `json:"enabled"`
+	HitCount         int64     `json:"hit_count"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+var (
+	errIntentAllowPrefixDuplicate = errors.New("intent allow prefix: duplicate")
+	errIntentAllowPrefixLimit     = errors.New("intent allow prefix: limit reached")
+	errIntentAllowPrefixNotFound  = errors.New("intent allow prefix: not found")
+)
+
+// ---- normalization and matching ----
+
+// normalizeIntentAllowText lowercases rune by rune, trims, and collapses each
+// run of whitespace into one space. With maxRunes > 0 it stops once that many
+// runes are written, so only the head of a long message is walked; that head
+// is always a prefix of the unlimited result.
+func normalizeIntentAllowText(text string, maxRunes int) string {
+	var b strings.Builder
+	if maxRunes > 0 && maxRunes < len(text) {
+		b.Grow(maxRunes)
+	} else {
+		b.Grow(len(text))
+	}
+	written, pendingSpace := 0, false
+	for _, r := range text {
+		if unicode.IsSpace(r) {
+			pendingSpace = written > 0
+			continue
+		}
+		if pendingSpace {
+			pendingSpace = false
+			b.WriteByte(' ')
+			written++
+			if maxRunes > 0 && written >= maxRunes {
+				break
+			}
+		}
+		b.WriteRune(unicode.ToLower(r))
+		written++
+		if maxRunes > 0 && written >= maxRunes {
+			break
+		}
+	}
+	return b.String()
+}
+
+type intentAllowEntry struct {
+	id         int64
+	normalized string
+}
+
+// intentAllowSnapshot holds the enabled entries, longest first, so the most
+// specific of several nested prefixes is the one credited with the hit.
+type intentAllowSnapshot struct {
+	entries  []intentAllowEntry
+	maxRunes int
+}
+
+func newIntentAllowSnapshot(items []IntentRouteAllowPrefix) *intentAllowSnapshot {
+	snap := &intentAllowSnapshot{}
+	for _, item := range items {
+		if !item.Enabled || item.NormalizedPrefix == "" {
+			continue
+		}
+		snap.entries = append(snap.entries, intentAllowEntry{id: item.ID, normalized: item.NormalizedPrefix})
+		if n := utf8.RuneCountInString(item.NormalizedPrefix); n > snap.maxRunes {
+			snap.maxRunes = n
+		}
+	}
+	sort.SliceStable(snap.entries, func(i, j int) bool {
+		a, b := snap.entries[i], snap.entries[j]
+		if len(a.normalized) != len(b.normalized) {
+			return len(a.normalized) > len(b.normalized)
+		}
+		return a.id < b.id
+	})
+	return snap
+}
+
+func (s *intentAllowSnapshot) match(text string) (int64, bool) {
+	if s == nil || len(s.entries) == 0 || text == "" {
+		return 0, false
+	}
+	head := normalizeIntentAllowText(text, s.maxRunes)
+	if head == "" {
+		return 0, false
+	}
+	for _, entry := range s.entries {
+		if strings.HasPrefix(head, entry.normalized) {
+			return entry.id, true
+		}
+	}
+	return 0, false
+}
+
+// intentAllowText is the text of the newest user turn, injected blocks
+// removed. Unlike recentUserTexts it does not look further back when that turn
+// has no text: a turn carrying only images or tool output must not inherit
+// the previous turn's allowance.
+func intentAllowText(view intentRequestView) string {
+	turns := view.turns()
+	for i := len(turns) - 1; i >= 0; i-- {
+		if isIntentUserRole(turns[i].Get("role").String()) {
+			return stripIntentInjectedText(view.turnText(turns, i))
+		}
+	}
+	if len(turns) > 0 {
+		return ""
+	}
+	for _, text := range view.recentUserTexts(1) {
+		// No turns at all: only the bare string input/prompt fallback is left.
+		return text
+	}
+	return ""
+}
+
+// ---- storage ----
+
+type intentAllowPrefixStore interface {
+	list(ctx context.Context) ([]IntentRouteAllowPrefix, error)
+	create(ctx context.Context, prefix, normalized string, limit int) (*IntentRouteAllowPrefix, error)
+	setEnabled(ctx context.Context, id int64, enabled bool) (*IntentRouteAllowPrefix, error)
+	remove(ctx context.Context, id int64) error
+	addHits(ctx context.Context, id, delta int64) error
+}
+
+// intentAllowTx runs fn inside one transaction.
+type intentAllowTx func(ctx context.Context, fn func(db intentRouteHitDB) error) error
+
+type pgIntentAllowPrefixStore struct {
+	db intentRouteHitDB
+	tx intentAllowTx
+}
+
+func newEntIntentAllowPrefixStore(client *dbent.Client) *pgIntentAllowPrefixStore {
+	return &pgIntentAllowPrefixStore{db: client, tx: func(ctx context.Context, fn func(db intentRouteHitDB) error) error {
+		tx, err := client.Tx(ctx)
+		if err != nil {
+			return err
+		}
+		if err := fn(tx.Client()); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		return tx.Commit()
+	}}
+}
+
+const intentAllowPrefixColumns = `id, prefix, normalized_prefix, enabled, hit_count, created_at, updated_at`
+
+type intentAllowPrefixScanner interface{ Scan(dest ...any) error }
+
+func scanIntentAllowPrefix(row intentAllowPrefixScanner) (*IntentRouteAllowPrefix, error) {
+	var p IntentRouteAllowPrefix
+	if err := row.Scan(&p.ID, &p.Prefix, &p.NormalizedPrefix, &p.Enabled, &p.HitCount, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		return nil, err
+	}
+	return &p, nil
+}
+
+// queryOneIntentAllowPrefix returns nil without an error when no row came back.
+func queryOneIntentAllowPrefix(ctx context.Context, db intentRouteHitDB, query string, args ...any) (*IntentRouteAllowPrefix, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	if !rows.Next() {
+		return nil, rows.Err()
+	}
+	item, err := scanIntentAllowPrefix(rows)
+	if err != nil {
+		return nil, err
+	}
+	return item, rows.Err()
+}
+
+func (p *pgIntentAllowPrefixStore) list(ctx context.Context) ([]IntentRouteAllowPrefix, error) {
+	rows, err := p.db.QueryContext(ctx, `SELECT `+intentAllowPrefixColumns+` FROM intent_route_allow_prefixes ORDER BY id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	items := []IntentRouteAllowPrefix{}
+	for rows.Next() {
+		item, err := scanIntentAllowPrefix(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, *item)
+	}
+	return items, rows.Err()
+}
+
+// create serializes on an advisory lock so two admins cannot both take the
+// last free slot: the count below is read after the lock is held.
+func (p *pgIntentAllowPrefixStore) create(ctx context.Context, prefix, normalized string, limit int) (*IntentRouteAllowPrefix, error) {
+	var created *IntentRouteAllowPrefix
+	err := p.tx(ctx, func(db intentRouteHitDB) error {
+		if _, err := db.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, int64(intentAllowPrefixLockID)); err != nil {
+			return err
+		}
+		count, err := queryIntentAllowCount(ctx, db)
+		if err != nil {
+			return err
+		}
+		item, err := queryOneIntentAllowPrefix(ctx, db,
+			`INSERT INTO intent_route_allow_prefixes (prefix, normalized_prefix) SELECT $1::text, $2::text WHERE $3::bigint < $4::bigint
+ON CONFLICT (normalized_prefix) DO NOTHING RETURNING `+intentAllowPrefixColumns, prefix, normalized, count, int64(limit))
+		if err != nil {
+			return err
+		}
+		if item == nil {
+			// Nothing inserted: either the text exists already or the table is full.
+			exists, err := queryIntentAllowExists(ctx, db, normalized)
+			if err != nil {
+				return err
+			}
+			if exists {
+				return errIntentAllowPrefixDuplicate
+			}
+			return errIntentAllowPrefixLimit
+		}
+		created = item
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return created, nil
+}
+
+func queryIntentAllowCount(ctx context.Context, db intentRouteHitDB) (int64, error) {
+	rows, err := db.QueryContext(ctx, `SELECT COUNT(*) FROM intent_route_allow_prefixes`)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = rows.Close() }()
+	var count int64
+	if rows.Next() {
+		if err := rows.Scan(&count); err != nil {
+			return 0, err
+		}
+	}
+	return count, rows.Err()
+}
+
+func queryIntentAllowExists(ctx context.Context, db intentRouteHitDB, normalized string) (bool, error) {
+	rows, err := db.QueryContext(ctx, `SELECT 1 FROM intent_route_allow_prefixes WHERE normalized_prefix = $1`, normalized)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+	exists := rows.Next()
+	return exists, rows.Err()
+}
+
+func (p *pgIntentAllowPrefixStore) setEnabled(ctx context.Context, id int64, enabled bool) (*IntentRouteAllowPrefix, error) {
+	item, err := queryOneIntentAllowPrefix(ctx, p.db,
+		`UPDATE intent_route_allow_prefixes SET enabled = $2, updated_at = NOW() WHERE id = $1 RETURNING `+intentAllowPrefixColumns, id, enabled)
+	if err != nil {
+		return nil, err
+	}
+	if item == nil {
+		return nil, errIntentAllowPrefixNotFound
+	}
+	return item, nil
+}
+
+func (p *pgIntentAllowPrefixStore) remove(ctx context.Context, id int64) error {
+	item, err := queryOneIntentAllowPrefix(ctx, p.db, `DELETE FROM intent_route_allow_prefixes WHERE id = $1 RETURNING `+intentAllowPrefixColumns, id)
+	if err != nil {
+		return err
+	}
+	if item == nil {
+		return errIntentAllowPrefixNotFound
+	}
+	return nil
+}
+
+// addHits adds to the stored count; an entry deleted meanwhile updates nothing.
+func (p *pgIntentAllowPrefixStore) addHits(ctx context.Context, id, delta int64) error {
+	_, err := p.db.ExecContext(ctx, `UPDATE intent_route_allow_prefixes SET hit_count = hit_count + $2 WHERE id = $1`, id, delta)
+	return err
+}
+
+// ---- background worker: hit counts and the periodic snapshot reload ----
+
+// intentAllowWorker counts hits in memory and adds them to the table every few
+// seconds, and reloads the snapshot on its own clock so an idle instance still
+// follows a change made elsewhere. One goroutine does both, plus the final
+// flush on Stop, so a flush in flight is always finished before the last one.
+type intentAllowWorker struct {
+	store       intentAllowPrefixStore
+	reload      func(ctx context.Context) error
+	flushEvery  time.Duration
+	reloadEvery time.Duration
+	opTimeout   time.Duration
+
+	mu      sync.Mutex
+	pending map[int64]int64
+	started bool
+	stopped bool
+	stop    chan struct{}
+	done    chan struct{}
+	ctx     context.Context
+	cancel  context.CancelFunc
+	lastErr error
+}
+
+func newIntentAllowWorker(store intentAllowPrefixStore, reload func(ctx context.Context) error) *intentAllowWorker {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &intentAllowWorker{
+		store: store, reload: reload,
+		flushEvery: intentAllowFlushEvery, reloadEvery: intentAllowReloadEvery, opTimeout: intentAllowOpTimeout,
+		pending: make(map[int64]int64), stop: make(chan struct{}), done: make(chan struct{}), ctx: ctx, cancel: cancel,
+	}
+}
+
+func (w *intentAllowWorker) Start() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.started || w.stopped {
+		return
+	}
+	w.started = true
+	go w.run()
+}
+
+// add counts one hit; after Stop nothing more is admitted.
+func (w *intentAllowWorker) add(id int64) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	if !w.stopped {
+		w.pending[id]++
+	}
+	w.mu.Unlock()
+}
+
+func (w *intentAllowWorker) run() {
+	defer close(w.done)
+	w.reloadOnce()
+	flush := time.NewTicker(w.flushEvery)
+	defer flush.Stop()
+	reload := time.NewTicker(w.reloadEvery)
+	defer reload.Stop()
+	for {
+		select {
+		case <-w.stop:
+			err := w.flush()
+			w.mu.Lock()
+			w.lastErr = err
+			w.mu.Unlock()
+			return
+		case <-flush.C:
+			_ = w.flush()
+		case <-reload.C:
+			w.reloadOnce()
+		}
+	}
+}
+
+func (w *intentAllowWorker) reloadOnce() {
+	if w.reload == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(w.ctx, w.opTimeout)
+	defer cancel()
+	_ = w.reload(ctx)
+}
+
+// flush writes what was counted since the last one. An increment that
+// certainly did not commit (not sent yet, or refused with a retryable
+// SQLSTATE) goes back for the next round; one whose outcome is unknown is
+// dropped, so a count can fall short but is never added twice.
+func (w *intentAllowWorker) flush() error {
+	w.mu.Lock()
+	batch := w.pending
+	w.pending = make(map[int64]int64)
+	w.mu.Unlock()
+	if len(batch) == 0 {
+		return nil
+	}
+	ids := make([]int64, 0, len(batch))
+	for id := range batch {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	ctx, cancel := context.WithTimeout(w.ctx, w.opTimeout)
+	defer cancel()
+	var firstErr error
+	for i, id := range ids {
+		if err := ctx.Err(); err != nil {
+			// Out of time: the rest was never sent.
+			w.requeue(batch, ids[i:])
+			if firstErr == nil {
+				firstErr = err
+			}
+			break
+		}
+		err := w.store.addHits(ctx, id, batch[id])
+		if err == nil {
+			continue
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+		if retryableIntentHitError(err) {
+			w.requeue(batch, ids[i:i+1])
+			continue
+		}
+		slog.Warn("intent_route.allow_prefix_hits_dropped", "prefix_id", id, "hits", batch[id], "error", err)
+	}
+	return firstErr
+}
+
+func (w *intentAllowWorker) requeue(batch map[int64]int64, ids []int64) {
+	w.mu.Lock()
+	for _, id := range ids {
+		w.pending[id] += batch[id]
+	}
+	w.mu.Unlock()
+}
+
+// Stop refuses further hits, lets the goroutine finish what it is doing and
+// write the last batch, and reports that write's error.
+func (w *intentAllowWorker) Stop(ctx context.Context) error {
+	if w == nil {
+		return nil
+	}
+	w.mu.Lock()
+	if !w.stopped {
+		w.stopped = true
+		close(w.stop)
+		if !w.started {
+			close(w.done)
+		}
+	}
+	w.mu.Unlock()
+	select {
+	case <-w.done:
+		w.cancel()
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return w.lastErr
+	case <-ctx.Done():
+		w.cancel()
+		return ctx.Err()
+	}
+}
+
+// ---- service: snapshot and request path ----
+
+// reloadAllowPrefixes is the one way a snapshot is published: at start, on the
+// worker's clock, and after an admin change. The lock spans query and publish,
+// so a query that started earlier can never overwrite a newer result.
+func (s *IntentRouterService) reloadAllowPrefixes(ctx context.Context) error {
+	if s == nil || s.allowStore == nil {
+		return nil
+	}
+	s.allowMu.Lock()
+	defer s.allowMu.Unlock()
+	items, err := s.allowStore.list(ctx)
+	if err != nil {
+		slog.Warn("intent_route.allow_prefix_load_failed", "error", err)
+		return err
+	}
+	s.allowPrefixes.Store(newIntentAllowSnapshot(items))
+	return nil
+}
+
+// allowPrefixHit reports whether the request's newest user message starts
+// with an enabled allow prefix, and counts the hit.
+func (s *IntentRouterService) allowPrefixHit(view intentRequestView) bool {
+	snap := s.allowPrefixes.Load()
+	if snap == nil || len(snap.entries) == 0 {
+		return false
+	}
+	id, ok := snap.match(intentAllowText(view))
+	if !ok {
+		return false
+	}
+	s.allowWorker.add(id)
+	return true
+}
+
+// testAllowPrefix answers the admin test from the stored entries, not this
+// instance's snapshot, and counts nothing.
+func (s *IntentRouterService) testAllowPrefix(ctx context.Context, text string) (int64, bool, error) {
+	if s.allowStore == nil {
+		return 0, false, nil
+	}
+	items, err := s.allowStore.list(ctx)
+	if err != nil {
+		return 0, false, infraerrors.ServiceUnavailable("INTENT_ALLOW_PREFIX_UNAVAILABLE", "allow prefixes could not be loaded")
+	}
+	id, ok := newIntentAllowSnapshot(items).match(text)
+	return id, ok, nil
+}
+
+// ---- admin ----
+
+func (s *IntentRouterService) intentAllowStoreOrErr() (intentAllowPrefixStore, error) {
+	if s == nil || s.allowStore == nil {
+		return nil, infraerrors.ServiceUnavailable("INTENT_ALLOW_PREFIX_UNAVAILABLE", "allow prefixes need the database")
+	}
+	return s.allowStore, nil
+}
+
+// IntentAllowPrefixLimit is the most entries that may exist, disabled included.
+func (s *IntentRouterService) IntentAllowPrefixLimit() int { return intentAllowPrefixLimit }
+
+// ListAllowPrefixes returns every entry, newest first.
+func (s *IntentRouterService) ListAllowPrefixes(ctx context.Context) ([]IntentRouteAllowPrefix, error) {
+	store, err := s.intentAllowStoreOrErr()
+	if err != nil {
+		return nil, err
+	}
+	return store.list(ctx)
+}
+
+// applyAllowPrefixes makes a committed change live on this instance before
+// the admin is told it succeeded.
+func (s *IntentRouterService) applyAllowPrefixes(ctx context.Context) error {
+	loadCtx, cancel := context.WithTimeout(ctx, intentAllowOpTimeout)
+	defer cancel()
+	if err := s.reloadAllowPrefixes(loadCtx); err != nil {
+		return infraerrors.ServiceUnavailable("INTENT_ALLOW_PREFIX_SAVED_NOT_APPLIED", "saved, but not in effect yet; it will be once the next reload succeeds")
+	}
+	return nil
+}
+
+// CreateAllowPrefix adds an entry, enabled.
+func (s *IntentRouterService) CreateAllowPrefix(ctx context.Context, prefix string) (*IntentRouteAllowPrefix, error) {
+	store, err := s.intentAllowStoreOrErr()
+	if err != nil {
+		return nil, err
+	}
+	prefix = strings.TrimSpace(strings.ToValidUTF8(strings.ReplaceAll(prefix, "\x00", ""), ""))
+	if utf8.RuneCountInString(prefix) > intentAllowPrefixMaxRunes {
+		return nil, infraerrors.BadRequest("INTENT_ALLOW_PREFIX_TOO_LONG", "the prefix is longer than 512 characters")
+	}
+	normalized := normalizeIntentAllowText(prefix, 0)
+	if utf8.RuneCountInString(normalized) < intentAllowPrefixMinRunes {
+		return nil, infraerrors.BadRequest("INTENT_ALLOW_PREFIX_TOO_SHORT", "the prefix needs at least 20 characters")
+	}
+	item, err := store.create(ctx, prefix, normalized, intentAllowPrefixLimit)
+	switch {
+	case errors.Is(err, errIntentAllowPrefixDuplicate):
+		return nil, infraerrors.Conflict("INTENT_ALLOW_PREFIX_DUPLICATE", "this prefix already exists")
+	case errors.Is(err, errIntentAllowPrefixLimit):
+		return nil, infraerrors.BadRequest("INTENT_ALLOW_PREFIX_LIMIT", "no more than 200 prefixes")
+	case err != nil:
+		return nil, err
+	}
+	if err := s.applyAllowPrefixes(ctx); err != nil {
+		return nil, err
+	}
+	return item, nil
+}
+
+// SetAllowPrefixEnabled switches an entry on or off.
+func (s *IntentRouterService) SetAllowPrefixEnabled(ctx context.Context, id int64, enabled bool) (*IntentRouteAllowPrefix, error) {
+	store, err := s.intentAllowStoreOrErr()
+	if err != nil {
+		return nil, err
+	}
+	item, err := store.setEnabled(ctx, id, enabled)
+	if errors.Is(err, errIntentAllowPrefixNotFound) {
+		return nil, infraerrors.NotFound("INTENT_ALLOW_PREFIX_NOT_FOUND", "prefix not found")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := s.applyAllowPrefixes(ctx); err != nil {
+		return nil, err
+	}
+	return item, nil
+}
+
+// DeleteAllowPrefix removes an entry.
+func (s *IntentRouterService) DeleteAllowPrefix(ctx context.Context, id int64) error {
+	store, err := s.intentAllowStoreOrErr()
+	if err != nil {
+		return err
+	}
+	err = store.remove(ctx, id)
+	if errors.Is(err, errIntentAllowPrefixNotFound) {
+		return infraerrors.NotFound("INTENT_ALLOW_PREFIX_NOT_FOUND", "prefix not found")
+	}
+	if err != nil {
+		return err
+	}
+	return s.applyAllowPrefixes(ctx)
+}

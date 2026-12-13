@@ -362,3 +362,75 @@ func (h *IntentRouterHandler) RevokeTemplate(c *gin.Context) {
 	}
 	response.Success(c, t)
 }
+
+// AllowPrefixes lists the global allow prefixes: messages starting with one
+// are never intent-routed.
+// GET /api/v1/admin/intent-routers/allow-prefixes
+func (h *IntentRouterHandler) AllowPrefixes(c *gin.Context) {
+	items, err := h.router.ListAllowPrefixes(c.Request.Context())
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, gin.H{"items": items, "limit": h.router.IntentAllowPrefixLimit()})
+}
+
+type intentAllowPrefixCreateRequest struct {
+	Prefix string `json:"prefix" binding:"required"`
+}
+
+// CreateAllowPrefix adds an allow prefix.
+// POST /api/v1/admin/intent-routers/allow-prefixes
+func (h *IntentRouterHandler) CreateAllowPrefix(c *gin.Context) {
+	var req intentAllowPrefixCreateRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+	item, err := h.router.CreateAllowPrefix(c.Request.Context(), req.Prefix)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, item)
+}
+
+type intentAllowPrefixEnabledRequest struct {
+	Enabled *bool `json:"enabled" binding:"required"`
+}
+
+// SetAllowPrefixEnabled switches an allow prefix on or off.
+// PUT /api/v1/admin/intent-routers/allow-prefixes/:id
+func (h *IntentRouterHandler) SetAllowPrefixEnabled(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		response.BadRequest(c, "Invalid prefix ID")
+		return
+	}
+	var req intentAllowPrefixEnabledRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+	item, err := h.router.SetAllowPrefixEnabled(c.Request.Context(), id, *req.Enabled)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, item)
+}
+
+// DeleteAllowPrefix removes an allow prefix.
+// DELETE /api/v1/admin/intent-routers/allow-prefixes/:id
+func (h *IntentRouterHandler) DeleteAllowPrefix(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || id <= 0 {
+		response.BadRequest(c, "Invalid prefix ID")
+		return
+	}
+	if err := h.router.DeleteAllowPrefix(c.Request.Context(), id); err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, gin.H{"deleted": true})
+}

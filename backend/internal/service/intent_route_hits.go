@@ -215,8 +215,12 @@ func (s *IntentRouterService) Stop(ctx context.Context) error {
 		return nil
 	}
 	// Both logs drain at once so neither waits out the other's share of ctx.
-	var templateErr, hitErr error
+	var templateErr, hitErr, allowErr error
 	var wg sync.WaitGroup
+	if s.allowWorker != nil {
+		wg.Add(1)
+		go func() { defer wg.Done(); allowErr = s.allowWorker.Stop(ctx) }()
+	}
 	if log, ok := s.templateSink.(*intentTemplateLog); ok {
 		wg.Add(1)
 		go func() { defer wg.Done(); templateErr = log.Stop(ctx) }()
@@ -225,7 +229,7 @@ func (s *IntentRouterService) Stop(ctx context.Context) error {
 		hitErr = log.Stop(ctx)
 	}
 	wg.Wait()
-	return errors.Join(templateErr, hitErr)
+	return errors.Join(templateErr, hitErr, allowErr)
 }
 
 const intentRouteHitColumns = 13

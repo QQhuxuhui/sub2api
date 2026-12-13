@@ -160,7 +160,9 @@ export interface IntentRouterInput {
 
 export interface IntentClassifyTestResult {
   /** keyword: decided by a keyword, the classifier was not asked; '' when neither applied. */
-  matched_by: 'keyword' | 'manual' | 'jev' | 'classifier' | ''
+  /** allow_prefix: the text starts with an allow prefix and is not routed at all. */
+  matched_by: 'allow_prefix' | 'keyword' | 'manual' | 'jev' | 'classifier' | ''
+  allow_prefix_id?: number
   keyword?: string
   answer: string
   intent: string
@@ -185,6 +187,18 @@ export interface IntentClassifyTestResult {
   /** Judged "probe" but the group's Jev target rule is missing: testing went on. */
   manual_target_missing?: boolean
   template_key?: string
+}
+
+/** A global allow prefix: a request whose latest user message starts with it is never intent-routed. */
+export interface IntentAllowPrefix {
+  id: number
+  prefix: string
+  normalized_prefix: string
+  enabled: boolean
+  /** Added to in batches; a few seconds behind. */
+  hit_count: number
+  created_at: string
+  updated_at: string
 }
 
 export type IntentTemplateDecision = 'probe' | 'health' | 'normal'
@@ -414,6 +428,18 @@ export const intentRoutersAPI = {
   },
   revokeTemplate(key: string, revision: number) {
     return apiClient.delete<IntentRouteTemplate>(`/admin/intent-routers/templates/${key}/decision`, { params: { revision } })
+  },
+  listAllowPrefixes() {
+    return apiClient.get<{ items: IntentAllowPrefix[]; limit: number }>('/admin/intent-routers/allow-prefixes')
+  },
+  createAllowPrefix(prefix: string) {
+    return apiClient.post<IntentAllowPrefix>('/admin/intent-routers/allow-prefixes', { prefix })
+  },
+  setAllowPrefixEnabled(id: number, enabled: boolean) {
+    return apiClient.put<IntentAllowPrefix>(`/admin/intent-routers/allow-prefixes/${id}`, { enabled })
+  },
+  deleteAllowPrefix(id: number) {
+    return apiClient.delete(`/admin/intent-routers/allow-prefixes/${id}`)
   },
   hitStats(query: IntentRouteHitQuery) {
     return apiClient.get<IntentRouteKeywordStat[]>('/admin/intent-routers/hits/stats', { params: query })

@@ -7,6 +7,7 @@ import IntentRoutersView from '../IntentRoutersView.vue'
 const api = vi.hoisted(() => ({
   list: vi.fn(), save: vi.fn(), remove: vi.fn(), test: vi.fn(), targetKeys: vi.fn(), clearCache: vi.fn(), events: vi.fn(),
   hits: vi.fn(), hitStats: vi.fn(), templates: vi.fn(), jevStatus: vi.fn(), monitorAnswer: vi.fn(), saveMonitorAnswer: vi.fn(), monitorAnswerStatus: vi.fn(), streamPrelude: vi.fn(), saveStreamPrelude: vi.fn(), streamPreludeStatus: vi.fn(),
+  listAllowPrefixes: vi.fn(), createAllowPrefix: vi.fn(), setAllowPrefixEnabled: vi.fn(), deleteAllowPrefix: vi.fn(),
 }))
 const admin = vi.hoisted(() => ({ getAllIncludingInactive: vi.fn(), listAccounts: vi.fn(), searchUsers: vi.fn(), searchApiKeys: vi.fn() }))
 const toast = vi.hoisted(() => ({ showSuccess: vi.fn(), showError: vi.fn() }))
@@ -88,6 +89,7 @@ describe('IntentRoutersView', () => {
     api.hitStats.mockResolvedValue({ data: [] })
     api.hits.mockResolvedValue({ data: { items: [], total: 0 } })
     api.templates.mockResolvedValue({ data: { items: [], total: 0 } })
+    api.listAllowPrefixes.mockResolvedValue({ data: { items: [], limit: 200 } })
     api.jevStatus.mockResolvedValue({ data: { state: 'off', days: [], usd_per_mtok: 0.042, cny_per_usd: 7 } })
     api.monitorAnswer.mockResolvedValue({ data: { group_id: 1, config: { enabled: false, scope: 'all', user_ids: [], api_keys: [] }, scope_labels: { users: [], api_keys: [] } } })
     api.monitorAnswerStatus.mockResolvedValue({ data: { days: [], recent: [] } })
@@ -1097,5 +1099,60 @@ describe('IntentRoutersView', () => {
     await flushPromises()
     expect(remove.mock.calls.some(([type]) => type === 'beforeunload')).toBe(true)
     remove.mockRestore()
+  })
+
+  const allowRow = (id: number, enabled: boolean) => ({
+    id, prefix: `Be concise; no restatement of the task ${id}`, normalized_prefix: `be concise; no restatement of the task ${id}`,
+    enabled, hit_count: 12, created_at: '2026-12-13T00:00:00Z', updated_at: '2026-12-13T00:00:00Z',
+  })
+
+  it('draws allow prefixes before keywords and follows the card when one is switched off', async () => {
+    api.listAllowPrefixes.mockResolvedValue({ data: { items: [allowRow(2, true), allowRow(1, true)], limit: 200 } })
+    const wrapper = await mountView()
+    const order = () => wrapper.get('[data-test="intent-flow"]').findAll('ol > li').map((li) => li.attributes('data-test'))
+    expect(order().slice(0, 3)).toEqual(['intent-flow-allow', 'intent-flow-keyword', 'intent-flow-template'])
+    const allow = () => wrapper.get('[data-test="intent-flow-allow"]').text()
+    expect(allow()).toContain('intentRouter.flow.allowCount:{"n":2}')
+    expect(allow()).toContain('intentRouter.flow.allowToOrdinary')
+
+    await openTab(wrapper, 'templates')
+    expect(wrapper.find('[data-test="allow-prefix"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="template-review"]').exists()).toBe(true)
+    api.setAllowPrefixEnabled.mockResolvedValue({ data: allowRow(2, false) })
+    api.listAllowPrefixes.mockResolvedValue({ data: { items: [allowRow(2, false), allowRow(1, true)], limit: 200 } })
+    await wrapper.get('[data-test="allow-prefix-toggle-2"]').trigger('click')
+    await flushPromises()
+    expect(api.setAllowPrefixEnabled).toHaveBeenCalledWith(2, false)
+    await openTab(wrapper, 'config')
+    expect(allow()).toContain('intentRouter.flow.allowCount:{"n":1}')
+  })
+
+  it('shows no allow prefixes as none, and a failed read as not loaded without losing the page', async () => {
+    const empty = await mountView()
+    expect(empty.get('[data-test="intent-flow-allow"]').text()).toContain('intentRouter.flow.none')
+    empty.unmount()
+
+    api.listAllowPrefixes.mockRejectedValue({ status: 503, reason: 'INTENT_ALLOW_PREFIX_UNAVAILABLE', message: 'needs db' })
+    const wrapper = await mountView()
+    expect(wrapper.get('[data-test="intent-flow-allow"]').text()).toContain('intentRouter.flow.loadFailed')
+    expect(wrapper.get('[data-test="intent-flow-allow"]').text()).not.toContain('intentRouter.flow.none')
+    // Groups and rules are all there.
+    expect(wrapper.find('[data-test="intent-group-1"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="intent-group-2"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="intent-flow-keyword"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="intent-save"]').exists()).toBe(true)
+    expect(toast.showError).not.toHaveBeenCalled()
+  })
+
+  it('says when an allow prefix decided the try-it result', async () => {
+    api.test.mockResolvedValue({ data: { matched_by: 'allow_prefix', allow_prefix_id: 7, answer: '', intent: '', understood: true, account_ids: [], latency_ms: 0 } })
+    const wrapper = await mountView()
+    await wrapper.get('[data-test="intent-test-text"]').setValue('Be concise; no restatement of the task. Create one')
+    await wrapper.get('[data-test="intent-test-run"]').trigger('click')
+    await flushPromises()
+    const text = wrapper.get('[data-test="intent-test-result"]').text()
+    expect(text).toContain('intentRouter.test.resultAllowed')
+    expect(text).not.toContain('intentRouter.test.resultNone')
+    expect(wrapper.get('[data-test="intent-test-allow"]').text()).toContain('intentRouter.test.byAllowPrefix:{"id":7}')
   })
 })

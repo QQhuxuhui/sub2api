@@ -159,6 +159,9 @@ type IntentClassifyTestResult struct {
 	// asked), "jev" when Jev judged the text, "classifier" when the model was
 	// asked, "" when neither applied.
 	MatchedBy  string  `json:"matched_by"`
+	// AllowPrefixID is the allow prefix the text starts with, when MatchedBy
+	// is "allow_prefix": the text is not routed at all.
+	AllowPrefixID int64 `json:"allow_prefix_id,omitempty"`
 	Keyword    string  `json:"keyword,omitempty"`
 	Answer     string  `json:"answer"`
 	Intent     string  `json:"intent"`
@@ -998,7 +1001,13 @@ func (s *IntentRouterService) testClassify(ctx context.Context, groupID int64, t
 	if len(cfg.activeRules()) == 0 {
 		return nil, nil, infraerrors.BadRequest("INTENT_NO_ACTIVE_RULES", "enable at least one rule first")
 	}
-	// Same order as live traffic: keywords first, the classifier only after.
+	// Same order as live traffic: an allow prefix first, then keywords, the
+	// classifier only after.
+	if id, ok, err := s.testAllowPrefix(ctx, text); err != nil {
+		return nil, nil, err
+	} else if ok {
+		return &IntentClassifyTestResult{MatchedBy: "allow_prefix", AllowPrefixID: id, Understood: true, AccountIDs: []int64{}}, cfg, nil
+	}
 	if rule, keyword, ok := cfg.matchKeywords(text); ok {
 		return &IntentClassifyTestResult{MatchedBy: "keyword", Keyword: keyword, Intent: rule.Name, Understood: true, AccountIDs: rule.AccountIDs}, cfg, nil
 	}

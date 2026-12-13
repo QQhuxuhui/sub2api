@@ -16,7 +16,10 @@
       <p v-if="result.manual_target_missing" data-test="intent-test-manual-missing" class="text-amber-700 dark:text-amber-300">
         {{ t('intentRouter.test.byManualTargetMissing') }}
       </p>
-      <p v-if="result.matched_by === 'keyword'" class="text-gray-500 dark:text-gray-400">
+      <p v-if="result.matched_by === 'allow_prefix'" data-test="intent-test-allow" class="text-gray-500 dark:text-gray-400">
+        {{ t('intentRouter.test.byAllowPrefix', { id: result.allow_prefix_id ?? 0 }) }}
+      </p>
+      <p v-else-if="result.matched_by === 'keyword'" class="text-gray-500 dark:text-gray-400">
         {{ t('intentRouter.test.byKeyword', { keyword: result.keyword }) }}
       </p>
       <p v-else-if="result.matched_by === 'manual'" data-test="intent-test-manual" class="text-gray-500 dark:text-gray-400">
@@ -62,6 +65,7 @@ watch(formGeneration, () => {
 const summary = computed(() => {
   const r = result.value
   if (!r) return ''
+  if (r.matched_by === 'allow_prefix') return t('intentRouter.test.resultAllowed')
   if (!r.understood) return t('intentRouter.test.resultUnclear')
   if (!r.intent) return t('intentRouter.test.resultNone')
   const targets = r.api_key_id ? keyTargetLabel(r.api_key_id, r.target_group_id ?? 0) : r.account_ids.map(accountLabel).join('、')

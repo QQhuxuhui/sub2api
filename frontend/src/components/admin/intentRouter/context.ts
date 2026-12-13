@@ -14,6 +14,8 @@ export interface IntentRouterContext {
   selectedGroup: ComputedRef<GroupOption | null>
   savedRouter: ComputedRef<IntentRouter | null>
   jevStatus: Ref<IntentJevStatus | null>
+  /** Enabled global allow prefixes; null while unknown (not loaded, or the load failed). */
+  allowPrefixCount: Ref<number | null>
   /** The main form differs from what was saved. */
   dirty: ComputedRef<boolean>
   /** Bumped every time the form is (re)filled: a new group, a save, a discard. */

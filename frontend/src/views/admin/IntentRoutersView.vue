@@ -94,7 +94,10 @@
         <HitsPanel v-if="visited.has('hits')" v-show="tab === 'hits'" :routed-group-ids="routedGroupIds" :group-name="groupName" :account-label="accountLabel" />
 
         <!-- Global template judgements -->
-        <TemplateReviewCard v-if="visited.has('templates')" v-show="tab === 'templates'" :group-names="groupNameMap" />
+        <div v-if="visited.has('templates')" v-show="tab === 'templates'" class="space-y-5">
+          <AllowPrefixCard @enabled-count="allowPrefixCount = $event" />
+          <TemplateReviewCard :group-names="groupNameMap" />
+        </div>
       </template>
     </div>
 
@@ -118,6 +121,7 @@ import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import AppLayout from '@/components/layout/AppLayout.vue'
 import ConfirmDialog from '@/components/common/ConfirmDialog.vue'
 import Toggle from '@/components/common/Toggle.vue'
+import AllowPrefixCard from '@/components/admin/intentRouter/AllowPrefixCard.vue'
 import GroupList from '@/components/admin/intentRouter/GroupList.vue'
 import HitsPanel from '@/components/admin/intentRouter/HitsPanel.vue'
 import JevPanel from '@/components/admin/intentRouter/JevPanel.vue'
@@ -371,8 +375,21 @@ async function loadJevStatus(groupId: number) {
   }
 }
 
+// Enabled global allow prefixes, for the route flow. Read on its own so a
+// failure here never keeps the groups and rules from loading; the card on the
+// templates tab reports the fresh number after every load of its own.
+const allowPrefixCount = ref<number | null>(null)
+async function loadAllowPrefixCount() {
+  try {
+    const { data } = await intentRoutersAPI.listAllowPrefixes()
+    allowPrefixCount.value = (data.items ?? []).filter((x) => x.enabled).length
+  } catch {
+    // Unknown stays unknown: the flow says so instead of showing "none".
+  }
+}
+
 provideIntentRouter({
-  form, accounts, selectedGroup, savedRouter, jevStatus, dirty, formGeneration,
+  form, accounts, selectedGroup, savedRouter, jevStatus, allowPrefixCount, dirty, formGeneration,
   accountLabel, accountProblem, keyLabel, keyTargetLabel, keyProblem, ruleTargetBroken, newRule,
   rememberKey: (key) => { ruleKeyLabels.value.set(key.id, key) },
   loadJevStatus: () => { if (selectedGroupId.value) void loadJevStatus(selectedGroupId.value) },
@@ -546,6 +563,7 @@ async function loadAccounts() {
 }
 
 onMounted(async () => {
+  void loadAllowPrefixCount()
   try {
     const [groupList, routerList] = await Promise.all([
       adminAPI.groups.getAllIncludingInactive(),
