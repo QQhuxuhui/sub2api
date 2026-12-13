@@ -22,6 +22,7 @@ import grokAPI from './grok'
 import cnProvidersAPI from './cnProviders'
 import userAttributesAPI from './userAttributes'
 import opsAPI from './ops'
+import bodyBufferAPI from './bodyBuffer'
 import errorPassthroughAPI from './errorPassthrough'
 import dataManagementAPI from './dataManagement'
 import apiKeysAPI from './apiKeys'
@@ -61,6 +62,7 @@ export const adminAPI = {
   cnProviders: cnProvidersAPI,
   userAttributes: userAttributesAPI,
   ops: opsAPI,
+  bodyBuffer: bodyBufferAPI,
   errorPassthrough: errorPassthroughAPI,
   dataManagement: dataManagementAPI,
   apiKeys: apiKeysAPI,
@@ -97,6 +99,7 @@ export {
   cnProvidersAPI,
   userAttributesAPI,
   opsAPI,
+  bodyBufferAPI,
   errorPassthroughAPI,
   dataManagementAPI,
   apiKeysAPI,

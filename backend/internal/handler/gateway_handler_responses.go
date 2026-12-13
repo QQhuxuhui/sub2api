@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/bodyobs"
 	"net/http"
 	"strconv"
 	"strings"
@@ -315,8 +316,10 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 				return
 			}
 			setActualUpstreamEndpoint(c, EndpointAntigravityGenerateContent)
+			bodyobs.NoteAttempt(c.Request.Context())
 			result, err = h.antigravityGatewayService.ForwardAsResponses(requestCtx, c, account, forwardBody, parsedReq)
 		} else {
+			bodyobs.NoteAttempt(c.Request.Context())
 			result, err = h.gatewayService.ForwardAsResponses(requestCtx, c, account, forwardBody, parsedReq)
 		}
 
@@ -405,6 +408,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 
 		// 6. Record usage
 		submitForwardUsage(result)
+		bodyobs.NoteOutcome(c.Request.Context(), result != nil && result.ClientDisconnect)
 		return
 	}
 }

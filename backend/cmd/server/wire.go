@@ -88,6 +88,7 @@ func provideCleanup(
 	opsAggregation *service.OpsAggregationService,
 	opsAlertEvaluator *service.OpsAlertEvaluatorService,
 	opsCleanup *service.OpsCleanupService,
+	bodyBufferObservation *service.BodyBufferObservationService,
 	opsScheduledReport *service.OpsScheduledReportService,
 	opsSystemLogSink *service.OpsSystemLogSink,
 	opsService *service.OpsService,
@@ -223,6 +224,10 @@ func provideCleanup(
 				if opsCleanup != nil {
 					opsCleanup.Stop()
 				}
+				return nil
+			}},
+			{"BodyBufferObservationService", func() error {
+				bodyBufferObservation.Stop()
 				return nil
 			}},
 			{"OpsSystemLogSink", func() error {

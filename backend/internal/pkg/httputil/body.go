@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/bodyobs"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -94,8 +95,10 @@ func readRequestBodyWithBudget(req *http.Request) (requestBodyBuffer, error) {
 		return requestBodyBuffer{}, err
 	}
 	if preread, ok := req.Body.(*PrereadBody); ok {
+		bodyobs.NoteIngressBody(req.Context(), len(preread.Bytes()))
 		return requestBodyBuffer{data: preread.Bytes()}, nil
 	}
+	bodyobs.NoteBodyEncoded(req.Context(), requestBodyHasContentEncoding(req))
 
 	capHint := requestBodyReadInitCap
 	if req.ContentLength > 0 {
@@ -183,6 +186,7 @@ func readRequestBodyChunksWithBudget(ctx context.Context, reader io.Reader, init
 			total += n
 		}
 		if err != nil {
+			bodyobs.NoteBodyStreamComplete(ctx, total, maxDecompressedBodySize)
 			if len(chunks) == 0 {
 				return requestBodyBuffer{}, nil
 			}
@@ -265,6 +269,7 @@ func decompressRequestBodyWithBudget(ctx context.Context, encoding string, raw [
 	default:
 		return requestBodyBuffer{}, errors.New("unsupported Content-Encoding")
 	}
+	bodyobs.NoteDecodeStart(ctx)
 	decoded, err := readRequestBodyChunksWithBudget(ctx, io.LimitReader(reader, maxDecompressedBodySize+1), requestBodyReadInitCap, -1)
 	if err != nil {
 		return requestBodyBuffer{}, err

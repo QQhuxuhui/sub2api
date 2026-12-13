@@ -11,6 +11,7 @@ import openaiCache from './openaiCache'
 import openaiCacheUser from './openaiCacheUser'
 import openaiCacheExit from './openaiCacheExit'
 import openaiCacheOps from './openaiCacheOps'
+import bodyBuffer from './bodyBuffer'
 import openaiFailover from './openaiFailover'
 
 export default {
@@ -27,5 +28,6 @@ export default {
   ...openaiCacheUser,
   ...openaiCacheExit,
   ...openaiCacheOps,
+  ...bodyBuffer,
   ...openaiFailover,
 }

@@ -450,6 +450,17 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/admin/body-buffer',
+    name: 'AdminBodyBuffer',
+    component: () => import('@/views/admin/BodyBufferView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: true,
+      title: 'Request Body Buffer',
+      titleKey: 'admin.bodyBuffer.title'
+    }
+  },
+  {
     path: '/admin/audit-logs',
     name: 'AdminAuditLogs',
     component: () => import('@/views/admin/AuditLogView.vue'),

@@ -19,6 +19,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/bodyobs"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/cachesim"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/firstbyte"
@@ -895,6 +896,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					accountReleaseFunc()
 				}
 			}()
+			bodyobs.NoteAttempt(c.Request.Context())
 			return h.gatewayService.Forward(c.Request.Context(), c, account, attemptBody)
 		}()
 		if h.handleForwardRequestBodyMemoryOverload(c, err, streamStarted) {
@@ -1115,6 +1117,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		// 使用量记录通过有界 worker 池提交，避免请求热路径创建无界 goroutine。
 		submitResponsesUsage(result)
 		failoverTrack.recovered = true
+		bodyobs.NoteOutcome(c.Request.Context(), result != nil && result.ClientDisconnect)
 		reqLog.Debug("openai.request_completed",
 			zap.Int64("account_id", account.ID),
 			zap.Int("switch_count", switchCount),
@@ -1519,6 +1522,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					accountReleaseFunc()
 				}
 			}()
+			bodyobs.NoteAttempt(c.Request.Context())
 			return h.gatewayService.ForwardAsAnthropic(c.Request.Context(), c, account, forwardBody, promptCacheKey, defaultMappedModel)
 		}()
 		var cyberBlockBodyMsg []byte
@@ -1686,6 +1690,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		}
 
 		submitMessagesUsage(result)
+		bodyobs.NoteOutcome(c.Request.Context(), result != nil && result.ClientDisconnect)
 		reqLog.Debug("openai_messages.request_completed",
 			zap.Int64("account_id", account.ID),
 			zap.Int("switch_count", switchCount),
@@ -4062,6 +4067,7 @@ func (h *OpenAIGatewayHandler) handleForwardRequestBodyMemoryOverload(c *gin.Con
 	if !errors.Is(err, pkghttputil.ErrRequestBodyMemoryBudget) {
 		return false
 	}
+	bodyobs.NoteBudgetReject(c.Request.Context(), bodyobs.RejectPatch)
 	// Stop compact heartbeats before inspecting or writing the response headers.
 	if service.StopOpenAICompactSSEKeepaliveCommitted(c) {
 		streamStarted = true

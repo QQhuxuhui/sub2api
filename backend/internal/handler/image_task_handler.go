@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/bodyobs"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -103,6 +104,9 @@ func (h *AsyncImageHandler) Submit(c *gin.Context) {
 
 	taskCtx, recorder, cancel, err := newAsyncImageContext(c, body, h.tasks.ExecutionTimeout())
 	if err != nil {
+		if errors.Is(err, pkghttputil.ErrRequestBodyMemoryBudget) {
+			bodyobs.NoteBudgetReject(c.Request.Context(), bodyobs.RejectHandoff)
+		}
 		if !middleware2.RejectRequestBodyMemoryOverload(c, err) {
 			imageTaskError(c, service.ErrImageTaskUnavailable)
 		}

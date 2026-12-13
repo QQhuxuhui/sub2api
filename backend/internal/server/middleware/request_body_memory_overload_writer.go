@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/bodyobs"
 	"github.com/gin-gonic/gin"
 )
 
@@ -14,6 +15,10 @@ import (
 // 所以这里单独输出 service_unavailable，与 handler 在改写阶段的输出同形。
 func writeRequestBodyMemoryOverload(c *gin.Context, message string) {
 	path := ""
+	if c.Request != nil {
+		// 调用点先行给出的原因（handoff、patch）不会被覆盖。
+		bodyobs.NoteBudgetReject(c.Request.Context(), bodyobs.RejectIngress)
+	}
 	if c.Request != nil && c.Request.URL != nil {
 		path = c.Request.URL.Path
 	}

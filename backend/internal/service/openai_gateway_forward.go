@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/bodyobs"
 	"io"
 	"net/http"
 	"strings"
@@ -1106,7 +1107,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 
 		// Send request
 		upstreamStart := time.Now()
+		upstreamWait := bodyobs.BeginUpstreamWait(&upstreamReq)
 		resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+		upstreamWait.Done(err)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if headerGuard != nil && headerGuard.stopHeaderWait() {
 			if resp != nil && resp.Body != nil {

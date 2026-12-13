@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"errors"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/bodyobs"
 	"net/http"
 	"strconv"
 	"strings"
@@ -265,6 +266,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 					accountReleaseFunc()
 				}
 			}()
+			bodyobs.NoteAttempt(c.Request.Context())
 			return h.gatewayService.ForwardImages(requestCtx, c, account, body, parsed, channelMapping.MappedModel)
 		}()
 		forwardDurationMs := time.Since(forwardStart).Milliseconds()
@@ -438,6 +440,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 			}
 		})
 
+		bodyobs.NoteOutcome(c.Request.Context(), result != nil && result.ClientDisconnect)
 		reqLog.Debug("openai.images.request_completed",
 			zap.Int64("account_id", account.ID),
 			zap.Int("switch_count", switchCount),

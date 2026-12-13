@@ -87,6 +87,9 @@ func RegisterAdminRoutes(
 		// 运维监控（Ops）
 		registerOpsRoutes(admin, h)
 
+		// 请求体缓冲观测
+		registerBodyBufferRoutes(admin, h)
+
 		// 系统管理
 		registerSystemRoutes(admin, h)
 

@@ -47,6 +47,16 @@ func (b *BodyMemoryBudget) Snapshot() BodyMemoryBudgetSnapshot {
 	return snapshot
 }
 
+// Usage 返回当前占用与上限。只读，不影响 Snapshot 的统计窗口。
+func (b *BodyMemoryBudget) Usage() (used, limit int64) {
+	if b == nil {
+		return 0, 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.used, b.limit
+}
+
 // Limit 返回预算上限；未启用时为 0 或负数。
 func (b *BodyMemoryBudget) Limit() int64 {
 	if b == nil {
