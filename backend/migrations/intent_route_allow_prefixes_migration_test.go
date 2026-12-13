@@ -7,7 +7,7 @@ import (
 )
 
 func TestIntentRouteAllowPrefixesMigration(t *testing.T) {
-	content, err := FS.ReadFile("262_intent_route_allow_prefixes.sql")
+	content, err := FS.ReadFile("263_intent_route_allow_prefixes.sql")
 	require.NoError(t, err)
 	sql := string(content)
 	require.Contains(t, sql, "CREATE TABLE IF NOT EXISTS intent_route_allow_prefixes")

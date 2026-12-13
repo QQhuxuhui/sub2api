@@ -68,7 +68,7 @@ func TestIntentAllowPrefixPG_Store(t *testing.T) {
 	var current string
 	require.NoError(t, db.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&current))
 	require.Equal(t, schema, current, "every pooled connection must use the test schema")
-	migration, err := os.ReadFile("../../migrations/262_intent_route_allow_prefixes.sql")
+	migration, err := os.ReadFile("../../migrations/263_intent_route_allow_prefixes.sql")
 	require.NoError(t, err)
 	_, err = db.ExecContext(ctx, string(migration))
 	require.NoError(t, err)
