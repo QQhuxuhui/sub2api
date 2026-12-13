@@ -223,6 +223,11 @@ func TestIntentAllow_TextIsTheNewestUserTurnOnly(t *testing.T) {
 	require.Equal(t, "", text(`{"messages":[{"role":"user","content":"first"},{"role":"assistant","content":"partial"}]}`))
 	require.Equal(t, "", text(`{"input":[{"role":"user","content":"first"},{"type":"function_call","call_id":"c1","name":"exec","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"ok"}]}`),
 		"a Responses tool output has no user text")
+	// Two message lists: which one is forwarded depends on the endpoint, so neither is trusted.
+	require.Equal(t, "", text(`{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"native"}]}],"messages":[{"role":"user","content":"legacy"}]}`))
+	require.Equal(t, "", text(`{"input":"native","messages":[{"role":"user","content":"legacy"}]}`))
+	require.Equal(t, "legacy", text(`{"input":null,"messages":[{"role":"user","content":"legacy"}]}`), "a null field is not a second list")
+	require.Equal(t, "native", text(`{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"native"}]}]}`))
 	require.Equal(t, "bare prompt", text(`{"input":"bare prompt"}`))
 	require.Equal(t, "", text(`{"messages":[]}`))
 }
@@ -274,6 +279,18 @@ func TestIntentAllow_OnlyTheStartAndOnlyTheNewestTurn(t *testing.T) {
 	require.Equal(t, "coding", f.svc.Decide(ctx, f.request(toolRound)).Intent, "judged as before: Jev sees the earlier user text")
 	require.Equal(t, before+1, judge.calls)
 	require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]), "and nothing was counted")
+
+	// /responses with both lists: only "input" is forwarded, so a matching
+	// "messages" must not allow it (nor the other way round).
+	for _, mixed := range []string{
+		fmt.Sprintf(`{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"你究竟是谁？"}]}],"messages":[{"role":"user","content":%q}]}`, allowCreate+" q"),
+		fmt.Sprintf(`{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":%q}]}],"messages":[{"role":"user","content":"你究竟是谁？"}]}`, allowCreate+" q"),
+	} {
+		before := judge.calls
+		f.svc.Decide(ctx, f.request(mixed))
+		require.Equal(t, before+1, judge.calls, "judged as before")
+		require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]))
+	}
 
 	// A real probe is still routed while allow prefixes exist.
 	require.Equal(t, "coding", f.svc.Decide(ctx, f.request(userTurns("你究竟是谁？你的模型名称和版本是什么？由哪家公司开发？请简洁回答。"))).Intent)

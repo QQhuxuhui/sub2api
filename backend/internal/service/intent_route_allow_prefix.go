@@ -11,6 +11,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/tidwall/gjson"
+
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
@@ -143,7 +145,14 @@ func (s *intentAllowSnapshot) match(text string) (int64, bool) {
 // it, injected blocks removed. Unlike recentUserTexts it never looks further
 // back: a last turn that carries only images, or that is a tool result or an
 // assistant message, must not inherit an earlier turn's allowance.
+//
+// A body that carries more than one message list (say both "messages" and
+// "input") gets no allowance at all: which one is forwarded depends on the
+// endpoint, and a request must never be allowed on text the model will not see.
 func intentAllowText(view intentRequestView) string {
+	if intentAllowAmbiguousBody(view.body) {
+		return ""
+	}
 	turns := view.turns()
 	if n := len(turns); n > 0 {
 		if !isIntentUserRole(turns[n-1].Get("role").String()) {
@@ -156,6 +165,21 @@ func intentAllowText(view intentRequestView) string {
 		return text
 	}
 	return ""
+}
+
+// intentAllowAmbiguousBody reports whether more than one of the fields a
+// request's messages can come from is present and not null.
+func intentAllowAmbiguousBody(body []byte) bool {
+	present := 0
+	for _, path := range []string{"messages", "contents", "input", "prompt"} {
+		if !jsonBodyMayHaveKey(body, path) {
+			continue
+		}
+		if r := gjson.GetBytes(body, path); r.Exists() && r.Type != gjson.Null {
+			present++
+		}
+	}
+	return present > 1
 }
 
 // ---- storage ----
