@@ -274,9 +274,12 @@ func NewAggregator(clock func() time.Time, enabled bool) *Aggregator {
 	if clock == nil {
 		clock = time.Now
 	}
-	now := clock()
+	// 去掉单调时钟读数：分钟边界由墙上时间构造，若与带单调读数的时刻混算，
+	// 两种时钟的微小差异会让一个完整分钟的启用时长略小于 60 秒而被误判为 partial。
+	wall := func() time.Time { return clock().Round(0) }
+	now := wall()
 	a := &Aggregator{
-		clock:       clock,
+		clock:       wall,
 		enabled:     enabled,
 		gen:         1,
 		buckets:     make(map[int64]*bucket),

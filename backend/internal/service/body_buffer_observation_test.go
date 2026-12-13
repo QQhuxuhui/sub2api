@@ -22,6 +22,7 @@ type bodyBufferFakeRepo struct {
 	upsertErr []error // 依次消耗；用完后成功
 	block     chan struct{}
 	deletes   []int64
+	listCalls [][2]time.Time
 }
 
 func newBodyBufferFakeRepo() *bodyBufferFakeRepo {
@@ -57,6 +58,7 @@ func (r *bodyBufferFakeRepo) UpsertInstanceSnapshot(ctx context.Context, bucketS
 func (r *bodyBufferFakeRepo) ListMinutes(_ context.Context, start, end time.Time) ([]BodyBufferMinuteRow, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.listCalls = append(r.listCalls, [2]time.Time{start, end})
 	var out []BodyBufferMinuteRow
 	for at, instances := range r.rows {
 		if at.Before(start) || !at.Before(end) {

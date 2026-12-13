@@ -378,6 +378,27 @@ func TestBodyBufferWaitingIntegralSplitsAcrossMinutes(t *testing.T) {
 	require.Zero(t, last.Wait.CallsWithoutSend)
 }
 
+// 分钟边界由墙上时间构造；聚合器内部的时刻必须不带单调时钟读数，否则两种时钟
+// 的微小差异会让完整分钟的启用时长略小于 60 秒而被误判为 partial。
+func TestBodyBufferClockStripsMonotonicReading(t *testing.T) {
+	agg := NewAggregator(nil, true)
+	require.True(t, agg.accountedAt == agg.accountedAt.Round(0), "accountedAt 不得带单调时钟读数")
+	now := agg.now()
+	require.True(t, now == now.Round(0), "聚合器取到的当前时间不得带单调时钟读数")
+
+	// 用带单调读数的真实时刻做时钟，跨过若干分钟后每个完整分钟都恰好 60 秒。
+	base := time.Now()
+	var offset time.Duration
+	clocked := NewAggregator(func() time.Time { return base.Add(offset) }, true)
+	offset = 3*time.Minute + 10*time.Second
+	snaps := clocked.Seal(false)
+	require.GreaterOrEqual(t, len(snaps), 3)
+	for _, snap := range snaps[1:] {
+		require.False(t, snap.Partial, snap.Minute.String())
+		require.Equal(t, float64(60), snap.EnabledSeconds)
+	}
+}
+
 func TestBodyBufferWaitHistogramIndex(t *testing.T) {
 	require.Equal(t, 0, waitHistogramIndex(0))
 	require.Equal(t, 0, waitHistogramIndex(1000))

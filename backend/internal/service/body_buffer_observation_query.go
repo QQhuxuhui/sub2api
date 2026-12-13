@@ -24,6 +24,8 @@ const (
 	// bodyBufferPresenceLookback 是判定「应到进程」的回看时长：此前这么久内出现
 	// 过、之后没有写出 final 快照的进程，在当前分钟应当有快照。
 	bodyBufferPresenceLookback = 10 * time.Minute
+	// bodyBufferQueryChunk 是查询时每次从库里读取的时间跨度。
+	bodyBufferQueryChunk = 6 * time.Hour
 	// BodyBufferFamilyAll 表示不按入口族筛选。
 	BodyBufferFamilyAll = "all"
 )
@@ -189,14 +191,23 @@ func (s *BodyBufferObservationService) Metrics(ctx context.Context, q BodyBuffer
 		return nil, ErrBodyBufferInvalidRange
 	}
 
-	rows, err := s.repo.ListMinutes(ctx, start.Add(-bodyBufferPresenceLookback), end)
-	if err != nil {
-		return nil, err
+	// 分段读取并逐分钟合并：只保留合并后的每分钟结果，原始 JSON 随每段释放，
+	// 七天、高基数的查询不会把整段明细同时留在内存里。
+	merger := newBodyBufferMerger(start, end, q.GroupID, familyName)
+	for chunkStart := start.Add(-bodyBufferPresenceLookback); chunkStart.Before(end); chunkStart = chunkStart.Add(bodyBufferQueryChunk) {
+		chunkEnd := chunkStart.Add(bodyBufferQueryChunk)
+		if chunkEnd.After(end) {
+			chunkEnd = end
+		}
+		rows, err := s.repo.ListMinutes(ctx, chunkStart, chunkEnd)
+		if err != nil {
+			return nil, err
+		}
+		if err := merger.addChunk(rows, chunkStart, chunkEnd); err != nil {
+			return nil, err
+		}
 	}
-	minutes, err := mergeBodyBufferMinutes(rows, start, end, q.GroupID, familyName)
-	if err != nil {
-		return nil, err
-	}
+	minutes := merger.out
 
 	bucketSeconds := bodyBufferBucketSeconds(end.Sub(start))
 	out := &BodyBufferMetrics{
@@ -241,13 +252,14 @@ func (s *BodyBufferObservationService) Metrics(ctx context.Context, q BodyBuffer
 	out.Summary.MinutesExpected = total.expected
 	out.Summary.MinutesPresent = total.present
 	if data := total.pointData(); data != nil {
-		out.Summary.Sizes = data.Sizes
+		// 摘要固定用 http_body 口径（仍受分组筛选），不随图表的 family 筛选变化。
+		out.Summary.Sizes = total.summarySizes
 		out.Summary.Retry = data.Retry
 		out.Summary.Wait = data.Wait
 		out.Summary.Mem = data.Mem
-		out.Summary.UnknownSizeRejected = data.Sizes.Unknown.Rejected()
-		if data.Sizes.GT5M.Requests > 0 {
-			rate := float64(data.Sizes.GT5M.Rejected()) / float64(data.Sizes.GT5M.Requests)
+		out.Summary.UnknownSizeRejected = total.summarySizes.Unknown.Rejected()
+		if large := total.summarySizes.GT5M; large.Requests > 0 {
+			rate := float64(large.Rejected()) / float64(large.Requests)
 			out.Summary.LargeRejectRate = &rate
 		}
 	}
@@ -262,10 +274,34 @@ type bodyBufferMinute struct {
 	incomplete bool // 含 partial 快照，或用到的明细被截断
 
 	sizes BodyBufferSizeCells
-	retry bodyobs.RetryCell
-	wait  bodyobs.WaitStats
+	// summarySizes 固定是 http_body 口径（仍受分组筛选），供摘要使用。
+	summarySizes BodyBufferSizeCells
+	retry        bodyobs.RetryCell
+	wait         bodyobs.WaitStats
 
 	budgetUsed, budgetLimit, heap, container *float64
+}
+
+// bodyBufferQuerySnapshot 是查询用的快照视图：不含入口明细（查询从不使用），分组
+// 明细保持原始 JSON，只有带分组的查询才解码。
+type bodyBufferQuerySnapshot struct {
+	Host          string             `json:"host"`
+	PID           int                `json:"pid"`
+	ProcStartedAt time.Time          `json:"proc_started_at"`
+	Cgroup        string             `json:"cgroup"`
+	Final         bool               `json:"final"`
+	SampledAt     *time.Time         `json:"sampled_at"`
+	Mem           *bodyobs.MemSample `json:"mem"`
+	Partial       bool               `json:"partial"`
+
+	Totals      []bodyobs.TotalEntry `json:"totals"`
+	Groups      json.RawMessage      `json:"groups"`
+	RetryTotal  bodyobs.RetryCell    `json:"retry_total"`
+	RetryGroups json.RawMessage      `json:"retry_groups"`
+	Wait        bodyobs.WaitStats    `json:"wait"`
+
+	GroupsTruncated      bool `json:"groups_truncated"`
+	RetryGroupsTruncated bool `json:"retry_groups_truncated"`
 }
 
 type bodyBufferProcKey struct {
@@ -274,45 +310,69 @@ type bodyBufferProcKey struct {
 	startedAt int64
 }
 
-func bodyBufferProcKeyOf(snap bodyobs.Snapshot) bodyBufferProcKey {
+func bodyBufferProcKeyOf(snap bodyBufferQuerySnapshot) bodyBufferProcKey {
 	return bodyBufferProcKey{host: snap.Host, pid: snap.PID, startedAt: snap.ProcStartedAt.UnixNano()}
 }
 
-// mergeBodyBufferMinutes 把行合并成按分钟索引的结果。rows 需要覆盖
-// [start-回看时长, end) 并按时间升序。
-func mergeBodyBufferMinutes(rows []BodyBufferMinuteRow, start, end time.Time, groupID *int64, familyName string) (map[time.Time]*bodyBufferMinute, error) {
-	byMinute := make(map[time.Time][]bodyobs.Snapshot, len(rows))
+// bodyBufferMerger 按时间顺序逐分钟合并快照。跨段保留的状态只有「应到进程」表
+// 与已经合并好的每分钟结果。
+type bodyBufferMerger struct {
+	start, end time.Time
+	groupID    *int64
+	family     string
+	// lastSeen 记录每个进程最近一次出现的分钟；写出 final 快照的进程被移除。
+	lastSeen map[bodyBufferProcKey]time.Time
+	out      map[time.Time]*bodyBufferMinute
+}
+
+func newBodyBufferMerger(start, end time.Time, groupID *int64, family string) *bodyBufferMerger {
+	return &bodyBufferMerger{
+		start:    start,
+		end:      end,
+		groupID:  groupID,
+		family:   family,
+		lastSeen: make(map[bodyBufferProcKey]time.Time),
+		out:      make(map[time.Time]*bodyBufferMinute),
+	}
+}
+
+// addChunk 合并 [chunkStart, chunkEnd) 这一段。各段必须按时间顺序、首尾相接地
+// 传入，第一段从 start-回看时长 开始。
+func (m *bodyBufferMerger) addChunk(rows []BodyBufferMinuteRow, chunkStart, chunkEnd time.Time) error {
+	byMinute := make(map[time.Time]map[string]json.RawMessage, len(rows))
 	for _, row := range rows {
-		snaps := make([]bodyobs.Snapshot, 0, len(row.Instances))
-		ids := make([]string, 0, len(row.Instances))
-		for id := range row.Instances {
+		byMinute[row.BucketStart.UTC().Truncate(time.Minute)] = row.Instances
+	}
+	for at := chunkStart; at.Before(chunkEnd); at = at.Add(time.Minute) {
+		instances := byMinute[at]
+		delete(byMinute, at) // 尽早释放这一分钟的原始 JSON
+		ids := make([]string, 0, len(instances))
+		for id := range instances {
 			ids = append(ids, id)
 		}
 		sort.Strings(ids)
+		snaps := make([]bodyBufferQuerySnapshot, 0, len(ids))
 		for _, id := range ids {
-			var snap bodyobs.Snapshot
-			if err := json.Unmarshal(row.Instances[id], &snap); err != nil {
-				return nil, err
+			var snap bodyBufferQuerySnapshot
+			if err := json.Unmarshal(instances[id], &snap); err != nil {
+				return err
+			}
+			if at.Before(m.start) || m.groupID == nil {
+				// 回看段只用来判定应到进程；不带分组的查询不需要分组明细。
+				snap.Groups, snap.RetryGroups = nil, nil
 			}
 			snaps = append(snaps, snap)
 		}
-		byMinute[row.BucketStart.UTC().Truncate(time.Minute)] = snaps
-	}
 
-	// lastSeen 记录每个进程最近一次出现的分钟；写出 final 快照的进程被移除。
-	lastSeen := make(map[bodyBufferProcKey]time.Time)
-	out := make(map[time.Time]*bodyBufferMinute)
-	for m := start.Add(-bodyBufferPresenceLookback); m.Before(end); m = m.Add(time.Minute) {
-		snaps := byMinute[m]
 		present := make(map[bodyBufferProcKey]bool, len(snaps))
 		for _, snap := range snaps {
 			present[bodyBufferProcKeyOf(snap)] = true
 		}
 		complete := len(snaps) > 0
-		for key, seen := range lastSeen {
-			if m.Sub(seen) > bodyBufferPresenceLookback {
+		for key, seen := range m.lastSeen {
+			if at.Sub(seen) > bodyBufferPresenceLookback {
 				// 连续缺席超过回看时长且没有 final 快照：视为已异常退出。
-				delete(lastSeen, key)
+				delete(m.lastSeen, key)
 				continue
 			}
 			if !present[key] {
@@ -322,51 +382,68 @@ func mergeBodyBufferMinutes(rows []BodyBufferMinuteRow, start, end time.Time, gr
 		for _, snap := range snaps {
 			key := bodyBufferProcKeyOf(snap)
 			if snap.Final {
-				delete(lastSeen, key)
+				delete(m.lastSeen, key)
 			} else {
-				lastSeen[key] = m
+				m.lastSeen[key] = at
 			}
 		}
-		if m.Before(start) {
+		if at.Before(m.start) {
 			continue
 		}
 		minute := &bodyBufferMinute{hasSnapshot: len(snaps) > 0, complete: complete}
 		if len(snaps) > 0 {
-			mergeBodyBufferSnapshots(minute, snaps, groupID, familyName)
+			if err := m.mergeSnapshots(minute, snaps); err != nil {
+				return err
+			}
 		}
-		out[m] = minute
+		m.out[at] = minute
 	}
-	return out, nil
+	return nil
 }
 
-func mergeBodyBufferSnapshots(minute *bodyBufferMinute, snaps []bodyobs.Snapshot, groupID *int64, familyName string) {
-	familyMatch := func(name string) bool { return familyName == BodyBufferFamilyAll || name == familyName }
+func (m *bodyBufferMerger) mergeSnapshots(minute *bodyBufferMinute, snaps []bodyBufferQuerySnapshot) error {
+	httpBody := bodyobs.FamilyHTTPBody.String()
+	addCell := func(family, sizeName string, cell bodyobs.Cell) {
+		size, _ := bodyobs.ParseSizeBucket(sizeName)
+		if m.family == BodyBufferFamilyAll || family == m.family {
+			minute.sizes.cell(size).Add(cell)
+		}
+		if family == httpBody {
+			minute.summarySizes.cell(size).Add(cell)
+		}
+	}
 	for _, snap := range snaps {
 		if snap.Partial {
 			minute.incomplete = true
 		}
-		if groupID == nil {
+		if m.groupID == nil {
 			for _, e := range snap.Totals {
-				if !familyMatch(e.Family) {
-					continue
-				}
-				size, _ := bodyobs.ParseSizeBucket(e.Size)
-				minute.sizes.cell(size).Add(e.Cell)
+				addCell(e.Family, e.Size, e.Cell)
 			}
 			minute.retry.Add(snap.RetryTotal)
 		} else {
 			if snap.GroupsTruncated || snap.RetryGroupsTruncated {
 				minute.incomplete = true
 			}
-			for _, e := range snap.Groups {
-				if e.Group != *groupID || !familyMatch(e.Family) {
-					continue
+			var groups []bodyobs.GroupEntry
+			if len(snap.Groups) > 0 {
+				if err := json.Unmarshal(snap.Groups, &groups); err != nil {
+					return err
 				}
-				size, _ := bodyobs.ParseSizeBucket(e.Size)
-				minute.sizes.cell(size).Add(e.Cell)
 			}
-			for _, e := range snap.RetryGroups {
-				if e.Group == *groupID {
+			for _, e := range groups {
+				if e.Group == *m.groupID {
+					addCell(e.Family, e.Size, e.Cell)
+				}
+			}
+			var retryGroups []bodyobs.RetryGroupEntry
+			if len(snap.RetryGroups) > 0 {
+				if err := json.Unmarshal(snap.RetryGroups, &retryGroups); err != nil {
+					return err
+				}
+			}
+			for _, e := range retryGroups {
+				if e.Group == *m.groupID {
 					minute.retry.Add(e.RetryCell)
 				}
 			}
@@ -374,53 +451,26 @@ func mergeBodyBufferSnapshots(minute *bodyBufferMinute, snaps []bodyobs.Snapshot
 		minute.wait.Add(snap.Wait)
 	}
 	mergeBodyBufferMemory(minute, snaps)
+	return nil
 }
 
 // mergeBodyBufferMemory 合并一个分钟内各快照的内存样本。
 //
-// 进程级指标（预算、Go 堆）按进程相加；final 快照（进程退出时写出）若同机另有
-// 采样更晚的快照则不计，避免同机先停后启重复计。容器内存按 host+cgroup 去重，
-// 同一 cgroup 只取采样最晚的一份；cgroup 为空时按进程区分。
-func mergeBodyBufferMemory(minute *bodyBufferMinute, snaps []bodyobs.Snapshot) {
-	type sample struct {
-		snap bodyobs.Snapshot
-		at   time.Time
-	}
-	var samples []sample
+// 先排除被取代的快照：final 快照（进程退出时写出）若同机另有采样更晚的快照则
+// 不计，避免同机先停后启重复计。其余每个进程都必须带内存样本，否则这一分钟的
+// 三层内存整体缺测——只用部分进程的用量会低估总量（例如某进程封桶被延迟，那
+// 一分钟只有计数没有内存样本）。
+//
+// 进程级指标（预算、Go 堆）按进程相加。容器内存按 host+cgroup 去重，同一 cgroup
+// 只取采样最晚的一份；cgroup 为空时按进程区分；任一 cgroup 读不到则该层缺测。
+func mergeBodyBufferMemory(minute *bodyBufferMinute, snaps []bodyBufferQuerySnapshot) {
 	latestByHost := make(map[string]time.Time)
 	for _, snap := range snaps {
 		if snap.Mem == nil || snap.SampledAt == nil {
 			continue
 		}
-		samples = append(samples, sample{snap: snap, at: *snap.SampledAt})
 		if snap.SampledAt.After(latestByHost[snap.Host]) {
 			latestByHost[snap.Host] = *snap.SampledAt
-		}
-	}
-	if len(samples) == 0 {
-		return
-	}
-
-	var used, limit, heap float64
-	heapOK := true
-	counted := 0
-	for _, sm := range samples {
-		if sm.snap.Final && latestByHost[sm.snap.Host].After(sm.at) {
-			continue
-		}
-		counted++
-		used += float64(sm.snap.Mem.BudgetUsed)
-		limit += float64(sm.snap.Mem.BudgetLimit)
-		if sm.snap.Mem.HeapObjects == nil {
-			heapOK = false
-		} else {
-			heap += float64(*sm.snap.Mem.HeapObjects)
-		}
-	}
-	if counted > 0 {
-		minute.budgetUsed, minute.budgetLimit = &used, &limit
-		if heapOK {
-			minute.heap = &heap
 		}
 	}
 
@@ -429,28 +479,53 @@ func mergeBodyBufferMemory(minute *bodyBufferMinute, snaps []bodyobs.Snapshot) {
 		cgroup string
 		proc   bodyBufferProcKey
 	}
-	latest := make(map[cgroupKey]sample)
-	for _, sm := range samples {
-		key := cgroupKey{host: sm.snap.Host, cgroup: sm.snap.Cgroup}
-		if sm.snap.Cgroup == "" {
-			key.proc = bodyBufferProcKeyOf(sm.snap)
-		}
-		if cur, ok := latest[key]; !ok || sm.at.After(cur.at) {
-			latest[key] = sm
-		}
+	type cgroupSample struct {
+		at        time.Time
+		container *int64
 	}
-	var container float64
-	containerOK := true
-	for _, sm := range latest {
-		if sm.snap.Mem.Container == nil {
-			containerOK = false
+	var used, limit, heap float64
+	heapOK := true
+	counted := 0
+	latest := make(map[cgroupKey]cgroupSample)
+	for _, snap := range snaps {
+		if snap.Mem == nil || snap.SampledAt == nil {
+			// 有进程没有内存样本：这一分钟的内存不完整，整体缺测。
+			return
+		}
+		if snap.Final && latestByHost[snap.Host].After(*snap.SampledAt) {
 			continue
 		}
-		container += float64(*sm.snap.Mem.Container)
+		counted++
+		used += float64(snap.Mem.BudgetUsed)
+		limit += float64(snap.Mem.BudgetLimit)
+		if snap.Mem.HeapObjects == nil {
+			heapOK = false
+		} else {
+			heap += float64(*snap.Mem.HeapObjects)
+		}
+		key := cgroupKey{host: snap.Host, cgroup: snap.Cgroup}
+		if snap.Cgroup == "" {
+			key.proc = bodyBufferProcKeyOf(snap)
+		}
+		if cur, ok := latest[key]; !ok || snap.SampledAt.After(cur.at) {
+			latest[key] = cgroupSample{at: *snap.SampledAt, container: snap.Mem.Container}
+		}
 	}
-	if containerOK {
-		minute.container = &container
+	if counted == 0 {
+		return
 	}
+	minute.budgetUsed, minute.budgetLimit = &used, &limit
+	if heapOK {
+		minute.heap = &heap
+	}
+	var container float64
+	for _, sm := range latest {
+		if sm.container == nil {
+			return
+		}
+		container += float64(*sm.container)
+	}
+	minute.container = &container
 }
 
 type bodyBufferGaugeAcc struct {
@@ -484,9 +559,10 @@ type bodyBufferAccumulator struct {
 	incomplete bool
 	hasData    bool
 
-	sizes BodyBufferSizeCells
-	retry bodyobs.RetryCell
-	wait  bodyobs.WaitStats
+	sizes        BodyBufferSizeCells
+	summarySizes BodyBufferSizeCells
+	retry        bodyobs.RetryCell
+	wait         bodyobs.WaitStats
 
 	budgetUsed, budgetLimit, heap, container bodyBufferGaugeAcc
 }
@@ -504,6 +580,7 @@ func (a *bodyBufferAccumulator) addMinute(m *bodyBufferMinute) {
 	}
 	// 计数是真实发生的，缺少应到进程时仍然累加，由 incomplete 标明不完整。
 	a.sizes.add(m.sizes)
+	a.summarySizes.add(m.summarySizes)
 	a.retry.Add(m.retry)
 	a.wait.Add(m.wait)
 	if !m.complete {

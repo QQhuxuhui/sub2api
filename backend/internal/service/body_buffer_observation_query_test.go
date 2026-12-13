@@ -148,11 +148,17 @@ func TestBodyBufferMetricsFamilyGroupAndRates(t *testing.T) {
 	q.Family = "google"
 	google := bbMetrics(t, repo, now, q)
 	require.Equal(t, int64(50), google.Points[0].Data.Sizes.GT5M.Requests)
+	// 摘要固定用 http_body 口径，不随图表的 family 筛选变化。
+	require.Equal(t, int64(10), google.Summary.Sizes.GT5M.Requests)
+	require.InDelta(t, 0.4, *google.Summary.LargeRejectRate, 1e-9)
+	require.Equal(t, int64(3), google.Summary.UnknownSizeRejected)
 	require.InDelta(t, 0.5, *google.Points[0].Data.Retry.SuccessRate, 1e-9, "重试序列不受 family 影响")
 
 	q.Family = BodyBufferFamilyAll
 	everything := bbMetrics(t, repo, now, q)
 	require.Equal(t, int64(60), everything.Points[0].Data.Sizes.GT5M.Requests)
+	require.Equal(t, int64(10), everything.Summary.Sizes.GT5M.Requests)
+	require.InDelta(t, 0.4, *everything.Summary.LargeRejectRate, 1e-9)
 
 	// 分组筛选只作用于请求、拒绝、重试；等待与内存是全局的。
 	q.Family = ""
@@ -165,6 +171,8 @@ func TestBodyBufferMetricsFamilyGroupAndRates(t *testing.T) {
 	require.Equal(t, int64(10), gd.Wait.Paired)
 	require.InDelta(t, 400, *gd.Mem.BudgetUsed.Peak, 1e-9)
 	require.False(t, group.Points[0].Incomplete)
+	require.Equal(t, int64(8), group.Summary.Sizes.GT5M.Requests, "摘要仍受分组筛选")
+	require.InDelta(t, 0.25, *group.Summary.LargeRejectRate, 1e-9)
 
 	q.GroupID = bbInt64(777)
 	none := bbMetrics(t, repo, now, q)
@@ -255,6 +263,24 @@ func TestBodyBufferMetricsMemoryMerge(t *testing.T) {
 		require.Nil(t, data.Mem.Container.Peak)
 		require.Zero(t, data.Mem.Container.Samples)
 		require.InDelta(t, 400, *data.Mem.BudgetUsed.Peak, 1e-9)
+	})
+
+	t.Run("一台正常、一台封桶延迟：那一分钟的内存整体缺测", func(t *testing.T) {
+		repo := newBodyBufferFakeRepo()
+		a := bbSnap(bbProcA, bodyBufferT0, 400, 2000, 1<<30)
+		a.Totals = []bodyobs.TotalEntry{{Family: "http_body", Size: "le_1m", Cell: bodyobs.Cell{Requests: 2}}}
+		// B 的封桶被延迟：这一分钟只有计数，没有内存样本。
+		delayed := bodyobs.Snapshot{Host: bbProcB.host, PID: bbProcB.pid, ProcStartedAt: bbProcB.started, Cgroup: bbProcB.cgroup}
+		delayed.Totals = []bodyobs.TotalEntry{{Family: "http_body", Size: "le_1m", Cell: bodyobs.Cell{Requests: 3}}}
+		repo.put(t, bodyBufferT0, bbProcA.id, a)
+		repo.put(t, bodyBufferT0, bbProcB.id, delayed)
+
+		point := bbMetrics(t, repo, now, q).Points[0]
+		require.Equal(t, int64(5), point.Data.Sizes.LE1M.Requests, "计数照常相加")
+		require.Nil(t, point.Data.Mem.BudgetUsed.Peak, "只有部分进程的用量不得当成总量")
+		require.Nil(t, point.Data.Mem.HeapObjects.Peak)
+		require.Nil(t, point.Data.Mem.Container.Peak)
+		require.Zero(t, point.Data.Mem.Container.Samples)
 	})
 
 	t.Run("没有内存样本的分钟不参与内存统计", func(t *testing.T) {
@@ -352,6 +378,43 @@ func TestBodyBufferMetricsInstanceCoverage(t *testing.T) {
 		require.Equal(t, 1, out.Summary.IncompletePoints)
 		require.Equal(t, 179, out.Summary.MinutesPresent)
 	})
+}
+
+// 长区间分段读取：每段首尾相接、不重不漏，结果与一次读完一致。
+func TestBodyBufferMetricsReadsInChunks(t *testing.T) {
+	repo := newBodyBufferFakeRepo()
+	start := bodyBufferT0
+	end := start.Add(25 * time.Hour)
+	// 在每个分段边界两侧各放一分钟数据，另外跨边界放一个只在边界前出现的进程。
+	marks := []time.Time{
+		start, start.Add(bodyBufferQueryChunk - bodyBufferPresenceLookback - time.Minute),
+		start.Add(bodyBufferQueryChunk - bodyBufferPresenceLookback), end.Add(-time.Minute),
+	}
+	for _, at := range marks {
+		snap := bbSnap(bbProcA, at, 100, 100, 100)
+		snap.Totals = []bodyobs.TotalEntry{{Family: "http_body", Size: "gt_5m", Cell: bodyobs.Cell{Requests: 1, RejectPatch: 1}}}
+		repo.put(t, at, bbProcA.id, snap)
+	}
+	boundary := marks[1]
+	repo.put(t, boundary, bbProcB.id, bbSnap(bbProcB, boundary, 50, 50, 50))
+
+	svc, _ := newBodyBufferTestService(repo, &bodyBufferFakeSettings{}, end.Add(time.Second))
+	out, err := svc.Metrics(context.Background(), BodyBufferMetricsQuery{Start: start, End: end})
+	require.NoError(t, err)
+
+	require.GreaterOrEqual(t, len(repo.listCalls), 5)
+	require.Equal(t, start.Add(-bodyBufferPresenceLookback), repo.listCalls[0][0])
+	for i := 1; i < len(repo.listCalls); i++ {
+		require.Equal(t, repo.listCalls[i-1][1], repo.listCalls[i][0], "分段必须首尾相接")
+		require.LessOrEqual(t, repo.listCalls[i][1].Sub(repo.listCalls[i][0]), bodyBufferQueryChunk)
+	}
+	require.Equal(t, end, repo.listCalls[len(repo.listCalls)-1][1])
+
+	require.Equal(t, int64(len(marks)), out.Summary.Sizes.GT5M.Requests)
+	require.Equal(t, int64(len(marks)), out.Summary.Sizes.GT5M.RejectPatch)
+	require.Equal(t, 3600, out.BucketSeconds)
+	// 应到进程的状态要跨分段保留：B 在边界前出现过一次，边界后的那一分钟算不完整。
+	require.Equal(t, len(marks)-1, out.Summary.MinutesPresent)
 }
 
 func TestBodyBufferWaitQuantile(t *testing.T) {
