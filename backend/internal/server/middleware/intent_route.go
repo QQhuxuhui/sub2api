@@ -10,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -69,14 +70,27 @@ func applyIntentRoute(c *gin.Context, router *service.IntentRouterService) bool 
 		return false
 	}
 
-	original := c.Request.Body
-	body, err := io.ReadAll(io.LimitReader(original, router.MaxBodyBytes()+1))
-	// Whatever was read goes back in front of whatever is left, so the
-	// handler sees the untouched stream — including its own read errors
-	// (such as the body size limit) at the point they would have occurred.
-	c.Request.Body = &replayReadCloser{Reader: io.MultiReader(bytes.NewReader(body), original), closer: original}
-	if err != nil || int64(len(body)) > router.MaxBodyBytes() {
-		return false
+	var body []byte
+	if preread, ok := c.Request.Body.(*httputil.PrereadBody); ok {
+		// The gateway already holds the whole body in memory. Borrow it and
+		// leave Body alone: replacing it would hide the preread body from the
+		// handler, which would then read — and charge the request body budget
+		// for — a second copy of the same bytes.
+		body = preread.Bytes()
+		if int64(len(body)) > router.MaxBodyBytes() {
+			return false
+		}
+	} else {
+		original := c.Request.Body
+		read, err := io.ReadAll(io.LimitReader(original, router.MaxBodyBytes()+1))
+		// Whatever was read goes back in front of whatever is left, so the
+		// handler sees the untouched stream — including its own read errors
+		// (such as the body size limit) at the point they would have occurred.
+		c.Request.Body = &replayReadCloser{Reader: io.MultiReader(bytes.NewReader(read), original), closer: original}
+		if err != nil || int64(len(read)) > router.MaxBodyBytes() {
+			return false
+		}
+		body = read
 	}
 
 	clientRequestID, _ := ctx.Value(ctxkey.ClientRequestID).(string)
