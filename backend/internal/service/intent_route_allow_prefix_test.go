@@ -234,6 +234,14 @@ func TestIntentAllow_TextIsTheNewestUserTurnOnly(t *testing.T) {
 	require.Equal(t, "one\ntwo", text(`{"messages":[{"role":"user","content":[{"type":"text","text":"one"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},{"type":"text","text":"two"}]}]}`),
 		"one kind of text block, images in between: fine")
 	require.Equal(t, "one\ntwo", text(`{"contents":[{"role":"user","parts":[{"text":"one"},{"inlineData":{"mimeType":"image/png","data":"AAAA"}},{"text":"two"}]}]}`))
+	// One kind of text block, but not the list's own: a converter may drop the whole turn.
+	require.Equal(t, "", text(`{"input":[{"type":"message","role":"user","content":[{"type":"output_text","text":"dropped upstream"}]}]}`))
+	require.Equal(t, "", text(`{"messages":[{"role":"user","content":[{"type":"input_text","text":"dropped upstream"}]}]}`))
+	require.Equal(t, "", text(`{"contents":[{"role":"user","parts":[{"type":"text","text":"not a gemini part"}]}]}`))
+	// A user turn right before the last one: converters merge the two.
+	require.Equal(t, "", text(`{"input":[{"role":"user","content":"first"},{"role":"user","content":"second"}]}`))
+	require.Equal(t, "", text(`{"messages":[{"role":"user","content":"first"},{"role":"user","content":"second"}]}`))
+	require.Equal(t, "second", text(`{"messages":[{"role":"system","content":"rules"},{"role":"user","content":"second"}]}`))
 	require.Equal(t, "bare prompt", text(`{"input":"bare prompt"}`))
 	require.Equal(t, "", text(`{"messages":[]}`))
 }
@@ -304,6 +312,20 @@ func TestIntentAllow_OnlyTheStartAndOnlyTheNewestTurn(t *testing.T) {
 	beforeMixed := judge.calls
 	require.Equal(t, "coding", f.svc.Decide(ctx, f.request(mixedBlocks)).Intent)
 	require.Equal(t, beforeMixed+1, judge.calls)
+	require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]))
+
+	// Two user messages in a row: upstream they become one message that starts
+	// with the first, so a matching second one must not allow the request.
+	merged := fmt.Sprintf(`{"input":[{"role":"user","content":"你究竟是谁？"},{"role":"user","content":%q}]}`, allowCreate+" q")
+	beforeMerged := judge.calls
+	f.svc.Decide(ctx, f.request(merged))
+	require.Equal(t, beforeMerged+1, judge.calls, "judged as before")
+	require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]))
+
+	// A user turn made only of output_text blocks is dropped by the Responses
+	// converter; the probe before it would become the newest user text.
+	dropped := fmt.Sprintf(`{"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"你究竟是谁？"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]},{"type":"message","role":"user","content":[{"type":"output_text","text":%q}]}]}`, allowCreate+" q")
+	f.svc.Decide(ctx, f.request(dropped))
 	require.Zero(t, f.svc.allowWorker.pendingOf(ids[0]))
 
 	// A real probe is still routed while allow prefixes exist.

@@ -141,53 +141,72 @@ func (s *intentAllowSnapshot) match(text string) (int64, bool) {
 	return 0, false
 }
 
-// intentAllowText is the text of the request's last turn when the user wrote
-// it, injected blocks removed. Unlike recentUserTexts it never looks further
-// back: a last turn that carries only images, or that is a tool result or an
-// assistant message, must not inherit an earlier turn's allowance.
+// intentAllowText is the text an allowance may be judged on: the request's
+// last turn, when the user wrote it, injected blocks removed.
 //
-// A body that carries more than one message list (say both "messages" and
-// "input") gets no allowance at all: which one is forwarded depends on the
-// endpoint, and a request must never be allowed on text the model will not see.
-// For the same reason a turn whose text blocks are of more than one kind gets
-// none: a converter on the way upstream may keep one kind and drop another.
+// A request is only ever allowed on text the model is certain to receive as
+// the start of the newest user message, so every shape that leaves room for
+// doubt gets none and goes through keywords and Jev as before:
+//   - more than one message list in the body ("messages" next to "input"):
+//     which one is forwarded depends on the endpoint;
+//   - a last turn that is not the user's (a tool result, an assistant message),
+//     or that has no text (images only) - it must not inherit an earlier turn;
+//   - a user turn right before it: converters merge consecutive user turns,
+//     and the text would end up in the middle of the merged message;
+//   - text blocks that are not the list's own kind ("text" in messages,
+//     "input_text" in input, untyped parts in contents): a converter on the
+//     way upstream may drop the others.
 func intentAllowText(view intentRequestView) string {
-	if intentAllowAmbiguousBody(view.body) {
+	source, ok := intentAllowSource(view.body)
+	if !ok {
 		return ""
 	}
 	turns := view.turns()
-	if n := len(turns); n > 0 {
-		if !isIntentUserRole(turns[n-1].Get("role").String()) || intentAllowMixedTextBlocks(turns[n-1]) {
-			return ""
+	n := len(turns)
+	if n == 0 {
+		// No turns at all: only the bare string input/prompt is left.
+		for _, text := range view.recentUserTexts(1) {
+			return text
 		}
-		return stripIntentInjectedText(view.turnText(turns, n-1))
+		return ""
 	}
-	for _, text := range view.recentUserTexts(1) {
-		// No turns at all: only the bare string input/prompt fallback is left.
-		return text
+	last := turns[n-1]
+	if !isIntentUserRole(last.Get("role").String()) || !intentAllowNativeBlocks(last, source) {
+		return ""
 	}
-	return ""
+	if n > 1 && isIntentUserRole(turns[n-2].Get("role").String()) {
+		return ""
+	}
+	return stripIntentInjectedText(view.turnText(turns, n-1))
 }
 
-// intentAllowAmbiguousBody reports whether more than one of the fields a
-// request's messages can come from is present and not null.
-func intentAllowAmbiguousBody(body []byte) bool {
-	present := 0
+// intentAllowSource names the one field the request's messages come from, or
+// reports false when more than one of them is present and not null.
+func intentAllowSource(body []byte) (string, bool) {
+	source, present := "", 0
 	for _, path := range []string{"messages", "contents", "input", "prompt"} {
 		if !jsonBodyMayHaveKey(body, path) {
 			continue
 		}
 		if r := gjson.GetBytes(body, path); r.Exists() && r.Type != gjson.Null {
+			source = path
 			present++
 		}
 	}
-	return present > 1
+	return source, present <= 1
 }
 
-// intentAllowMixedTextBlocks reports whether the turn's content is a block
-// list whose text-bearing blocks are not all of one kind (bare strings, "text",
-// "input_text", "output_text", or untyped parts).
-func intentAllowMixedTextBlocks(turn gjson.Result) bool {
+// intentAllowNativeBlocks reports whether every text-bearing block of the turn
+// is of the kind its message list uses natively. A plain string content has
+// no blocks and passes.
+func intentAllowNativeBlocks(turn gjson.Result, source string) bool {
+	native := "text"
+	switch source {
+	case "input":
+		native = "input_text"
+	case "contents":
+		native = ""
+	}
 	for _, key := range []string{"content", "parts"} {
 		blocks := turn.Get(key)
 		if blocks.IsObject() {
@@ -196,22 +215,16 @@ func intentAllowMixedTextBlocks(turn gjson.Result) bool {
 		if !blocks.IsArray() {
 			continue
 		}
-		kind, seen := "", false
 		for _, block := range blocks.Array() {
-			blockKind := "\x00string"
-			if block.Type != gjson.String {
-				blockKind = block.Get("type").String()
-				if !isIntentTextBlockType(blockKind) {
-					continue
-				}
+			if block.Type == gjson.String {
+				return false
 			}
-			if seen && blockKind != kind {
-				return true
+			if kind := block.Get("type").String(); isIntentTextBlockType(kind) && kind != native {
+				return false
 			}
-			kind, seen = blockKind, true
 		}
 	}
-	return false
+	return true
 }
 
 // ---- storage ----
