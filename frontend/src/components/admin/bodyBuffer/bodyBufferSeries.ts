@@ -8,7 +8,8 @@ import type {
   BodyBufferPoint,
   BodyBufferRecent,
   BodyBufferSizeCells,
-  BodyBufferSummary
+  BodyBufferSummary,
+  BodySpillStatus
 } from '@/api/admin/bodyBuffer'
 
 export type SeriesValue = number | null
@@ -32,6 +33,8 @@ export interface BodyBufferSeries {
   wait: { p50: SeriesValue[]; p90: SeriesValue[] }
   /** 百分比 0–100 */
   retry: SeriesValue[]
+  /** 落盘：saved 是盘上原文（GiB，即省下的内存）；其余是各展示桶内的次数 */
+  spill: { hasData: boolean; saved: SeriesValue[]; released: SeriesValue[]; readbacks: SeriesValue[]; faults: SeriesValue[] }
 }
 
 function isNumber(value: unknown): value is number {
@@ -50,10 +53,10 @@ export function ratioToPercent(ratio: number | null | undefined): SeriesValue {
   return isNumber(ratio) ? ratio * 100 : null
 }
 
-/** 一个计数格的预算拒绝数 = 入口 + 交接 + 改写。 */
+/** 一个计数格的预算拒绝数 = 入口 + 交接 + 改写 + 读回。 */
 export function cellRejected(cell: BodyBufferCell | null | undefined): number {
   if (!cell) return 0
-  return (cell.ri || 0) + (cell.rh || 0) + (cell.rp || 0)
+  return (cell.ri || 0) + (cell.rh || 0) + (cell.rp || 0) + (cell.rr || 0)
 }
 
 /** 被拒比例（0–1）；没有请求时为 null。 */
@@ -71,7 +74,8 @@ export function buildBodyBufferSeries(points: BodyBufferPoint[] | null | undefin
     memory: { budget: [], limit: [], heap: [], container: [] },
     reject: { le1m: [], le5m: [], gt5m: [] },
     wait: { p50: [], p90: [] },
-    retry: []
+    retry: [],
+    spill: { hasData: false, saved: [], released: [], readbacks: [], faults: [] }
   }
   for (const point of points || []) {
     const data = point.data
@@ -89,6 +93,12 @@ export function buildBodyBufferSeries(points: BodyBufferPoint[] | null | undefin
     series.wait.p50.push(data ? msToSeconds(data.wait?.p50_ms) : null)
     series.wait.p90.push(data ? msToSeconds(data.wait?.p90_ms) : null)
     series.retry.push(data ? ratioToPercent(data.retry?.success_rate) : null)
+    const spill = data?.spill ?? null
+    if (spill) series.spill.hasData = true
+    series.spill.saved.push(spill ? bytesToGiB(spill.live_bytes?.avg) : null)
+    series.spill.released.push(spill ? spill.released : null)
+    series.spill.readbacks.push(spill ? spill.readbacks : null)
+    series.spill.faults.push(spill ? spill.faults : null)
   }
   return series
 }
@@ -129,6 +139,24 @@ export function bufferStatus(recent: BodyBufferRecent | null | undefined): Buffe
   if (ratio !== null && ratio >= BUFFER_TIGHT_RATIO) return 'tight'
   if (ratio === null && recent.requests <= 0) return 'unknown'
   return 'ok'
+}
+
+export type SpillStatus = 'unavailable' | 'off' | 'nogroup' | 'tripped' | 'slow' | 'active' | 'standby'
+
+/**
+ * 落盘面板的状态：部署时没放开 → unavailable；开关关着 → off；开着但一个分组都
+ * 没选（等于没开）→ nogroup；读回故障过多自动
+ * 停用 → tripped；磁盘写得慢暂停 → slow；内存高、正在落盘 → active；开着但内存
+ * 不紧张 → standby。
+ */
+export function spillStatus(status: BodySpillStatus | null | undefined): SpillStatus {
+  const state = status?.state
+  if (!status || !state || !state.component_enabled || !state.available) return 'unavailable'
+  if (!status.enabled) return 'off'
+  if (!status.group_ids || status.group_ids.length === 0) return 'nogroup'
+  if (state.breaker?.tripped) return 'tripped'
+  if (state.slow_state && state.slow_state !== 'normal') return 'slow'
+  return state.watermark_on ? 'active' : 'standby'
 }
 
 export function formatCount(value: number | null | undefined): string {

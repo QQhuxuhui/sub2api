@@ -5,7 +5,9 @@ import type {
   BodyBufferPoint,
   BodyBufferPointData,
   BodyBufferRecent,
-  BodyBufferSummary
+  BodyBufferSpillPoint,
+  BodyBufferSummary,
+  BodySpillStatus
 } from '@/api/admin/bodyBuffer'
 
 export const GIB = 1024 ** 3
@@ -93,6 +95,46 @@ export function metrics(
       wait_scope: 'native_http',
       memory_is_global: true,
       wait_is_global: true
+    }
+  }
+}
+
+export function spillPoint(liveBytes: number | null, released: number, faults = 0): BodyBufferSpillPoint {
+  return {
+    released,
+    released_bytes: released * 1024,
+    readbacks: 1,
+    faults,
+    live_bytes: { avg: liveBytes, peak: liveBytes, samples: liveBytes === null ? 0 : 1 }
+  }
+}
+
+export function spillStatusFixture(
+  overrides: Partial<Omit<BodySpillStatus, 'state'>> & { state?: Partial<BodySpillStatus['state']> } = {}
+): BodySpillStatus {
+  const { state, ...rest } = overrides
+  return {
+    enabled: false,
+    group_ids: [],
+    config: { high_pct: 60, low_pct: 40, min_body_bytes: 1048576, read_timeout_ms: 5000, reserve_pct: 5 },
+    ...rest,
+    state: {
+      component_enabled: true,
+      available: true,
+      accepting: false,
+      blocked_reasons: [],
+      watermark_on: false,
+      budget_used: 0,
+      budget_limit: 12 * GIB,
+      slow_state: 'normal',
+      breaker: { tripped: false, tripped_at: null, ended: 0, faults: 0, reads: 0 },
+      writing: 0,
+      live: 0,
+      cleaning: 0,
+      files: 0,
+      live_bytes: 0,
+      disk_bytes: 0,
+      ...state
     }
   }
 }

@@ -12,9 +12,10 @@ import {
   formatPercent,
   recentUsageRatio,
   sizesTotal,
+  spillStatus,
   waitMissingCount
 } from '../bodyBufferSeries'
-import { GIB, cell, mem, point, pointData, recent, summary } from './bodyBufferFixtures'
+import { GIB, cell, mem, point, pointData, recent, spillPoint, spillStatusFixture, summary } from './bodyBufferFixtures'
 
 describe('bodyBufferSeries', () => {
   it('sums the three reject reasons and treats omitted ones as zero', () => {
@@ -133,5 +134,43 @@ describe('bodyBufferSeries', () => {
     expect(formatBucketLabel(local, 1440)).toBe('09:05')
     expect(formatBucketLabel(local, 10080)).toBe('12-13 09:05')
     expect(formatBucketLabel('not-a-date', 60)).toBe('')
+  })
+
+  it('counts read-back rejections as rejected', () => {
+    expect(cellRejected(cell(10, { ri: 1, rr: 2 }))).toBe(3)
+  })
+
+  it('maps spill points to series and leaves buckets without spill data as gaps', () => {
+    const series = buildBodyBufferSeries([
+      point(0, pointData({ spill: spillPoint(GIB, 3, 1) })),
+      point(1, pointData({ spill: spillPoint(null, 2) })),
+      point(2, pointData()),
+      point(3, null)
+    ])
+    expect(series.spill.hasData).toBe(true)
+    expect(series.spill.saved).toEqual([1, null, null, null])
+    expect(series.spill.released).toEqual([3, 2, null, null])
+    expect(series.spill.faults).toEqual([1, 0, null, null])
+    expect(buildBodyBufferSeries([point(0, pointData())]).spill.hasData).toBe(false)
+  })
+
+  it('derives the spill panel status', () => {
+    expect(spillStatus(null)).toBe('unavailable')
+    expect(spillStatus(spillStatusFixture({ state: { component_enabled: false } }))).toBe('unavailable')
+    expect(spillStatus(spillStatusFixture({ state: { available: false } }))).toBe('unavailable')
+    expect(spillStatus(spillStatusFixture())).toBe('off')
+    expect(spillStatus(spillStatusFixture({ enabled: true }))).toBe('nogroup')
+    const on = { enabled: true, group_ids: [4] }
+    expect(spillStatus(spillStatusFixture(on))).toBe('standby')
+    expect(spillStatus(spillStatusFixture({ ...on, state: { watermark_on: true } }))).toBe('active')
+    expect(spillStatus(spillStatusFixture({ ...on, state: { watermark_on: true, slow_state: 'paused' } }))).toBe('slow')
+    expect(
+      spillStatus(
+        spillStatusFixture({
+          ...on,
+          state: { slow_state: 'paused', breaker: { tripped: true, tripped_at: null, ended: 0, faults: 3, reads: 300 } }
+        })
+      )
+    ).toBe('tripped')
   })
 })

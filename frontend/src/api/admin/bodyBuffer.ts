@@ -4,13 +4,14 @@
 
 import { apiClient } from '../client'
 
-/** 一个计数格；ri/rh/rp（入口 / 交接 / 改写三处的预算拒绝）为 0 时后端省略。 */
+/** 一个计数格；ri/rh/rp/rr（入口 / 交接 / 改写 / 读回四处的预算拒绝）为 0 时后端省略。 */
 export interface BodyBufferCell {
   n: number
   b: number
   ri?: number
   rh?: number
   rp?: number
+  rr?: number
 }
 
 export interface BodyBufferSizeCells {
@@ -53,11 +54,22 @@ export interface BodyBufferMem {
   container: BodyBufferGauge
 }
 
+/** 落盘情况（全局量）：原文写盘后从内存释放的请求数与字节数、读回次数与本机故障数。 */
+export interface BodyBufferSpillPoint {
+  released: number
+  released_bytes: number
+  readbacks: number
+  faults: number
+  /** 各分钟末仍留在盘上的原文字节数，即当时省下的内存 */
+  live_bytes: BodyBufferGauge
+}
+
 export interface BodyBufferPointData {
   sizes: BodyBufferSizeCells
   retry: BodyBufferRetry
   wait: BodyBufferWait
   mem: BodyBufferMem
+  spill?: BodyBufferSpillPoint | null
 }
 
 export interface BodyBufferPoint {
@@ -78,6 +90,7 @@ export interface BodyBufferSummary {
   retry: BodyBufferRetry
   wait: BodyBufferWait
   mem: BodyBufferMem
+  spill?: BodyBufferSpillPoint | null
 }
 
 export interface BodyBufferCoverage {
@@ -173,6 +186,85 @@ export async function updateSettings(payload: BodyBufferSettings): Promise<BodyB
   return data
 }
 
-export const bodyBufferAPI = { getMetrics, getGroups, getSettings, updateSettings }
+export interface BodySpillBreaker {
+  tripped: boolean
+  tripped_at: string | null
+  ended: number
+  faults: number
+  reads: number
+}
+
+export interface BodySpillState {
+  /** 部署时是否允许使用落盘（环境变量）；为 false 时页面上的开关不起作用 */
+  component_enabled: boolean
+  available: boolean
+  accepting: boolean
+  blocked_reasons: string[]
+  /** 缓冲内存是否已高到开始落盘 */
+  watermark_on: boolean
+  budget_used: number
+  budget_limit: number
+  slow_state: string
+  breaker: BodySpillBreaker
+  writing: number
+  live: number
+  cleaning: number
+  files: number
+  live_bytes: number
+  disk_bytes: number
+}
+
+export interface BodySpillConfig {
+  high_pct: number
+  low_pct: number
+  min_body_bytes: number
+  read_timeout_ms: number
+  reserve_pct: number
+}
+
+export interface BodySpillStatus {
+  enabled: boolean
+  group_ids: number[]
+  config: BodySpillConfig
+  state: BodySpillState
+}
+
+export interface BodySpillSettings {
+  enabled: boolean
+  group_ids: number[]
+}
+
+function normalizeSpillStatus(data: BodySpillStatus): BodySpillStatus {
+  return {
+    ...data,
+    group_ids: data.group_ids || [],
+    state: { ...data.state, blocked_reasons: data.state?.blocked_reasons || [] }
+  }
+}
+
+export async function getSpillStatus(options: BodyBufferRequestOptions = {}): Promise<BodySpillStatus> {
+  const { data } = await apiClient.get<BodySpillStatus>('/admin/body-buffer/spill', { signal: options.signal })
+  return normalizeSpillStatus(data)
+}
+
+export async function updateSpillSettings(payload: BodySpillSettings): Promise<BodySpillStatus> {
+  const { data } = await apiClient.put<BodySpillStatus>('/admin/body-buffer/spill', payload)
+  return normalizeSpillStatus(data)
+}
+
+export async function resetSpillBreaker(): Promise<BodySpillStatus> {
+  const { data } = await apiClient.post<BodySpillStatus>('/admin/body-buffer/spill/reset-breaker')
+  return normalizeSpillStatus(data)
+}
+
+export const bodyBufferAPI = {
+  getMetrics,
+  getGroups,
+  getSettings,
+  updateSettings,
+  getSpillStatus,
+  updateSpillSettings,
+  resetSpillBreaker
+}
 
 export default bodyBufferAPI

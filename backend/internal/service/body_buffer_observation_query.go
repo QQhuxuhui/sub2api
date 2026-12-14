@@ -105,6 +105,8 @@ type BodyBufferPointData struct {
 	Retry BodyBufferRetry     `json:"retry"`
 	Wait  BodyBufferWait      `json:"wait"`
 	Mem   BodyBufferMem       `json:"mem"`
+	// Spill 是落盘情况（全局量）；桶内没有落盘数据时为 nil。
+	Spill *BodyBufferSpillPoint `json:"spill"`
 }
 
 // BodyBufferPoint 是一个展示桶。
@@ -131,6 +133,8 @@ type BodyBufferSummary struct {
 	Retry BodyBufferRetry `json:"retry"`
 	Wait  BodyBufferWait  `json:"wait"`
 	Mem   BodyBufferMem   `json:"mem"`
+	// Spill 是区间内的落盘情况（全局量）；没有落盘数据时为 nil。
+	Spill *BodyBufferSpillPoint `json:"spill"`
 }
 
 // BodyBufferRecent 是有效区间最后几分钟的情况，供页面的状态指示使用。口径固定
@@ -295,6 +299,7 @@ func (s *BodyBufferObservationService) Metrics(ctx context.Context, q BodyBuffer
 		out.Summary.Retry = data.Retry
 		out.Summary.Wait = data.Wait
 		out.Summary.Mem = data.Mem
+		out.Summary.Spill = data.Spill
 		out.Summary.UnknownSizeRejected = total.summarySizes.Unknown.Rejected()
 		if large := total.summarySizes.GT5M; large.Requests > 0 {
 			rate := float64(large.Rejected()) / float64(large.Requests)
@@ -399,6 +404,8 @@ type bodyBufferMinute struct {
 	wait         bodyobs.WaitStats
 
 	budgetUsed, budgetLimit, heap, container *float64
+
+	spill *bodyBufferMinuteSpill
 }
 
 // bodyBufferQuerySnapshot 是查询用的快照视图：不含入口明细（查询从不使用），分组
@@ -421,6 +428,8 @@ type bodyBufferQuerySnapshot struct {
 
 	GroupsTruncated      bool `json:"groups_truncated"`
 	RetryGroupsTruncated bool `json:"retry_groups_truncated"`
+
+	Spill *bodyBufferQuerySpill `json:"spill"`
 }
 
 type bodyBufferProcKey struct {
@@ -578,6 +587,7 @@ func (m *bodyBufferMerger) mergeSnapshots(minute *bodyBufferMinute, snaps []body
 		minute.wait.Add(snap.Wait)
 	}
 	mergeBodyBufferMemory(minute, snaps)
+	minute.spill = mergeBodyBufferSpill(snaps)
 	return nil
 }
 
@@ -692,6 +702,8 @@ type bodyBufferAccumulator struct {
 	wait         bodyobs.WaitStats
 
 	budgetUsed, budgetLimit, heap, container bodyBufferGaugeAcc
+
+	spill bodyBufferSpillAcc
 }
 
 func newBodyBufferAccumulator() *bodyBufferAccumulator { return &bodyBufferAccumulator{} }
@@ -710,6 +722,7 @@ func (a *bodyBufferAccumulator) addMinute(m *bodyBufferMinute) {
 	a.summarySizes.add(m.summarySizes)
 	a.retry.Add(m.retry)
 	a.wait.Add(m.wait)
+	a.spill.add(m.spill)
 	if !m.complete {
 		a.incomplete = true
 		return
@@ -740,6 +753,7 @@ func (a *bodyBufferAccumulator) pointData() *BodyBufferPointData {
 			HeapObjects: a.heap.gauge(),
 			Container:   a.container.gauge(),
 		},
+		Spill: a.spill.point(),
 	}
 	if a.retry.Requests > 0 {
 		rate := float64(a.retry.Succeeded) / float64(a.retry.Requests)

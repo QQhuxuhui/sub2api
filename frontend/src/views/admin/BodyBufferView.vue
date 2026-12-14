@@ -64,6 +64,9 @@
         </section>
       </div>
 
+      <!-- 内存紧张时把等待中的请求原文挪到磁盘 -->
+      <BodySpillPanel :groups="groups" />
+
       <div v-if="showEmpty" class="card" data-test="body-buffer-empty">
         <EmptyState :title="t('admin.bodyBuffer.empty')" />
       </div>
@@ -207,6 +210,21 @@
             </BodyBufferLineChart>
 
             <BodyBufferLineChart
+              v-if="series.spill.hasData"
+              :title="t('admin.bodyBuffer.charts.spill')"
+              :labels="labels"
+              :series="spillSeries"
+              :incomplete="series.incomplete"
+              :loading="loading"
+              :digits="0"
+              data-test="body-buffer-chart-spill"
+            >
+              <template #badges>
+                <span class="badge badge-gray">{{ t('admin.bodyBuffer.badges.global') }}</span>
+              </template>
+            </BodyBufferLineChart>
+
+            <BodyBufferLineChart
               :title="t('admin.bodyBuffer.charts.retry')"
               :labels="labels"
               :series="retrySeries"
@@ -250,6 +268,7 @@ import Select from '@/components/common/Select.vue'
 import Toggle from '@/components/common/Toggle.vue'
 import BodyBufferBarChart from '@/components/admin/bodyBuffer/BodyBufferBarChart.vue'
 import BodyBufferLineChart from '@/components/admin/bodyBuffer/BodyBufferLineChart.vue'
+import BodySpillPanel from '@/components/admin/bodyBuffer/BodySpillPanel.vue'
 import type { BodyBufferChartSeries } from '@/components/admin/bodyBuffer/BodyBufferLineChart.vue'
 import {
   BUFFER_TIGHT_RATIO,
@@ -362,9 +381,22 @@ function groupName(id: number): string {
   return groups.value.find((g) => g.id === id)?.name ?? `#${id}`
 }
 
-const bufferSeries = computed<BodyBufferChartSeries[]>(() => [
-  { label: t('admin.bodyBuffer.memory.used'), color: SERIES_COLORS.blue, data: series.value.memory.budget },
-  { label: t('admin.bodyBuffer.memory.limit'), color: SERIES_COLORS.gray, data: series.value.memory.limit, dashed: true }
+// 有落盘数据时在首屏的内存图上多画一条「省下」，开没开、省了多少一眼能看到。
+const bufferSeries = computed<BodyBufferChartSeries[]>(() => {
+  const list: BodyBufferChartSeries[] = [
+    { label: t('admin.bodyBuffer.memory.used'), color: SERIES_COLORS.blue, data: series.value.memory.budget },
+    { label: t('admin.bodyBuffer.memory.limit'), color: SERIES_COLORS.gray, data: series.value.memory.limit, dashed: true }
+  ]
+  if (series.value.spill.saved.some((v) => v !== null && v > 0)) {
+    list.push({ label: t('admin.bodyBuffer.spill.saved'), color: SERIES_COLORS.green, data: series.value.spill.saved })
+  }
+  return list
+})
+
+const spillSeries = computed<BodyBufferChartSeries[]>(() => [
+  { label: t('admin.bodyBuffer.series.released'), color: SERIES_COLORS.green, data: series.value.spill.released },
+  { label: t('admin.bodyBuffer.series.readbacks'), color: SERIES_COLORS.blue, data: series.value.spill.readbacks },
+  { label: t('admin.bodyBuffer.series.faults'), color: SERIES_COLORS.red, data: series.value.spill.faults }
 ])
 
 const memorySeries = computed<BodyBufferChartSeries[]>(() => [

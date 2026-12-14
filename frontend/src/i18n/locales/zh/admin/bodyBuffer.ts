@@ -21,13 +21,29 @@ export default {
       share: '占比',
       unknown: '未知分组'
     },
+    spill: {
+      title: '落盘',
+      status: {
+        unavailable: '不可用',
+        off: '未开启',
+        nogroup: '未选分组',
+        tripped: '故障过多，已停用',
+        slow: '磁盘慢，已暂停',
+        active: '落盘中',
+        standby: '待命'
+      },
+      saved: '省下内存',
+      requests: '个请求',
+      reset: '恢复',
+      addGroup: '添加分组'
+    },
     more: {
       title: '更多指标',
       record: '记录统计数据',
       stopTitle: '停止记录？',
       stopMessage: '停止后这个页面不再有新数据。'
     },
-    charts: { memory: '内存明细', reject: '各大小被拒比例', wait: '等上游响应', retry: '重试成功率' },
+    charts: { memory: '内存明细', reject: '各大小被拒比例', wait: '等上游响应', retry: '重试成功率', spill: '落盘次数' },
     series: {
       budget: '缓冲',
       heap: 'Go 堆',
@@ -36,7 +52,10 @@ export default {
       le5m: '1–5MB',
       gt5m: '>5MB',
       p50: 'P50',
-      p90: 'P90'
+      p90: 'P90',
+      released: '落盘',
+      readbacks: '读回',
+      faults: '故障'
     },
     badges: { global: '全局', http: 'HTTP', samples: '样本', missing: '缺测', unknownSize: '未知大小' },
     empty: '暂无数据',

@@ -182,7 +182,7 @@ func TestProvideRequestBodySpillEnabledFeedsMinuteData(t *testing.T) {
 	require.Equal(t, "normal", stats.SlowState)
 	require.Nil(t, (*fn)(time.Now().Add(-time.Hour), false), "a minute before the store opened is missing, not zero")
 
-	// 带 spill 字段的分钟行写入后，S1 的查询结果与没有该字段时一致。
+	// 带 spill 字段的分钟行写入后，查询结果只多出落盘那一项，其余与没有该字段时一致。
 	_, gen := obs.Enabled()
 	req := bodyobs.NewRequest(obs.Aggregator(), gen)
 	bodyobs.NoteIngressBody(bodyobs.WithRequest(context.Background(), req), 6<<20)
@@ -202,6 +202,12 @@ func TestProvideRequestBodySpillEnabledFeedsMinuteData(t *testing.T) {
 	require.NoError(t, obs.writeSnapshot(context.Background(), snaps[0]))
 	withoutSpill, err := obs.Metrics(context.Background(), BodyBufferMetricsQuery{Start: bodyBufferT0, End: bodyBufferT0.Add(time.Minute)})
 	require.NoError(t, err)
+	require.Nil(t, withoutSpill.Summary.Spill)
+	require.Nil(t, withoutSpill.Points[0].Data.Spill)
+	require.NotNil(t, withSpill.Summary.Spill)
+	require.NotNil(t, withSpill.Points[0].Data.Spill)
+	withSpill.Summary.Spill = nil
+	withSpill.Points[0].Data.Spill = nil
 	require.Equal(t, withoutSpill, withSpill)
 }
 

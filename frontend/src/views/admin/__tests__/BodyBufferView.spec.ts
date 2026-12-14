@@ -1,20 +1,21 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import BodyBufferView from '../BodyBufferView.vue'
-import { GIB, metrics, point, pointData } from '@/components/admin/bodyBuffer/__tests__/bodyBufferFixtures'
+import { GIB, metrics, point, pointData, spillPoint, spillStatusFixture } from '@/components/admin/bodyBuffer/__tests__/bodyBufferFixtures'
 
-const { getMetrics, getGroups, getSettings, updateSettings, getAll, showError } = vi.hoisted(() => ({
+const { getMetrics, getGroups, getSettings, updateSettings, getSpillStatus, getAll, showError } = vi.hoisted(() => ({
   getMetrics: vi.fn(),
   getGroups: vi.fn(),
   getSettings: vi.fn(),
   updateSettings: vi.fn(),
+  getSpillStatus: vi.fn(),
   getAll: vi.fn(),
   showError: vi.fn()
 }))
 
 vi.mock('@/api/admin', () => ({
   adminAPI: {
-    bodyBuffer: { getMetrics, getGroups, getSettings, updateSettings },
+    bodyBuffer: { getMetrics, getGroups, getSettings, updateSettings, getSpillStatus },
     groups: { getAll }
   }
 }))
@@ -85,6 +86,7 @@ describe('BodyBufferView', () => {
     vi.clearAllMocks()
     getSettings.mockResolvedValue({ enabled: true })
     updateSettings.mockImplementation(async (payload: { enabled: boolean }) => payload)
+    getSpillStatus.mockResolvedValue(spillStatusFixture())
     getAll.mockResolvedValue([{ id: 4, name: 'G4', platform: 'openai' }])
     getGroups.mockResolvedValue({ groups: groupRows, truncated: false })
     getMetrics.mockResolvedValue(
@@ -396,5 +398,33 @@ describe('BodyBufferView', () => {
     wrapper.unmount()
     await vi.advanceTimersByTimeAsync(180_000)
     expect(getMetrics).toHaveBeenCalledTimes(2)
+  })
+
+  it('shows the spill panel and, once there is spill data, the saved-memory line and the activity chart', async () => {
+    getMetrics.mockResolvedValue(
+      metrics([point(0, pointData({ spill: spillPoint(GIB, 3) })), point(1, pointData({ spill: spillPoint(2 * GIB, 5) }))])
+    )
+    const wrapper = mountView()
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="body-spill-panel"]').exists()).toBe(true)
+    const buffer = wrapper.findAllComponents({ name: 'Line' })[0]
+    const labels = (buffer.props('data') as { datasets: Array<{ label: string; data: unknown[] }> }).datasets
+    expect(labels.map((d) => d.label)).toContain('admin.bodyBuffer.spill.saved')
+    expect(labels.find((d) => d.label === 'admin.bodyBuffer.spill.saved')?.data).toEqual([1, 2])
+
+    await openMore(wrapper)
+    expect(wrapper.find('[data-test="body-buffer-chart-spill"]').exists()).toBe(true)
+  })
+
+  it('keeps the spill line and chart away when nothing was ever spilled', async () => {
+    const wrapper = mountView()
+    await flushPromises()
+
+    const buffer = wrapper.findAllComponents({ name: 'Line' })[0]
+    const labels = (buffer.props('data') as { datasets: Array<{ label: string }> }).datasets.map((d) => d.label)
+    expect(labels).not.toContain('admin.bodyBuffer.spill.saved')
+    await openMore(wrapper)
+    expect(wrapper.find('[data-test="body-buffer-chart-spill"]').exists()).toBe(false)
   })
 })
