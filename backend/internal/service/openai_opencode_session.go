@@ -74,7 +74,9 @@ func applyOpenCodeSessionHeader(c *gin.Context, account *Account, targetURL stri
 			delete(headers, key)
 		}
 	}
-	headers.Set(openCodeSessionHeader, sessionID)
+	// 会话号可能是从请求体里零拷贝取出的字符串；请求头要活到上游返回，复制一份，
+	// 不让它把整份请求体留在内存里。
+	headers.Set(openCodeSessionHeader, strings.Clone(sessionID))
 }
 
 func shouldSendOpenCodeSessionHeader(account *Account, targetURL string) bool {

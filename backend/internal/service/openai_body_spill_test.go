@@ -15,6 +15,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -1264,4 +1265,22 @@ func TestProvideRequestBodySpillAlwaysHasControl(t *testing.T) {
 	var none *OpenAIGatewayService
 	require.Nil(t, none.RequestBodySpill())
 	none.SetRequestBodySpill(control)
+}
+
+// OpenCode 会话头里的会话号不得指向请求体的内存：请求头要活到上游返回。
+func TestOpenCodeSessionHeaderDoesNotAliasRequestBody(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	body := []byte(`{"prompt_cache_key":"cache-key-0123456789","input":"` + strings.Repeat("x", 4096) + `"}`)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	rememberOpenCodeInboundBody(c, body)
+
+	headers := http.Header{}
+	applyOpenCodeSessionHeader(c, &Account{Type: AccountTypeAPIKey}, "https://opencode.ai/zen/v1/responses", headers)
+	session := headers.Get(openCodeSessionHeader)
+	require.Equal(t, "cache-key-0123456789", session, "the session still comes from the request body")
+
+	start := uintptr(unsafe.Pointer(unsafe.SliceData(body)))
+	at := uintptr(unsafe.Pointer(unsafe.StringData(session)))
+	require.False(t, at >= start && at < start+uintptr(cap(body)), "the header value is its own copy")
 }
