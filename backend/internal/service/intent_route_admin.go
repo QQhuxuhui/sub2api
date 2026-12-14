@@ -647,6 +647,9 @@ func normalizeIntentJev(jev *domain.IntentJevConfig, stored domain.IntentJevConf
 			jev.HealthRule = ""
 		}
 	}
+	if err := normalizeIntentKeywordConfirm(jev, rules); err != nil {
+		return err
+	}
 	if jev.TimelyThreshold <= 0 || jev.TimelyThreshold > 1 {
 		return bad("INTENT_JEV_INVALID_TIMELY_THRESHOLD", "jev time-sensitivity threshold must be greater than 0 and at most 1")
 	}
@@ -1011,6 +1014,9 @@ func (s *IntentRouterService) testClassify(ctx context.Context, groupID int64, t
 		return &IntentClassifyTestResult{MatchedBy: "allow_prefix", AllowPrefixID: id, Understood: true, AccountIDs: []int64{}}, cfg, nil
 	}
 	if rule, keyword, ok := cfg.matchKeywords(text); ok {
+		if declined := s.testKeywordConfirm(ctx, cfg, &rule, &keyword, text); declined != nil {
+			return declined, cfg, nil
+		}
 		return &IntentClassifyTestResult{MatchedBy: "keyword", Keyword: keyword, Intent: rule.Name, Understood: true, AccountIDs: rule.AccountIDs}, cfg, nil
 	}
 	// Then admin judgements of the template, as live traffic sees them (the

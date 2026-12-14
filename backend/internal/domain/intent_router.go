@@ -94,6 +94,12 @@ type IntentJevConfig struct {
 	TimelyThreshold float64 `json:"timely_threshold"`
 	TimelyRule      string  `json:"timely_rule"`
 
+	// ConfirmKeywords are rule keywords that only route when Jev rates the
+	// message at or above ConfirmThreshold: short words such as "svg" that
+	// also turn up in real work. With Jev failing or off they route as usual.
+	ConfirmKeywords  []string `json:"confirm_keywords"`
+	ConfirmThreshold float64  `json:"confirm_threshold"`
+
 	// BalanceUSD is the account balance the admin read off the TypeSafe
 	// console at BalanceSetAt (Jev has no balance API); spending recorded
 	// since then is subtracted to estimate what is left. Set by the server.

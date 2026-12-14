@@ -407,7 +407,7 @@ describe('IntentRoutersView', () => {
     await wrapper.get('[data-test="intent-save"]').trigger('click')
     await flushPromises()
     const [, input] = api.save.mock.calls[0]
-    expect(input.jev).toEqual({ enabled: false, rule: '', threshold: 0.5, max_turns: 3, timeout_ms: 1000, model: 'jev-latest', scope: 'all', user_ids: [], api_keys: [], sample_percent: 100, health_enabled: false, health_threshold: 0.7, health_rule: '', timely_enabled: false, timely_threshold: 0.9, timely_rule: '', low_balance_usd: 1, balance_usd: 0 })
+    expect(input.jev).toEqual({ enabled: false, rule: '', threshold: 0.5, max_turns: 3, timeout_ms: 1000, model: 'jev-latest', scope: 'all', user_ids: [], api_keys: [], sample_percent: 100, health_enabled: false, health_threshold: 0.7, health_rule: '', timely_enabled: false, timely_threshold: 0.9, timely_rule: '', confirm_keywords: [], confirm_threshold: 0.5, low_balance_usd: 1, balance_usd: 0 })
     expect(input.jev_api_key).toBe('')
     expect(input).not.toHaveProperty('jev_set_balance_usd') // an empty balance field changes nothing
   })
@@ -639,6 +639,29 @@ describe('IntentRoutersView', () => {
     await wrapper.get('[data-test="intent-save"]').trigger('click')
     await flushPromises()
     expect(api.save.mock.calls[0][1].jev).toMatchObject({ timely_enabled: true, timely_threshold: 0.85, timely_rule: 'coding', health_enabled: false, threshold: 0.5 })
+  })
+
+  it('marks keywords that wait for Jev by clicking their chips', async () => {
+    const router = { ...savedRouter, rules: [{ ...savedRouter.rules[0], keywords: ['鹈鹕', 'SVG', 'draw a'] }],
+      jev: { enabled: true, rule: 'coding', confirm_keywords: ['svg'], confirm_threshold: 0.5 } }
+    api.list.mockResolvedValue({ data: [router] })
+    api.save.mockImplementation(async (_id: number, input: Record<string, unknown>) => ({ data: { ...router, ...input } }))
+    const wrapper = await mountView()
+    const chips = () => wrapper.findAll('[data-test="intent-jev-confirm-keyword"]')
+    expect(chips().map((c) => [c.text(), c.attributes('aria-pressed')])).toEqual([['鹈鹕', 'false'], ['SVG', 'true'], ['draw a', 'false']])
+    expect(wrapper.get('[data-test="intent-jev-confirm-count"]').text()).toBe('1 / 3')
+    await chips()[2].trigger('click')
+    await chips()[1].trigger('click')
+    expect(wrapper.get('[data-test="intent-jev-confirm-count"]').text()).toBe('1 / 3')
+    await wrapper.get('[data-test="intent-jev-confirm-threshold"]').setValue('0.6')
+    await wrapper.get('[data-test="intent-save"]').trigger('click')
+    await flushPromises()
+    expect(api.save.mock.calls[0][1].jev).toMatchObject({ confirm_keywords: ['draw a'], confirm_threshold: 0.6 })
+  })
+
+  it('hides the confirmation block while no rule has a keyword', async () => {
+    const wrapper = await mountView()
+    expect(wrapper.find('[data-test="intent-jev-confirm"]').exists()).toBe(false)
   })
 
   it('leaves a stale health-check rule for the server to resolve, names matched as it does', async () => {

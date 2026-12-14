@@ -55,6 +55,9 @@ export interface IntentJevConfig {
   timely_threshold: number
   /** Rule time-sensitive requests go to; required while timely_enabled is on. */
   timely_rule: string
+  /** Rule keywords that only route when Jev rates the message at or above confirm_threshold. */
+  confirm_keywords: string[]
+  confirm_threshold: number
   /** Estimated balance below this is flagged; never switches Jev off. */
   low_balance_usd: number
   /** Server-owned: the balance last entered and when (set via jev_set_balance_usd). */
@@ -161,7 +164,7 @@ export interface IntentRouterInput {
 export interface IntentClassifyTestResult {
   /** keyword: decided by a keyword, the classifier was not asked; '' when neither applied. */
   /** allow_prefix: the text starts with an allow prefix and is not routed at all. */
-  matched_by: 'allow_prefix' | 'keyword' | 'manual' | 'jev' | 'classifier' | ''
+  matched_by: 'allow_prefix' | 'keyword' | 'keyword_declined' | 'manual' | 'jev' | 'classifier' | ''
   allow_prefix_id?: number
   keyword?: string
   answer: string

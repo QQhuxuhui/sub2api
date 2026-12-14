@@ -259,6 +259,10 @@ type intentJevConfig struct {
 	// UserKeys narrows a listed user to some of their keys; a user without
 	// an entry is covered with all of them.
 	UserKeys map[int64]map[int64]struct{}
+	// Keyword confirmation, see intent_route_keyword_confirm.go. Keys are
+	// lower-cased keywords.
+	ConfirmKeywords  map[string]struct{}
+	ConfirmThreshold float64
 }
 
 func newIntentJevConfig(apiKey string, in domain.IntentJevConfig) intentJevConfig {
@@ -292,6 +296,7 @@ func newIntentJevConfig(apiKey string, in domain.IntentJevConfig) intentJevConfi
 		}
 		cfg.UserKeys[key.UserID][key.ID] = struct{}{}
 	}
+	cfg.setKeywordConfirm(in)
 	return cfg
 }
 
@@ -325,6 +330,12 @@ func intentJevWithDefaults(jev domain.IntentJevConfig) domain.IntentJevConfig {
 	if jev.LowBalanceUSD == nil {
 		low := intentJevDefaultLowBalance
 		jev.LowBalanceUSD = &low
+	}
+	if jev.ConfirmThreshold == 0 {
+		jev.ConfirmThreshold = intentKeywordConfirmDefaultThreshold
+	}
+	if jev.ConfirmKeywords == nil {
+		jev.ConfirmKeywords = []string{}
 	}
 	if jev.UserIDs == nil {
 		jev.UserIDs = []int64{}
@@ -542,18 +553,7 @@ func (s *IntentRouterService) judgeProbe(ctx context.Context, cfg *intentRouterC
 	latency := s.now().Sub(started).Milliseconds()
 	s.jevCount(in.GroupID, intentJevStatCalls, 1)
 	if err != nil {
-		s.jevCount(in.GroupID, intentJevStatErrors, 1)
-		detail := truncateRunes(err.Error(), 300)
-		s.record(IntentRouteEvent{GroupID: in.GroupID, Kind: "error", LatencyMS: latency, Detail: "jev: " + detail})
-		if status, account := intentJevAccountProblem(err); account {
-			s.jevSwitchOff(cfg, status, detail)
-		} else {
-			var statusErr *intentJevStatusError
-			if errors.As(err, &statusErr) && (statusErr.Status == http.StatusBadRequest || statusErr.Status == http.StatusUnprocessableEntity) {
-				slog.Error("intent_route.jev_rejected_request", "group_id", in.GroupID, "error", detail)
-			}
-			s.jevFailure(in.GroupID, detail)
-		}
+		s.jevCallFailed(cfg, in.GroupID, latency, err)
 		return intentJevVerdict{}
 	}
 	s.jevSuccess(in.GroupID)
@@ -602,6 +602,23 @@ func (s *IntentRouterService) judgeProbe(ctx context.Context, cfg *intentRouterC
 	s.jevCount(in.GroupID, intentJevStatProbes, 1)
 	s.record(IntentRouteEvent{GroupID: in.GroupID, Kind: "jev", Intent: rule.Name, LatencyMS: latency, Detail: fmt.Sprintf("p=%.2f", answer.P)})
 	return withScores(intentJevVerdict{Rule: rule, Route: true, Label: fmt.Sprintf("jev:%.2f", answer.P)})
+}
+
+// jevCallFailed books one failed Jev call: an account problem switches Jev
+// off, anything else counts towards its pause.
+func (s *IntentRouterService) jevCallFailed(cfg *intentRouterConfig, groupID int64, latency int64, err error) {
+	s.jevCount(groupID, intentJevStatErrors, 1)
+	detail := truncateRunes(err.Error(), 300)
+	s.record(IntentRouteEvent{GroupID: groupID, Kind: "error", LatencyMS: latency, Detail: "jev: " + detail})
+	if status, account := intentJevAccountProblem(err); account {
+		s.jevSwitchOff(cfg, status, detail)
+		return
+	}
+	var statusErr *intentJevStatusError
+	if errors.As(err, &statusErr) && (statusErr.Status == http.StatusBadRequest || statusErr.Status == http.StatusUnprocessableEntity) {
+		slog.Error("intent_route.jev_rejected_request", "group_id", groupID, "error", detail)
+	}
+	s.jevFailure(groupID, detail)
 }
 
 func (s *IntentRouterService) rollPercent() int {

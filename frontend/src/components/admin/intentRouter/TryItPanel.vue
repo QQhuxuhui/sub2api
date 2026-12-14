@@ -22,6 +22,9 @@
       <p v-else-if="result.matched_by === 'keyword'" class="text-gray-500 dark:text-gray-400">
         {{ t('intentRouter.test.byKeyword', { keyword: result.keyword }) }}
       </p>
+      <p v-else-if="result.matched_by === 'keyword_declined'" data-test="intent-test-keyword-declined" class="text-gray-500 dark:text-gray-400">
+        {{ t('intentRouter.test.byKeywordDeclined', { keyword: result.keyword, p: (result.probe_probability ?? 0).toFixed(2) }) }} · {{ t('intentRouter.test.latency', { ms: result.latency_ms }) }}
+      </p>
       <p v-else-if="result.matched_by === 'manual'" data-test="intent-test-manual" class="text-gray-500 dark:text-gray-400">
         {{ t('intentRouter.test.byManual', { label: t(`intentRouter.templates.status.${result.manual_label}`) }) }}
       </p>

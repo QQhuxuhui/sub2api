@@ -343,6 +343,8 @@ type IntentRouterService struct {
 	jevStats      intentJevStats     // nil keeps no Jev statistics
 	jevMu         sync.Mutex
 	jevHealth     map[int64]*intentJevHealth
+	// keywordConfirm caches Jev's verdicts on keyword hits that need one.
+	keywordConfirm intentKeywordConfirmCache
 	// roll returns 0-99 for Jev sampling; tests make it deterministic.
 	roll func() int
 
@@ -535,6 +537,10 @@ func (s *IntentRouterService) classify(ctx context.Context, cfg *intentRouterCon
 			break
 		}
 		if rule, keyword, ok := cfg.matchKeywords(text); ok {
+			// Some keywords only stand when Jev agrees the message is a probe.
+			if rule, keyword, ok = s.confirmKeywordHit(ctx, cfg, in, view, rule, keyword, turn, text, texts[0]); !ok {
+				return nil
+			}
 			s.record(IntentRouteEvent{GroupID: in.GroupID, Kind: "keyword", Intent: rule.Name, Detail: keyword})
 			s.recordHit(in, view, rule.Name, keyword, turn, text, texts[0], intentHitExcerpt(text, keyword, intentRouteHitExcerpt))
 			return s.newDecision(cfg, rule, "", 0, 0)

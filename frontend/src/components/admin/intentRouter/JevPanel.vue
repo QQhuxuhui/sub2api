@@ -163,6 +163,34 @@
       </div>
     </div>
 
+    <!-- Keywords that wait for Jev's confirmation -->
+    <div v-if="allKeywords.length" class="space-y-3 rounded-xl border border-gray-200 p-3 dark:border-dark-600" data-test="intent-jev-confirm">
+      <div class="flex flex-wrap items-center gap-2.5">
+        <span class="text-sm font-medium text-gray-900 dark:text-white">{{ t('intentRouter.jev.confirm.title') }}</span>
+        <InfoTip :text="t('intentRouter.jev.confirm.hint')" :label="t('intentRouter.jev.confirm.title')" />
+        <span class="text-xs text-gray-400" data-test="intent-jev-confirm-count">{{ confirmCount }} / {{ allKeywords.length }}</span>
+        <label class="ml-auto flex items-center gap-2 text-xs text-gray-500 dark:text-gray-400">
+          {{ t('intentRouter.jev.confirm.threshold') }}
+          <input v-model.number="form.jev.confirm_threshold" data-test="intent-jev-confirm-threshold" type="number" min="0.05" max="1" step="0.05" class="input w-20 py-1" />
+        </label>
+      </div>
+      <div class="flex max-h-40 flex-wrap gap-1.5 overflow-y-auto">
+        <button
+          v-for="kw in allKeywords"
+          :key="kw"
+          type="button"
+          data-test="intent-jev-confirm-keyword"
+          :aria-pressed="needsConfirm(kw)"
+          :title="kw"
+          class="max-w-[14rem] truncate rounded px-1.5 py-0.5 font-mono text-xs transition-colors"
+          :class="needsConfirm(kw)
+            ? 'bg-primary-600 text-white hover:bg-primary-700'
+            : 'bg-gray-100 text-gray-700 hover:bg-gray-200 dark:bg-dark-700 dark:text-gray-300 dark:hover:bg-dark-600'"
+          @click="toggleConfirm(kw)"
+        >{{ kw }}</button>
+      </div>
+    </div>
+
     <!-- Balance bookkeeping -->
     <div class="grid gap-4 sm:grid-cols-2">
       <div>
@@ -214,7 +242,7 @@ import MiniBars from './MiniBars.vue'
 import ScopePicker from './ScopePicker.vue'
 import StatusDot from './StatusDot.vue'
 import { useIntentRouter } from './context'
-import type { Tone } from './ruleUtils'
+import { parseKeywords, type Tone } from './ruleUtils'
 
 const { t } = useI18n()
 const { form, savedRouter, jevStatus, accountLabel, keyLabel, loadJevStatus } = useIntentRouter()
@@ -227,6 +255,31 @@ const ruleTargetText = computed(() => {
   if (rule.target === 'key') return rule.api_key_id ? keyLabel(rule.api_key_id) : ''
   return rule.account_ids.map(accountLabel).join('、')
 })
+
+// Every keyword of every rule, once each (compared the way the server does).
+const confirmKey = (kw: string) => kw.trim().toLowerCase()
+const allKeywords = computed(() => {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const rule of form.rules) {
+    for (const kw of parseKeywords(rule.keywordsText)) {
+      const key = confirmKey(kw)
+      if (key && !seen.has(key)) {
+        seen.add(key)
+        out.push(kw)
+      }
+    }
+  }
+  return out
+})
+const confirmSet = computed(() => new Set((form.jev.confirm_keywords ?? []).map(confirmKey)))
+const confirmCount = computed(() => allKeywords.value.filter((kw) => confirmSet.value.has(confirmKey(kw))).length)
+function needsConfirm(kw: string) { return confirmSet.value.has(confirmKey(kw)) }
+function toggleConfirm(kw: string) {
+  const key = confirmKey(kw)
+  const current = form.jev.confirm_keywords ?? []
+  form.jev.confirm_keywords = confirmSet.value.has(key) ? current.filter((k) => confirmKey(k) !== key) : [...current, kw]
+}
 
 const stateTone = computed((): Tone => {
   const state: IntentJevStatus['state'] | undefined = jevStatus.value?.state
