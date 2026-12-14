@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -351,6 +352,11 @@ func TestBodySpillResponsesReadBackFault(t *testing.T) {
 	_, accounts, _ := fx.upstream.snapshot()
 	require.Equal(t, []int64{1}, accounts, "the second account is never tried")
 	require.True(t, c.GetBool(openAIBodySpillLocalFaultKey), "the ops record will carry no upstream attribution")
+	// 访问日志从请求 ctx 取账号：不再是第一个账号。
+	accountID, _ := c.Request.Context().Value(ctxkey.AccountID).(int64)
+	require.Zero(t, accountID)
+	opsAccount, _ := c.Get(opsAccountIDKey)
+	require.EqualValues(t, 0, opsAccount)
 
 	status := fx.control.Status()
 	require.EqualValues(t, 1, status.State.Breaker.Faults)
@@ -491,4 +497,15 @@ func TestBodySpillHookPlacement(t *testing.T) {
 	arm := indexOf(forwardFile, "bodySpillArm(ctx, c, body, lineageEntryBody, requestView.body, &originalBody, &canonicalImageIntentBody, &sessionSeedMemo)", 0)
 	require.Positive(t, arm)
 	require.Equal(t, "upstreamWait := bodyobs.BeginUpstreamWait(&upstreamReq)", forwardFile[arm+1])
+}
+
+// 上一个账号的错误命中免监控规则时，本地读回故障的记录仍然要留下。
+func TestBodySpillLocalFaultIsNotSkippedByPreviousAccountRule(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Set(service.OpsUpstreamErrorsKey, []*service.OpsUpstreamErrorEvent{{SkipMonitoring: true}})
+	require.True(t, shouldSkipFinalOpsFailure(c), "without a local fault the previous rule applies")
+	c.Set(service.OpsSkipPassthroughKey, true)
+	c.Set(openAIBodySpillLocalFaultKey, true)
+	require.False(t, shouldSkipFinalOpsFailure(c), "a local read back fault is always recorded")
 }

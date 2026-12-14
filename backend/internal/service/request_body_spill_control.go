@@ -528,10 +528,12 @@ func (c *RequestBodySpillControl) ResetBreaker() {
 	if wasTripped {
 		c.bucketLocked().BreakerResets++
 	}
-	c.mu.Unlock()
+	// 解除存储组件的阻断与清状态在同一把锁内完成（触发熔断时也是在这把锁内阻断）：
+	// 否则恢复途中再次触发的熔断会被这里的解除覆盖掉。
 	if c.store != nil {
 		c.store.SetBlocked(bodyspill.BlockBreaker, false)
 	}
+	c.mu.Unlock()
 }
 
 // ---- 指标 ----

@@ -36,6 +36,8 @@ type fakeSpillStore struct {
 	blocked map[bodyspill.BlockReason]bool
 	// beforeSpill 在准入判断之前调用（已在控制器的读锁内）。
 	beforeSpill func()
+	// onSetBlocked 在阻断位变化之前调用，可阻塞。
+	onSetBlocked func(reason bodyspill.BlockReason, blocked bool)
 }
 
 func newFakeSpillStore() *fakeSpillStore {
@@ -68,6 +70,12 @@ func (s *fakeSpillStore) Spill(req bodyspill.SpillRequest) (bodySpillHandle, bod
 }
 
 func (s *fakeSpillStore) SetBlocked(reason bodyspill.BlockReason, blocked bool) {
+	s.mu.Lock()
+	hook := s.onSetBlocked
+	s.mu.Unlock()
+	if hook != nil {
+		hook(reason, blocked)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if blocked {
@@ -1283,4 +1291,41 @@ func TestOpenCodeSessionHeaderDoesNotAliasRequestBody(t *testing.T) {
 	start := uintptr(unsafe.Pointer(unsafe.SliceData(body)))
 	at := uintptr(unsafe.Pointer(unsafe.StringData(session)))
 	require.False(t, at >= start && at < start+uintptr(cap(body)), "the header value is its own copy")
+}
+
+// 恢复熔断途中又达到熔断条件：新的熔断不会被这次恢复的「解除阻断」覆盖，控制器
+// 状态与存储组件的阻断位始终一致。
+func TestBodySpillResetBreakerDoesNotClobberNewTrip(t *testing.T) {
+	fx := newSpillFixture(t)
+	fx.breakerEvents(200, 200, 1)
+	require.True(t, fx.store.isBlocked(bodyspill.BlockBreaker))
+
+	entered, proceed := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	fx.store.mu.Lock()
+	fx.store.onSetBlocked = func(reason bodyspill.BlockReason, blocked bool) {
+		if reason == bodyspill.BlockBreaker && !blocked {
+			once.Do(func() { close(entered); <-proceed })
+		}
+	}
+	fx.store.mu.Unlock()
+
+	reset := make(chan struct{})
+	go func() { fx.control.ResetBreaker(); close(reset) }()
+	<-entered
+	// 恢复正卡在「解除存储阻断」这一步：此时发生的事件必须等它完成，不能插进去。
+	retripped := make(chan struct{})
+	go func() { fx.breakerEvents(200, 200, 1); close(retripped) }()
+	select {
+	case <-retripped:
+		t.Fatal("events were counted in the middle of a reset")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(proceed)
+	<-reset
+	<-retripped
+
+	status := fx.control.Status()
+	require.True(t, status.State.Breaker.Tripped, "the new trip stands")
+	require.True(t, fx.store.isBlocked(bodyspill.BlockBreaker), "and the store is still blocked by it")
 }

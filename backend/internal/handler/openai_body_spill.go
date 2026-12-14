@@ -6,6 +6,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
 	pkghttputil "github.com/Wei-Shaw/sub2api/internal/pkg/httputil"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
@@ -116,6 +117,11 @@ func cyberSessionBlockFor(c *gin.Context, apiKeyID int64, body []byte) service.C
 func (h *OpenAIGatewayHandler) handleResponsesSpillReadFault(c *gin.Context, streamStarted bool) {
 	// 先标记，再写响应：ops 记录在响应写出时组装。
 	c.Set(openAIBodySpillLocalFaultKey, true)
+	// 访问日志从请求 ctx 取账号：这次失败不属于上一个被选中的账号。
+	c.Set(opsAccountIDKey, int64(0))
+	if c.Request != nil {
+		c.Request = c.Request.WithContext(context.WithValue(c.Request.Context(), ctxkey.AccountID, int64(0)))
+	}
 	// Stop compact heartbeats before inspecting or writing the response headers.
 	if service.StopOpenAICompactSSEKeepaliveCommitted(c) {
 		streamStarted = true

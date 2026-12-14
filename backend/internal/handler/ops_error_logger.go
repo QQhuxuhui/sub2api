@@ -1642,6 +1642,10 @@ func shouldSkipFinalOpsFailure(c *gin.Context) bool {
 	if c == nil {
 		return false
 	}
+	// 本地读回故障要让运营看到：上一个账号的错误是否免监控与它无关。
+	if c.GetBool(openAIBodySpillLocalFaultKey) {
+		return false
+	}
 	if v, ok := c.Get(service.OpsSkipPassthroughKey); ok {
 		if skip, _ := v.(bool); skip {
 			return true
