@@ -121,6 +121,7 @@ func bodySpillTestConfig(dir string, enabled bool) *config.Config {
 		MaxBytes: 1 << 30, MaxUserBytes: 1 << 30, MinFreeBytes: 1,
 		WriteTimeoutSeconds: 5, SlowWriteMS: 500, SlowRecoverySeconds: 30,
 		MaxWriters: 2, MaxFiles: 8, MaxReaders: 2,
+		HighWatermarkPercent: 60, LowWatermarkPercent: 40, MinBodyBytes: 1 << 20, ReadTimeoutSeconds: 5, ReadReservePercent: 5,
 	}
 	return cfg
 }
@@ -129,7 +130,7 @@ func bodySpillTestConfig(dir string, enabled bool) *config.Config {
 func TestProvideRequestBodySpillDisabled(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "spill")
 	obs, _ := newBodyBufferTestService(newBodyBufferFakeRepo(), &bodyBufferFakeSettings{}, bodyBufferT0)
-	spill := ProvideRequestBodySpill(bodySpillTestConfig(dir, false), obs)
+	spill := ProvideRequestBodySpill(bodySpillTestConfig(dir, false), obs, nil, nil)
 	require.NotNil(t, spill)
 	require.Nil(t, spill.Store())
 	require.Nil(t, obs.spillStats.Load())
@@ -137,7 +138,7 @@ func TestProvideRequestBodySpillDisabled(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist, "nothing touches the disk while disabled")
 	spill.Stop()
 
-	require.Nil(t, ProvideRequestBodySpill(nil, obs).Store())
+	require.Nil(t, ProvideRequestBodySpill(nil, obs, nil, nil).Store())
 	var none *RequestBodySpill
 	require.Nil(t, none.Store())
 	none.Stop()
@@ -148,7 +149,7 @@ func TestProvideRequestBodySpillOpenFailureDegrades(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "not-a-dir")
 	require.NoError(t, os.WriteFile(file, []byte("x"), 0o600))
 	obs, _ := newBodyBufferTestService(newBodyBufferFakeRepo(), &bodyBufferFakeSettings{}, bodyBufferT0)
-	spill := ProvideRequestBodySpill(bodySpillTestConfig(filepath.Join(file, "spill"), true), obs)
+	spill := ProvideRequestBodySpill(bodySpillTestConfig(filepath.Join(file, "spill"), true), obs, nil, nil)
 	require.Nil(t, spill.Store())
 	require.Nil(t, obs.spillStats.Load())
 	spill.Stop()
@@ -162,7 +163,7 @@ func TestProvideRequestBodySpillEnabledFeedsMinuteData(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "spill")
 	repo := newBodyBufferFakeRepo()
 	obs, clock := newBodyBufferTestService(repo, &bodyBufferFakeSettings{}, bodyBufferT0)
-	spill := ProvideRequestBodySpill(bodySpillTestConfig(dir, true), obs)
+	spill := ProvideRequestBodySpill(bodySpillTestConfig(dir, true), obs, nil, nil)
 	store := spill.Store()
 	if store == nil {
 		t.Skip("spill store unavailable on this platform")
@@ -219,7 +220,7 @@ func TestProvideRequestBodySpillRefusesDotDotInDataDir(t *testing.T) {
 	t.Setenv("DATA_DIR", filepath.Join(base, "link")+"/..")
 
 	obs, _ := newBodyBufferTestService(newBodyBufferFakeRepo(), &bodyBufferFakeSettings{}, bodyBufferT0)
-	spill := ProvideRequestBodySpill(bodySpillTestConfig("", true), obs)
+	spill := ProvideRequestBodySpill(bodySpillTestConfig("", true), obs, nil, nil)
 	require.Nil(t, spill.Store(), "a data dir with .. is refused, not normalized")
 	for _, root := range []string{volume, base} {
 		_, err := os.Stat(filepath.Join(root, "request-body-spill", "spill-keep.tmp"))

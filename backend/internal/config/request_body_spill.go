@@ -29,6 +29,18 @@ type RequestBodySpillConfig struct {
 	MaxWriters          int `mapstructure:"max_writers"`
 	MaxFiles            int `mapstructure:"max_files"`
 	MaxReaders          int `mapstructure:"max_readers"`
+
+	// 以下五项用于把组件接入转发路径。
+	// HighWatermarkPercent / LowWatermarkPercent：预算占用升到前者开始落盘，降到
+	// 后者才停止。
+	HighWatermarkPercent int `mapstructure:"high_watermark_percent"`
+	LowWatermarkPercent  int `mapstructure:"low_watermark_percent"`
+	// MinBodyBytes：请求体实际占用大于此值才落盘。
+	MinBodyBytes int64 `mapstructure:"min_body_bytes"`
+	// ReadTimeoutSeconds：换号前把原文读回的总期限（含等预算）。
+	ReadTimeoutSeconds int `mapstructure:"read_timeout_seconds"`
+	// ReadReservePercent：存在落盘请求时，为读回保留的预算比例。
+	ReadReservePercent int `mapstructure:"read_reserve_percent"`
 }
 
 const requestBodySpillDirName = "request-body-spill"
@@ -45,6 +57,11 @@ func setRequestBodySpillDefaults() {
 	viper.SetDefault("gateway.request_body_spill.max_writers", 8)
 	viper.SetDefault("gateway.request_body_spill.max_files", 4096)
 	viper.SetDefault("gateway.request_body_spill.max_readers", 16)
+	viper.SetDefault("gateway.request_body_spill.high_watermark_percent", 60)
+	viper.SetDefault("gateway.request_body_spill.low_watermark_percent", 40)
+	viper.SetDefault("gateway.request_body_spill.min_body_bytes", int64(1<<20))
+	viper.SetDefault("gateway.request_body_spill.read_timeout_seconds", 5)
+	viper.SetDefault("gateway.request_body_spill.read_reserve_percent", 5)
 }
 
 // validate 只在组件开启时检查数值范围。
@@ -76,6 +93,16 @@ func (c RequestBodySpillConfig) validate() error {
 		return fmt.Errorf(prefix + "max_readers must be positive")
 	case c.MaxWriters > c.MaxFiles:
 		return fmt.Errorf(prefix + "max_writers must not exceed max_files")
+	case c.HighWatermarkPercent < 1 || c.HighWatermarkPercent > 100:
+		return fmt.Errorf(prefix + "high_watermark_percent must be between 1 and 100")
+	case c.LowWatermarkPercent < 0 || c.LowWatermarkPercent >= c.HighWatermarkPercent:
+		return fmt.Errorf(prefix + "low_watermark_percent must be below high_watermark_percent")
+	case c.MinBodyBytes <= 0:
+		return fmt.Errorf(prefix + "min_body_bytes must be positive")
+	case c.ReadTimeoutSeconds <= 0:
+		return fmt.Errorf(prefix + "read_timeout_seconds must be positive")
+	case c.ReadReservePercent < 1 || c.ReadReservePercent > 50:
+		return fmt.Errorf(prefix + "read_reserve_percent must be between 1 and 50")
 	}
 	return nil
 }

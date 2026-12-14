@@ -613,8 +613,10 @@ func (s *IntentRouterService) classify(ctx context.Context, cfg *intentRouterCon
 				err     error
 			}
 			done := make(chan readResult, 1)
+			// 后台协程只带分组号：in 里有整份请求体，调用方超时先走时不能被它留住。
+			groupID := in.GroupID
 			go func() {
-				got, err := s.store.GetSession(storeCtx, in.GroupID, sessionKey)
+				got, err := s.store.GetSession(storeCtx, groupID, sessionKey)
 				done <- readResult{got, err}
 			}()
 			select {
@@ -637,8 +639,9 @@ func (s *IntentRouterService) classify(ctx context.Context, cfg *intentRouterCon
 			s.record(IntentRouteEvent{GroupID: in.GroupID, Kind: "cached", Intent: rule.Name, AccountID: session.AccountID})
 			// Sliding expiry: a conversation in progress keeps its route; only
 			// one left idle for the whole TTL is classified afresh.
+			groupID, ttl := in.GroupID, cfg.CacheTTL
 			s.detached(func(ctx context.Context) error {
-				return s.store.TouchSession(ctx, in.GroupID, sessionKey, cfg.CacheTTL)
+				return s.store.TouchSession(ctx, groupID, sessionKey, ttl)
 			})
 			return s.newDecision(cfg, rule, sessionKey, session.AccountID, version)
 		}
@@ -679,8 +682,9 @@ func (s *IntentRouterService) classify(ctx context.Context, cfg *intentRouterCon
 	s.breakerSuccess(in.GroupID)
 	s.record(IntentRouteEvent{GroupID: in.GroupID, Kind: "classified", Intent: intent, LatencyMS: latency})
 	if s.store != nil && sessionKey != "" {
+		groupID, ttl := in.GroupID, cfg.CacheTTL
 		s.detached(func(ctx context.Context) error {
-			return s.store.InitSession(ctx, in.GroupID, sessionKey, intentRouteSession{Intent: intent}, cfg.CacheTTL)
+			return s.store.InitSession(ctx, groupID, sessionKey, intentRouteSession{Intent: intent}, ttl)
 		})
 	}
 	if intent == "" {

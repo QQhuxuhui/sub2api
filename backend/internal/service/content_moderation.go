@@ -1191,6 +1191,8 @@ func (s *ContentModerationService) enqueueAsync(input ContentModerationCheckInpu
 	if s == nil || s.asyncQueue == nil {
 		return
 	}
+	// 队列里的任务不需要请求体原文（要用的内容已提取）；不让它把原文留在内存里。
+	input.Body = nil
 	queueSize := defaultContentModerationQueueSize
 	if cfg != nil && cfg.QueueSize > 0 {
 		queueSize = cfg.QueueSize
@@ -1219,6 +1221,8 @@ func (s *ContentModerationService) enqueueRecord(input ContentModerationCheckInp
 	if s == nil || s.asyncQueue == nil || log == nil {
 		return
 	}
+	// 队列里的任务不需要请求体原文（要用的内容已提取）；不让它把原文留在内存里。
+	input.Body = nil
 	queueSize := defaultContentModerationQueueSize
 	if cfg != nil && cfg.QueueSize > 0 {
 		queueSize = cfg.QueueSize

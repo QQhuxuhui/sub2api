@@ -452,6 +452,9 @@ var ErrNoAvailableCompactAccounts = errors.New("no available accounts support /r
 
 // OpenAIGatewayService handles OpenAI API gateway operations
 type OpenAIGatewayService struct {
+	// requestBodySpill 是请求体落盘的进程级控制器，见 openai_body_spill.go。
+	requestBodySpill atomic.Pointer[RequestBodySpillControl]
+
 	errorIdentity         *erroridentity.Cache
 	accountRepo           AccountRepository
 	usageLogRepo          UsageLogRepository

@@ -29,10 +29,14 @@ type Cell struct {
 	RejectIngress int64 `json:"ri,omitempty"`
 	RejectHandoff int64 `json:"rh,omitempty"`
 	RejectPatch   int64 `json:"rp,omitempty"`
+	// RejectReadback：原文落盘后换号读回等不到预算而结束的请求。
+	RejectReadback int64 `json:"rr,omitempty"`
 }
 
-// Rejected 返回三种原因的预算拒绝合计。
-func (c Cell) Rejected() int64 { return c.RejectIngress + c.RejectHandoff + c.RejectPatch }
+// Rejected 返回各种原因的预算拒绝合计。
+func (c Cell) Rejected() int64 {
+	return c.RejectIngress + c.RejectHandoff + c.RejectPatch + c.RejectReadback
+}
 
 // Add 把另一个计数格累加进来。
 func (c *Cell) Add(o Cell) {
@@ -41,6 +45,7 @@ func (c *Cell) Add(o Cell) {
 	c.RejectIngress += o.RejectIngress
 	c.RejectHandoff += o.RejectHandoff
 	c.RejectPatch += o.RejectPatch
+	c.RejectReadback += o.RejectReadback
 }
 
 func (c *Cell) note(rc requestCommit) {
@@ -53,6 +58,8 @@ func (c *Cell) note(rc requestCommit) {
 		c.RejectHandoff++
 	case RejectPatch:
 		c.RejectPatch++
+	case RejectReadback:
+		c.RejectReadback++
 	}
 }
 

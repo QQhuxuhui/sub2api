@@ -23,6 +23,12 @@ func TestRequestBodySpillDefaults(t *testing.T) {
 		MaxWriters:          8,
 		MaxFiles:            4096,
 		MaxReaders:          16,
+
+		HighWatermarkPercent: 60,
+		LowWatermarkPercent:  40,
+		MinBodyBytes:         1 << 20,
+		ReadTimeoutSeconds:   5,
+		ReadReservePercent:   5,
 	}, cfg.Gateway.RequestBodySpill)
 }
 
@@ -48,21 +54,27 @@ func TestRequestBodySpillValidation(t *testing.T) {
 		Enabled: true, MaxBytes: 1, MaxUserBytes: 1, MinFreeBytes: 1,
 		WriteTimeoutSeconds: 5, SlowWriteMS: 500, SlowRecoverySeconds: 30,
 		MaxWriters: 2, MaxFiles: 2, MaxReaders: 1,
+		HighWatermarkPercent: 60, LowWatermarkPercent: 40, MinBodyBytes: 1, ReadTimeoutSeconds: 5, ReadReservePercent: 5,
 	}
 	require.NoError(t, valid.validate())
 
 	for name, mutate := range map[string]func(*RequestBodySpillConfig){
-		"max_bytes":             func(c *RequestBodySpillConfig) { c.MaxBytes = 0 },
-		"max_user_bytes":        func(c *RequestBodySpillConfig) { c.MaxUserBytes = -1 },
-		"min_free_bytes":        func(c *RequestBodySpillConfig) { c.MinFreeBytes = 0 },
-		"write_timeout_seconds": func(c *RequestBodySpillConfig) { c.WriteTimeoutSeconds = 0 },
-		"slow_write_ms":         func(c *RequestBodySpillConfig) { c.SlowWriteMS = 0 },
-		"slow_recovery_seconds": func(c *RequestBodySpillConfig) { c.SlowRecoverySeconds = 0 },
-		"slow_write_ms must be": func(c *RequestBodySpillConfig) { c.SlowWriteMS = 5000 },
-		"max_writers":           func(c *RequestBodySpillConfig) { c.MaxWriters = 0 },
-		"max_files":             func(c *RequestBodySpillConfig) { c.MaxFiles = 0 },
-		"max_readers":           func(c *RequestBodySpillConfig) { c.MaxReaders = 0 },
-		"must not exceed":       func(c *RequestBodySpillConfig) { c.MaxWriters = 3 },
+		"max_bytes":              func(c *RequestBodySpillConfig) { c.MaxBytes = 0 },
+		"max_user_bytes":         func(c *RequestBodySpillConfig) { c.MaxUserBytes = -1 },
+		"min_free_bytes":         func(c *RequestBodySpillConfig) { c.MinFreeBytes = 0 },
+		"write_timeout_seconds":  func(c *RequestBodySpillConfig) { c.WriteTimeoutSeconds = 0 },
+		"slow_write_ms":          func(c *RequestBodySpillConfig) { c.SlowWriteMS = 0 },
+		"slow_recovery_seconds":  func(c *RequestBodySpillConfig) { c.SlowRecoverySeconds = 0 },
+		"slow_write_ms must be":  func(c *RequestBodySpillConfig) { c.SlowWriteMS = 5000 },
+		"max_writers":            func(c *RequestBodySpillConfig) { c.MaxWriters = 0 },
+		"max_files":              func(c *RequestBodySpillConfig) { c.MaxFiles = 0 },
+		"max_readers":            func(c *RequestBodySpillConfig) { c.MaxReaders = 0 },
+		"must not exceed":        func(c *RequestBodySpillConfig) { c.MaxWriters = 3 },
+		"high_watermark_percent": func(c *RequestBodySpillConfig) { c.HighWatermarkPercent = 101 },
+		"low_watermark_percent":  func(c *RequestBodySpillConfig) { c.LowWatermarkPercent = 60 },
+		"min_body_bytes":         func(c *RequestBodySpillConfig) { c.MinBodyBytes = 0 },
+		"read_timeout_seconds":   func(c *RequestBodySpillConfig) { c.ReadTimeoutSeconds = 0 },
+		"read_reserve_percent":   func(c *RequestBodySpillConfig) { c.ReadReservePercent = 51 },
 	} {
 		broken := valid
 		mutate(&broken)

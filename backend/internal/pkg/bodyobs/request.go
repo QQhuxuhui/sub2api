@@ -93,10 +93,11 @@ func sizeBucketOf(n int64, known bool) SizeBucket {
 type RejectReason uint8
 
 const (
-	RejectNone    RejectReason = iota
-	RejectIngress              // 入口读取处理中（读取、拼接、解压、规范化）
-	RejectHandoff              // 读完正文后移交异步任务
-	RejectPatch                // 转发改写
+	RejectNone     RejectReason = iota
+	RejectIngress               // 入口读取处理中（读取、拼接、解压、规范化）
+	RejectHandoff               // 读完正文后移交异步任务
+	RejectPatch                 // 转发改写
+	RejectReadback              // 落盘后读回等不到预算
 )
 
 // RetryOutcome 是发生过再次尝试的请求的终态。

@@ -1107,6 +1107,8 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 
 		// Send request
 		upstreamStart := time.Now()
+		// 落盘：发出的正文已与原文无关时，原文可以在等上游期间离开内存。
+		bodySpillArm(ctx, c, body, lineageEntryBody, requestView.body, &originalBody, &canonicalImageIntentBody, &sessionSeedMemo)
 		upstreamWait := bodyobs.BeginUpstreamWait(&upstreamReq)
 		resp, err := s.doOpenAIUpstream(upstreamReq, proxyURL, account)
 		upstreamWait.Done(err)
