@@ -18,6 +18,8 @@ type BodyMemoryBudget struct {
 	limit int64
 	used  int64
 	stats bodyMemoryBudgetStats
+	// spill 是落盘相关的预留区与水位状态，见 body_budget_spill.go。
+	spill bodyMemorySpillState
 }
 
 func NewBodyMemoryBudget(limit int64) *BodyMemoryBudget {
@@ -30,6 +32,8 @@ type bodyMemoryReservation struct {
 	bytes  int64
 	closed bool
 	patch  bool
+	// priority 预留可以使用读回预留区，见 body_budget_spill.go。
+	priority bool
 }
 
 type bodyMemoryReservationKey struct{}
@@ -57,9 +61,9 @@ func WithRequestBodyMemoryScope(ctx context.Context) (context.Context, func()) {
 		return ctx, func() {}
 	}
 	parent.mu.Lock()
-	closed := parent.closed
+	closed, priority := parent.closed, parent.priority
 	parent.mu.Unlock()
-	r := &bodyMemoryReservation{budget: parent.budget, closed: closed, patch: true}
+	r := &bodyMemoryReservation{budget: parent.budget, closed: closed, patch: true, priority: priority}
 	return context.WithValue(ctx, bodyMemoryReservationKey{}, r), r.release
 }
 
@@ -97,6 +101,7 @@ func DetachRequestBodyMemory(ctx context.Context, n int64) (context.Context, fun
 		if parent.closed {
 			parent.budget.mu.Lock()
 			parent.budget.used -= moved
+			parent.budget.updateWatermarkLocked()
 			parent.budget.mu.Unlock()
 		} else {
 			parent.bytes += moved
@@ -153,7 +158,7 @@ func reserveBodyMemory(ctx context.Context, n int64) error {
 	}
 	r.budget.mu.Lock()
 	defer r.budget.mu.Unlock()
-	if n > r.budget.limit-r.budget.used {
+	if n > r.budget.availableLocked(r.priority) {
 		r.budget.noteRejected(r.patch)
 		return ErrRequestBodyMemoryBudget
 	}

@@ -67,6 +67,7 @@ func (b *BodyMemoryBudget) Limit() int64 {
 
 // noteReserved 在预留成功、used 已更新后调用；调用方持有 b.mu。
 func (b *BodyMemoryBudget) noteReserved(patch bool, n int64) {
+	b.updateWatermarkLocked()
 	if b.used > b.stats.peak {
 		b.stats.peak = b.used
 	}
@@ -81,6 +82,7 @@ func (b *BodyMemoryBudget) noteReserved(patch bool, n int64) {
 
 // noteReleased 在归还 n 字节后调用；调用方持有 b.mu。
 func (b *BodyMemoryBudget) noteReleased(patch bool, n int64) {
+	b.updateWatermarkLocked()
 	if patch {
 		b.stats.patchUsed -= n
 	}
