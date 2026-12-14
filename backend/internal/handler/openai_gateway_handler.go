@@ -740,11 +740,18 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	pricingCtx, pricingAt := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
 	c.Request = c.Request.WithContext(pricingCtx)
 
+	// 请求体落盘：候选请求的原文由 bodySpill 保管，等上游期间可以离开内存。
+	bodySpill := h.beginResponsesBodySpill(c, apiKey, subject.UserID, body, sessionHashBody, forwardBody)
+	defer func() { bodySpill.Close(c.Request.Context()) }()
+
 	for {
 		// Streaming Forward intentionally detaches the upstream request so usage can
 		// be drained after a disconnect. Re-check the client context before every
 		// account attempt so a canceled request never starts a failover replay.
 		if !openAIRequestAllowsFailoverReplay(c) {
+			return
+		}
+		if !h.restoreResponsesBodySpill(c, bodySpill, streamStarted, &body, &sessionHashBody, &forwardBody) {
 			return
 		}
 		// Select account supporting the requested model
@@ -890,6 +897,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		// reasoning item（含耦合的 id/summary），避免非透传上游 400 拒绝 Kiro reasoning 形态。
 		attemptBody := h.deriveOpenAIForwardAttemptBody(reqLog, forwardBody, account, &passthroughFailoverState)
 		attemptBody = callIDShortener.apply(attemptBody, account, reqLog)
+		forwardCtx := h.parkResponsesBodySpill(c, bodySpill, apiKey.ID, &body, &sessionHashBody, &forwardBody, &callIDShortener)
 		result, err := func() (*service.OpenAIForwardResult, error) {
 			defer func() {
 				if accountReleaseFunc != nil {
@@ -897,8 +905,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				}
 			}()
 			bodyobs.NoteAttempt(c.Request.Context())
-			return h.gatewayService.Forward(c.Request.Context(), c, account, attemptBody)
+			return h.gatewayService.Forward(forwardCtx, c, account, takeBytes(&attemptBody))
 		}()
+		bodySpill.EndAttempt()
 		if h.handleForwardRequestBodyMemoryOverload(c, err, streamStarted) {
 			return
 		}
@@ -906,7 +915,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		if service.GetOpsCyberPolicy(c) != nil {
 			cyberBlockBodyHTTP = sessionHashBody
 		}
-		h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil, cyberBlockBodyHTTP, clientRequestedUsageFields(c, channelMapping, reqModel, ""), service.HashUsageRequestPayload(body))
+		h.recordCyberPolicyIfMarked(c, apiKey, account, subscription, reqModel, err != nil, cyberBlockBodyHTTP, clientRequestedUsageFields(c, channelMapping, reqModel, ""), bodySpill.UsageHash(func() string { return service.HashUsageRequestPayload(body) }))
 		forwardDurationMs := time.Since(forwardStart).Milliseconds()
 		upstreamLatencyMs, _ := getContextInt64(c, service.OpsUpstreamLatencyMsKey)
 		responseLatencyMs := forwardDurationMs
@@ -926,7 +935,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			stampOpenAIRequestedReasoningEffort(res, c)
 			userAgent := c.GetHeader("User-Agent")
 			clientIP := ip.GetClientIP(c)
-			requestPayloadHash := service.HashUsageRequestPayload(body)
+			requestPayloadHash := bodySpill.UsageHash(func() string { return service.HashUsageRequestPayload(body) })
 			inboundEndpoint := GetInboundEndpoint(c)
 			upstreamEndpoint := resolveOpenAIUpstreamEndpoint(c, account, res)
 			quotaPlatform := service.QuotaPlatform(c.Request.Context(), apiKey)
@@ -1052,18 +1061,25 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 							continue
 						}
 					}
-					h.gatewayService.RecordOpenAIAccountSwitch()
+					// 切号上报挪到「确定要继续且原文已取回」之后：两个结束分支各自上报
+					// （与原先等价），落盘请求读回失败时这次没有发生的换号不计入统计。
 					failedAccountIDs[account.ID] = struct{}{}
 					lastFailoverErr = failoverErr
 					if switchCount >= maxAccountSwitches {
+						h.gatewayService.RecordOpenAIAccountSwitch()
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
 					switchCount++
 					if h.gatewayService.ShouldStopOpenAIOAuth429Failover(account, failoverErr.StatusCode, switchCount, &oauth429FailoverState) {
+						h.gatewayService.RecordOpenAIAccountSwitch()
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}
+					if !h.restoreResponsesBodySpill(c, bodySpill, streamStarted, &body, &sessionHashBody, &forwardBody) {
+						return
+					}
+					h.gatewayService.RecordOpenAIAccountSwitch()
 					failoverSwitchFields := []zap.Field{
 						zap.Int64("account_id", account.ID),
 						zap.Int("upstream_status", failoverErr.StatusCode),
@@ -1117,6 +1133,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		// 使用量记录通过有界 worker 池提交，避免请求热路径创建无界 goroutine。
 		submitResponsesUsage(result)
 		failoverTrack.recovered = true
+		bodySpill.MarkSucceeded()
 		bodyobs.NoteOutcome(c.Request.Context(), result != nil && result.ClientDisconnect)
 		reqLog.Debug("openai.request_completed",
 			zap.Int64("account_id", account.ID),
@@ -4800,7 +4817,7 @@ func (h *OpenAIGatewayHandler) recordCyberPolicyIfMarked(c *gin.Context, apiKey 
 	}
 	cyberLogOnly := h.cyberPolicyLogOnly(c, apiKey)
 	if gwSvc != nil && apiKey != nil && !cyberLogOnly {
-		block := buildCyberSessionBlock(apiKey.ID, c, cyberBlockBody)
+		block := cyberSessionBlockFor(c, apiKey.ID, cyberBlockBody)
 		if len(block.Keys) > 0 {
 			blockCtx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 			gwSvc.MarkCyberSessionBlocked(blockCtx, block)

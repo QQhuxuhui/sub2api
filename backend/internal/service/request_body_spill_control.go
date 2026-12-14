@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -166,11 +167,12 @@ type RequestBodySpillControl struct {
 	settingRepo      SettingRepository
 	now              func() time.Time
 
-	minBodyBytes   int64
-	readTimeout    time.Duration
-	highPercent    int64
-	lowPercent     int64
-	reservePercent int64
+	minBodyBytes int64
+	// readTimeoutNanos 是换号前读回原文的总期限，见 SetReadTimeout。
+	readTimeoutNanos atomic.Int64
+	highPercent      int64
+	lowPercent       int64
+	reservePercent   int64
 
 	budgetMu sync.Mutex
 	budget   *httputil.BodyMemoryBudget
@@ -202,7 +204,6 @@ func newRequestBodySpillControl(cfg *config.Config, store bodySpillStore, settin
 		settingRepo:    settingRepo,
 		now:            now,
 		minBodyBytes:   1 << 20,
-		readTimeout:    5 * time.Second,
 		highPercent:    60,
 		lowPercent:     40,
 		reservePercent: 5,
@@ -210,6 +211,7 @@ func newRequestBodySpillControl(cfg *config.Config, store bodySpillStore, settin
 		buckets:        map[int64]*BodySpillIntegrationStats{},
 		stop:           make(chan struct{}),
 	}
+	c.readTimeoutNanos.Store(int64(5 * time.Second))
 	c.settings.GroupIDs = []int64{}
 	c.oldest = now().Unix() / 60
 	if cfg != nil {
@@ -219,7 +221,7 @@ func newRequestBodySpillControl(cfg *config.Config, store bodySpillStore, settin
 			c.minBodyBytes = s.MinBodyBytes
 		}
 		if s.ReadTimeoutSeconds > 0 {
-			c.readTimeout = time.Duration(s.ReadTimeoutSeconds) * time.Second
+			c.readTimeoutNanos.Store(int64(time.Duration(s.ReadTimeoutSeconds) * time.Second))
 		}
 		if s.HighWatermarkPercent > 0 {
 			c.highPercent = int64(s.HighWatermarkPercent)
@@ -234,6 +236,19 @@ func newRequestBodySpillControl(cfg *config.Config, store bodySpillStore, settin
 		store.SetBlocked(bodyspill.BlockOperator, true)
 	}
 	return c
+}
+
+// readTimeout 返回读回的总期限。
+func (c *RequestBodySpillControl) readTimeout() time.Duration {
+	return time.Duration(c.readTimeoutNanos.Load())
+}
+
+// SetReadTimeout 调整读回的总期限；非正数忽略。启动时取自配置，这里供测试与排障
+// 时临时调整，不持久化。
+func (c *RequestBodySpillControl) SetReadTimeout(d time.Duration) {
+	if c != nil && d > 0 {
+		c.readTimeoutNanos.Store(int64(d))
+	}
 }
 
 // AttachBudget 把请求体预算交给控制器：设置预留区比例与水位阈值。
@@ -726,7 +741,7 @@ func (c *RequestBodySpillControl) Status() BodySpillStatus {
 			HighPercent:   c.highPercent,
 			LowPercent:    c.lowPercent,
 			MinBodyBytes:  c.minBodyBytes,
-			ReadTimeoutMS: c.readTimeout.Milliseconds(),
+			ReadTimeoutMS: c.readTimeout().Milliseconds(),
 			ReservePct:    c.reservePercent,
 		},
 	}

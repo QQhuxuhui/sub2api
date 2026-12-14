@@ -304,7 +304,7 @@ func (s *OpenAIBodySpill) Restore(reqCtx context.Context) (result BodySpillResto
 		}
 	}
 
-	readCtx, cancel := context.WithTimeout(reqCtx, s.control.readTimeout)
+	readCtx, cancel := context.WithTimeout(reqCtx, s.control.readTimeout())
 	lease, err := handle.Read(readCtx, acquire)
 	cancel()
 	// 从这里起，迟到的 acquire 只负责归还它拿到的预算，不再影响任何请求级判断：

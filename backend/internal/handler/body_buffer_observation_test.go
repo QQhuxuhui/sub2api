@@ -173,7 +173,7 @@ func TestBodyBufferHookPlacement(t *testing.T) {
 		adjacent [][2]string
 	}{
 		{"openai_gateway_handler.go", 2, 2, [][2]string{
-			{attempt, "return h.gatewayService.Forward(c.Request.Context(), c, account, attemptBody)"},
+			{attempt, "return h.gatewayService.Forward(forwardCtx, c, account, takeBytes(&attemptBody))"},
 			{attempt, "return h.gatewayService.ForwardAsAnthropic("},
 			{outcome, `reqLog.Debug("openai.request_completed",`},
 			{outcome, `reqLog.Debug("openai_messages.request_completed",`},

@@ -79,6 +79,8 @@ type Handlers struct {
 	BatchImage       *BatchImageHandler
 	// BodyBufferObservation 是请求体缓冲观测服务；nil 表示未装配（测试）。
 	BodyBufferObservation *service.BodyBufferObservationService
+	// RequestBodySpill 是请求体落盘组件及其控制器；nil 表示未装配（测试）。
+	RequestBodySpill *service.RequestBodySpill
 }
 
 // BuildInfo contains build-time information

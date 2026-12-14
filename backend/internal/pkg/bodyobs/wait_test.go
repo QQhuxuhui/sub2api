@@ -4,7 +4,9 @@ package bodyobs
 
 import (
 	"context"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
@@ -234,12 +236,15 @@ func TestBodyBufferWaitFailureTerminalStates(t *testing.T) {
 		require.Zero(t, wait.CallsWithoutSend)
 	})
 	t.Run("未发送即失败记无发送", func(t *testing.T) {
-		srv := httptest.NewServer(http.NotFoundHandler())
-		url := srv.URL
-		client := srv.Client()
-		srv.Close() // 连接会被拒绝
+		// 连接一律建立失败。不用「关掉的测试服务器」：它的端口可能被同时运行的别的
+		// 测试重新占用，请求就会真的发出去。
+		client := &http.Client{Transport: &http.Transport{
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				return nil, errors.New("connection refused")
+			},
+		}}
 		agg, ctx := newWaitHarness(t)
-		resp, err := doTraced(t, client, ctx, http.MethodPost, url, "payload")
+		resp, err := doTraced(t, client, ctx, http.MethodPost, "http://127.0.0.1:9/", "payload")
 		require.Error(t, err)
 		drain(resp)
 		wait := sealAll(agg)

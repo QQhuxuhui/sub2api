@@ -1285,6 +1285,7 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 			entry.ClientIP = &clientIP
 		}
 
+		suppressOpsUpstreamAttributionForLocalSpillFault(c, entry)
 		enqueueOpsErrorLog(ops, entry)
 	}
 }
@@ -1590,6 +1591,7 @@ func logOpsStreamErrorValue(c *gin.Context, ops *service.OpsService, wireStatus 
 		entry.ClientIP = &clientIP
 	}
 
+	suppressOpsUpstreamAttributionForLocalSpillFault(c, entry)
 	enqueueOpsErrorLog(ops, entry)
 }
 

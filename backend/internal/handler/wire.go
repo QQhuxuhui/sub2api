@@ -233,9 +233,11 @@ func ProvideHandlers(
 	_ *service.IdempotencyCleanupService,
 	_ *service.OpenAIQuotaAutoResetService,
 	bodyBufferObservation *service.BodyBufferObservationService,
+	requestBodySpill *service.RequestBodySpill,
 ) *Handlers {
 	return &Handlers{
 		BodyBufferObservation: bodyBufferObservation,
+		RequestBodySpill:      requestBodySpill,
 		Auth:             authHandler,
 		User:             userHandler,
 		MCPOAuth:         mcpOAuthHandler,

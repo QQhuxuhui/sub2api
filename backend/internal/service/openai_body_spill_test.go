@@ -9,6 +9,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1209,4 +1212,56 @@ func TestBytesShareArray(t *testing.T) {
 	require.True(t, sameByteSlice(a, a[:10]))
 	require.False(t, sameByteSlice(a, a[:9]))
 	require.False(t, sameByteSlice(a, bytes.Clone(a)))
+}
+
+// 内容审核的两个入队函数都不把请求体原文带进队列：工作协程只用已提取的内容。
+func TestContentModerationQueueDoesNotRetainRequestBody(t *testing.T) {
+	body := make([]byte, 4096)
+	input := ContentModerationCheckInput{Body: body, GroupID: nil, Model: "m", Endpoint: "/v1/responses"}
+
+	s := &ContentModerationService{asyncQueue: make(chan contentModerationTask, 2)}
+	s.enqueueAsync(input, nil, ContentModerationInput{Text: "extracted"}, "hash")
+	s.enqueueRecord(input, nil, &ContentModerationLog{}, "hash", true, true)
+	require.Len(t, s.asyncQueue, 2)
+	for range 2 {
+		task := <-s.asyncQueue
+		require.Nil(t, task.input.Body)
+		require.Equal(t, "m", task.input.Model, "the scalar fields the worker reads are kept")
+	}
+	require.Len(t, input.Body, 4096, "the caller's own value is untouched")
+}
+
+// 意图路由里会活过 Decide 的后台任务都不捕获带着请求体的输入。
+func TestIntentRouteBackgroundClosuresDoNotCaptureInput(t *testing.T) {
+	raw, err := os.ReadFile("intent_route_service.go")
+	require.NoError(t, err)
+	source := string(raw)
+	for _, call := range []string{"s.store.GetSession(", "s.store.TouchSession(", "s.store.InitSession("} {
+		idx := strings.Index(source, call)
+		require.Positive(t, idx, call)
+		line := source[idx:]
+		line = line[:strings.Index(line, "\n")]
+		require.NotContains(t, line, "in.", "%s must be called with values taken out of the input beforehand", call)
+	}
+}
+
+// 组件开关关闭时控制器仍然存在，但不访问磁盘，也没有请求会成为候选。
+func TestProvideRequestBodySpillAlwaysHasControl(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "spill")
+	settings := &bodySpillFakeSettings{values: map[string]string{SettingKeyRequestBodySpill: `{"enabled":true,"group_ids":[4]}`}}
+	gateway := &OpenAIGatewayService{}
+	spill := ProvideRequestBodySpill(bodySpillTestConfig(dir, false), nil, settings, gateway)
+	t.Cleanup(spill.Stop)
+	require.Nil(t, spill.Store())
+	control := spill.Control()
+	require.NotNil(t, control)
+	require.Same(t, control, gateway.RequestBodySpill(), "the gateway service gets the same controller")
+	require.Equal(t, BodySpillSettings{Enabled: true, GroupIDs: []int64{4}}, control.Settings(), "settings are loaded at start")
+	require.False(t, control.active())
+	_, err := os.Stat(dir)
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	var none *OpenAIGatewayService
+	require.Nil(t, none.RequestBodySpill())
+	none.SetRequestBodySpill(control)
 }

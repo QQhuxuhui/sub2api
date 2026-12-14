@@ -151,5 +151,10 @@ func registerBodyBufferRoutes(adminGroup *gin.RouterGroup, h *handler.Handlers) 
 		group.GET("/groups", bodyBuffer.GetGroups)
 		group.GET("/settings", bodyBuffer.GetSettings)
 		group.PUT("/settings", bodyBuffer.UpdateSettings)
+
+		spill := admin.NewBodySpillHandler(h.RequestBodySpill.Control())
+		group.GET("/spill", spill.GetStatus)
+		group.PUT("/spill", spill.UpdateSettings)
+		group.POST("/spill/reset-breaker", spill.ResetBreaker)
 	}
 }
