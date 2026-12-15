@@ -330,6 +330,49 @@ func (s *SettingService) SetOpenAICacheExitSim(ctx context.Context, cfg OpenAICa
 	if s == nil || s.settingRepo == nil {
 		return cfg, errors.New("setting repository unavailable")
 	}
+	openAICacheExitSimSaveMu.Lock()
+	defer openAICacheExitSimSaveMu.Unlock()
+	return s.setOpenAICacheExitSimLocked(ctx, cfg)
+}
+
+// MergeOpenAICacheExitSim stores a submitted configuration whose omitted
+// fields (groups, overrides, upstream_floor: nil) keep the stored values. The
+// stored value is read under the save lock, so a concurrent save of an
+// omitted field is not written back with its old value.
+func (s *SettingService) MergeOpenAICacheExitSim(ctx context.Context, cfg OpenAICacheExitSimConfig) (OpenAICacheExitSimConfig, error) {
+	if s == nil || s.settingRepo == nil {
+		return cfg, errors.New("setting repository unavailable")
+	}
+	openAICacheExitSimSaveMu.Lock()
+	defer openAICacheExitSimSaveMu.Unlock()
+	if cfg.Groups == nil || cfg.Overrides == nil || cfg.UpstreamFloor == nil {
+		current, err := loadOpenAICacheExitSimConfig(ctx, s.settingRepo)
+		if err != nil {
+			return cfg, err
+		}
+		if cfg.Groups == nil {
+			cfg.Groups = current.Groups
+		}
+		if cfg.Overrides == nil {
+			cfg.Overrides = current.Overrides
+		}
+		if cfg.UpstreamFloor == nil {
+			cfg.UpstreamFloor = current.UpstreamFloor
+		}
+	}
+	if err := cfg.Validate(); err != nil {
+		return cfg, fmt.Errorf("%w: %s", ErrOpenAICacheExitSimInvalid, err.Error())
+	}
+	return s.setOpenAICacheExitSimLocked(ctx, cfg)
+}
+
+// ErrOpenAICacheExitSimInvalid wraps a validation error of a submitted
+// configuration (the message names the field).
+var ErrOpenAICacheExitSimInvalid = errors.New("invalid exit cache simulation configuration")
+
+// setOpenAICacheExitSimLocked validates and stores; the caller holds
+// openAICacheExitSimSaveMu.
+func (s *SettingService) setOpenAICacheExitSimLocked(ctx context.Context, cfg OpenAICacheExitSimConfig) (OpenAICacheExitSimConfig, error) {
 	if cfg.GroupIDs == nil {
 		cfg.GroupIDs = []int64{}
 	}
@@ -341,8 +384,6 @@ func (s *SettingService) SetOpenAICacheExitSim(ctx context.Context, cfg OpenAICa
 	if err != nil {
 		return cfg, err
 	}
-	openAICacheExitSimSaveMu.Lock()
-	defer openAICacheExitSimSaveMu.Unlock()
 	if err := s.settingRepo.Set(ctx, SettingKeyOpenAICacheExitSim, string(data)); err != nil {
 		return cfg, err
 	}

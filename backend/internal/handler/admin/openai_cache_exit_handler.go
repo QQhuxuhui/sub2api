@@ -1,6 +1,8 @@
 package admin
 
 import (
+	"errors"
+
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -28,28 +30,13 @@ func (h *OpenAICacheHandler) UpdateExitSimulation(c *gin.Context) {
 		return
 	}
 	// A client that does not send the operator fields (groups, overrides,
-	// upstream_floor) keeps the stored ones; each is checked on its own.
-	if req.Groups == nil || req.Overrides == nil || req.UpstreamFloor == nil {
-		current, err := h.settingService.GetOpenAICacheExitSim(c.Request.Context())
-		if err != nil {
-			response.ErrorFrom(c, err)
-			return
-		}
-		if req.Groups == nil {
-			req.Groups = current.Groups
-		}
-		if req.Overrides == nil {
-			req.Overrides = current.Overrides
-		}
-		if req.UpstreamFloor == nil {
-			req.UpstreamFloor = current.UpstreamFloor
-		}
-	}
-	if err := req.Validate(); err != nil {
+	// upstream_floor) keeps the stored ones; each is checked on its own, and
+	// the stored value is read under the save lock.
+	saved, err := h.settingService.MergeOpenAICacheExitSim(c.Request.Context(), req)
+	if errors.Is(err, service.ErrOpenAICacheExitSimInvalid) {
 		response.BadRequest(c, err.Error())
 		return
 	}
-	saved, err := h.settingService.SetOpenAICacheExitSim(c.Request.Context(), req)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return

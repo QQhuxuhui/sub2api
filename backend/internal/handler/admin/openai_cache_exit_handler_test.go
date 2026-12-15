@@ -2,9 +2,12 @@ package admin
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -88,4 +91,55 @@ func TestOpenAICacheUpdateExitSimulation_UpstreamFloor(t *testing.T) {
 
 	cfg = put(`{` + table + `,"groups":[],"overrides":[]}`)
 	require.False(t, *floor(cfg), "the operator panel's shape without the field keeps it too")
+}
+
+// exitSimBlockingRepo holds the first read of the exit configuration until
+// released, so a second save can try to interleave.
+type exitSimBlockingRepo struct {
+	*testSettingRepo
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (r *exitSimBlockingRepo) GetValue(ctx context.Context, key string) (string, error) {
+	r.once.Do(func() {
+		close(r.entered)
+		<-r.release
+	})
+	return r.testSettingRepo.GetValue(ctx, key)
+}
+
+// The operator panel omits upstream_floor while the exit card turns it on: the
+// omitted field is read under the save lock, so the older value is never
+// written back over the newer one.
+func TestOpenAICacheUpdateExitSimulation_ConcurrentSaveKeepsUpstreamFloor(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	repo := &exitSimBlockingRepo{testSettingRepo: newTestSettingRepo(), entered: make(chan struct{}), release: make(chan struct{})}
+	repo.values[service.SettingKeyOpenAICacheExitSim] = `{"enabled":true,"group_ids":[4],"groups":[],"overrides":[],"upstream_floor":false}`
+	h := &OpenAICacheHandler{settingService: service.NewSettingService(repo, nil)}
+	r := gin.New()
+	r.PUT("/exit-sim", h.UpdateExitSimulation)
+	table := `"enabled":true,"group_ids":[4],"gap_ratios":[{"max_seconds":30,"ratio":90},{"max_seconds":0,"ratio":40}],"unknown_ratio":95`
+	put := func(body string) {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPut, "/exit-sim", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); put(`{` + table + `,"groups":[],"overrides":[]}`) }() // operator panel, no field
+	<-repo.entered
+	go func() { defer wg.Done(); put(`{` + table + `,"upstream_floor":true}`) }() // exit card
+	time.Sleep(50 * time.Millisecond)
+	close(repo.release)
+	wg.Wait()
+
+	cfg, err := service.ParseOpenAICacheExitSimConfig(repo.values[service.SettingKeyOpenAICacheExitSim])
+	require.NoError(t, err)
+	require.NotNil(t, cfg.UpstreamFloor)
+	require.True(t, *cfg.UpstreamFloor)
 }
