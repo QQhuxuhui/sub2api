@@ -111,7 +111,7 @@ describe('OpenAICacheOpsPanel', () => {
     expect(showSuccess).toHaveBeenCalled()
   })
 
-  it('保存时原样带回兜底开关；高级设置改了开关后即使保留草稿也重新预计', async () => {
+  it('保存时不带兜底开关（后端保留已存值）；高级设置改了开关后即使保留草稿也重新预计', async () => {
     getOpsOverview.mockResolvedValue({ ...overview(), config: { ...overview().config, upstream_floor: true } })
     const wrapper = mountPanel()
     await settle()
@@ -128,7 +128,28 @@ describe('OpenAICacheOpsPanel', () => {
 
     await wrapper.get('[data-testid="openai-cache-ops-save"]').trigger('click')
     await flushPromises()
-    expect(updateExitSimulation).toHaveBeenCalledWith(expect.objectContaining({ upstream_floor: false }))
+    expect(updateExitSimulation).toHaveBeenCalledTimes(1)
+    expect(updateExitSimulation.mock.calls[0][0]).not.toHaveProperty('upstream_floor')
+  })
+
+  it('兜底口径变化后，防抖期间返回的旧预计不写回；新预计失败时不显示旧口径结果', async () => {
+    getOpsOverview.mockResolvedValue({ ...overview(), config: { ...overview().config, upstream_floor: true } })
+    const wrapper = mountPanel()
+    await settle()
+    await wrapper.get('[data-testid="openai-cache-ops-preset-high"]').trigger('click')
+    // 旧口径的预计挂起，等口径切换后才返回。
+    let resolveOld: (v: unknown) => void = () => {}
+    estimateOps.mockImplementationOnce(() => new Promise((r) => { resolveOld = r }))
+    vi.advanceTimersByTime(300)
+    await flushPromises()
+
+    getOpsOverview.mockResolvedValue({ ...overview(), config: { ...overview().config, upstream_floor: false } })
+    estimateOps.mockRejectedValueOnce(new Error('x'))
+    await (wrapper.vm as unknown as { load: () => Promise<void> }).load()
+    await flushPromises()
+    resolveOld({ curve: table, unknown_ratio: 95, rate: 91.3, est_rate: 12.3, revenue: 100, est_revenue: 1, basis: 'scaled' })
+    await settle()
+    expect(wrapper.get('[data-testid="openai-cache-ops-estimate"]').text()).not.toContain('12.3%')
   })
 
   it('逐档微调写入该组自己的间隔表，撤销恢复', async () => {

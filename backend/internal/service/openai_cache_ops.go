@@ -73,9 +73,6 @@ func (o OpenAICacheOpsBinsOptions) cacheKey() string {
 // opsBinsOptions is the estimate's options under a configuration.
 func (c OpenAICacheExitSimConfig) opsBinsOptions() OpenAICacheOpsBinsOptions {
 	opts := OpenAICacheOpsBinsOptions{IncludeAll: !c.upstreamFloorOn()}
-	if !opts.IncludeAll {
-		return opts
-	}
 	users := map[int64]struct{}{}
 	accounts := map[int64]struct{}{}
 	for _, o := range c.Overrides {

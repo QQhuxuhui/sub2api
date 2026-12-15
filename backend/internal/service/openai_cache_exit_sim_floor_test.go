@@ -185,13 +185,14 @@ func TestOpenAICacheOps_EstimateFollowsUpstreamFloor(t *testing.T) {
 	require.Equal(t, []int64{7}, repo.binOpts[1].ExcludeUsers)
 	require.Empty(t, repo.binOpts[1].ExcludeAccounts)
 
-	// upstream_floor on: lifted requests only, no exclusions.
+	// upstream_floor on: lifted requests only; "off" exceptions still left out
+	// (their reachable reads would otherwise lift a group not yet simulated).
 	on := true
 	cfg.UpstreamFloor = &on
 	_, err = s.OpsEstimate(ctx, cfg, OpenAICacheOpsDraft{GroupID: 4, Enabled: true, Level: 20}, 24)
 	require.NoError(t, err)
 	require.Len(t, repo.binOpts, 3)
-	require.Equal(t, OpenAICacheOpsBinsOptions{IncludeAll: false}, repo.binOpts[2])
+	require.Equal(t, OpenAICacheOpsBinsOptions{IncludeAll: false, ExcludeUsers: []int64{7}, ExcludeAccounts: []int64{}}, repo.binOpts[2])
 
 	// Group not on the exit simulation: the floor lifts the estimate only
 	// when on.
