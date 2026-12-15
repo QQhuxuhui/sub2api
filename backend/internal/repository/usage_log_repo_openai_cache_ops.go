@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -49,20 +50,38 @@ func (r *openAICacheStatsRepository) ListOpenAICacheOpsGroups(ctx context.Contex
 // ListOpenAICacheOpsBins reads, for one group, the lifted requests by
 // permille of shown/reachable, the reachable totals and the revenue per
 // shown cache token.
-func (r *openAICacheStatsRepository) ListOpenAICacheOpsBins(ctx context.Context, groupID int64, start, end time.Time) (service.OpenAICacheOpsBins, error) {
+func (r *openAICacheStatsRepository) ListOpenAICacheOpsBins(ctx context.Context, groupID int64, start, end time.Time, opts service.OpenAICacheOpsBinsOptions) (service.OpenAICacheOpsBins, error) {
 	var out service.OpenAICacheOpsBins
+	args := []any{groupID, start, end}
 	base := `
 		FROM usage_logs
 		WHERE group_id = $1 AND created_at >= $2 AND created_at < $3
 		  AND cache_sim_reachable_tokens > 0
 		  AND account_id IN (SELECT id FROM accounts WHERE platform = 'openai')
 		  AND ` + openAICacheTextRequestPredicate
+	// "Off" exceptions show the upstream's value whatever the strength: they
+	// take no part in the estimate. A condition only for a non-empty list (an
+	// empty array parameter must not reach <> ALL).
+	if len(opts.ExcludeUsers) > 0 {
+		args = append(args, pq.Array(opts.ExcludeUsers))
+		base += fmt.Sprintf(" AND user_id <> ALL($%d)", len(args))
+	}
+	if len(opts.ExcludeAccounts) > 0 {
+		args = append(args, pq.Array(opts.ExcludeAccounts))
+		base += fmt.Sprintf(" AND account_id <> ALL($%d)", len(args))
+	}
+	lifted := `
+		  AND cache_read_tokens > COALESCE(raw_cache_read_tokens, 0)`
+	if opts.IncludeAll {
+		// The simulated value stands, also below the upstream: every request
+		// with a reachable value scales with the strength.
+		lifted = ""
+	}
 	rows, err := r.sql.QueryContext(ctx, `
 		SELECT LEAST(1000, FLOOR(cache_read_tokens * 1000.0 / cache_sim_reachable_tokens))::int AS bin,
 		       COALESCE(SUM(cache_read_tokens), 0), COALESCE(SUM(cache_sim_reachable_tokens), 0)
-		`+base+`
-		  AND cache_read_tokens > COALESCE(raw_cache_read_tokens, 0)
-		GROUP BY bin`, groupID, start, end)
+		`+base+lifted+`
+		GROUP BY bin`, args...)
 	if err != nil {
 		return out, err
 	}
@@ -90,7 +109,7 @@ func (r *openAICacheStatsRepository) ListOpenAICacheOpsBins(ctx context.Context,
 		         (input_cost / NULLIF(input_tokens, 0) - COALESCE(cache_read_cost / NULLIF(cache_read_tokens, 0), 0))
 		           * COALESCE(actual_cost / NULLIF(total_cost, 0), 1) AS u
 		  `+base+`
-		) x`, []any{groupID, start, end}, &out.Reach, &out.ReachShown, &out.ReachRaw, &unitNum, &unitDen)
+		) x`, args, &out.Reach, &out.ReachShown, &out.ReachRaw, &unitNum, &unitDen)
 	if err != nil {
 		return out, err
 	}

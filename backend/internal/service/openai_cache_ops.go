@@ -3,9 +3,11 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -45,6 +47,61 @@ type OpenAICacheOpsBin struct {
 	Reach    int64
 }
 
+// OpenAICacheOpsBinsOptions narrows the estimate's requests.
+type OpenAICacheOpsBinsOptions struct {
+	// IncludeAll: bin every request with a reachable value (the simulated
+	// value stands, also below the upstream); false: only lifted requests.
+	IncludeAll bool
+	// ExcludeUsers / ExcludeAccounts: requests whose shown value is the
+	// upstream's whatever the strength ("off" exceptions); sorted, distinct.
+	ExcludeUsers    []int64
+	ExcludeAccounts []int64
+}
+
+// cacheKey identifies the options in the bins cache.
+func (o OpenAICacheOpsBinsOptions) cacheKey() string {
+	ids := func(v []int64) string {
+		parts := make([]string, len(v))
+		for i, id := range v {
+			parts[i] = strconv.FormatInt(id, 10)
+		}
+		return strings.Join(parts, ",")
+	}
+	return fmt.Sprintf("all=%t:u=%s:a=%s", o.IncludeAll, ids(o.ExcludeUsers), ids(o.ExcludeAccounts))
+}
+
+// opsBinsOptions is the estimate's options under a configuration.
+func (c OpenAICacheExitSimConfig) opsBinsOptions() OpenAICacheOpsBinsOptions {
+	opts := OpenAICacheOpsBinsOptions{IncludeAll: !c.upstreamFloorOn()}
+	if !opts.IncludeAll {
+		return opts
+	}
+	users := map[int64]struct{}{}
+	accounts := map[int64]struct{}{}
+	for _, o := range c.Overrides {
+		if o.Mode != OpenAICacheExitModeOff {
+			continue
+		}
+		switch o.Kind {
+		case OpenAICacheExitOverrideUser:
+			users[o.ID] = struct{}{}
+		case OpenAICacheExitOverrideAccount:
+			accounts[o.ID] = struct{}{}
+		}
+	}
+	sorted := func(m map[int64]struct{}) []int64 {
+		out := make([]int64, 0, len(m))
+		for id := range m {
+			out = append(out, id)
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+		return out
+	}
+	opts.ExcludeUsers = sorted(users)
+	opts.ExcludeAccounts = sorted(accounts)
+	return opts
+}
+
 // OpenAICacheOpsBins is what the estimate needs for one group.
 type OpenAICacheOpsBins struct {
 	Bins []OpenAICacheOpsBin
@@ -71,7 +128,7 @@ type OpenAICacheOpsHealth struct {
 // OpenAICacheOpsRepository reads usage_logs for the operator page.
 type OpenAICacheOpsRepository interface {
 	ListOpenAICacheOpsGroups(ctx context.Context, start, end time.Time) ([]OpenAICacheOpsGroupRow, error)
-	ListOpenAICacheOpsBins(ctx context.Context, groupID int64, start, end time.Time) (OpenAICacheOpsBins, error)
+	ListOpenAICacheOpsBins(ctx context.Context, groupID int64, start, end time.Time, opts OpenAICacheOpsBinsOptions) (OpenAICacheOpsBins, error)
 	GetOpenAICacheOpsHealth(ctx context.Context, groupID int64, start, end time.Time) (OpenAICacheOpsHealth, error)
 	// ListOpenAICacheOpsNames: active OpenAI groups, and the names of users and accounts.
 	ListOpenAICacheOpsNames(ctx context.Context, userIDs, accountIDs []int64) (groups map[int64]string, users map[int64]string, accounts map[int64]string, err error)
@@ -373,9 +430,10 @@ func (s *OpenAICacheStatsService) OpsEstimate(ctx context.Context, cfg OpenAICac
 		return est, nil
 	}
 	end := start.Add(time.Duration(hours) * time.Hour)
-	key := "bins:" + start.Format(time.RFC3339) + ":" + strconv.FormatInt(draft.GroupID, 10)
+	opts := cfg.opsBinsOptions()
+	key := "bins:" + start.Format(time.RFC3339) + ":" + strconv.FormatInt(draft.GroupID, 10) + ":" + opts.cacheKey()
 	bins, err := openAICacheOpsCached(key, openAICacheOpsBinsTTL, func() (OpenAICacheOpsBins, error) {
-		return repo.ListOpenAICacheOpsBins(ctx, draft.GroupID, start, end)
+		return repo.ListOpenAICacheOpsBins(ctx, draft.GroupID, start, end, opts)
 	})
 	if err != nil {
 		return nil, err
@@ -405,14 +463,18 @@ func (s *OpenAICacheStatsService) OpsEstimate(ctx context.Context, cfg OpenAICac
 		}
 	} else {
 		// Not on the exit simulation now: reachable reads × the draft's
-		// average ratio (gap rows weighted equally), never below upstream.
+		// average ratio (gap rows weighted equally); never below upstream
+		// only when upstream_floor is on.
 		est.Basis = "reach"
 		var sum float64
 		for _, r := range newRatios[:len(newRatios)-1] {
 			sum += r
 		}
 		avg := sum / float64(max(len(newRatios)-1, 1))
-		lifted := math.Max(float64(bins.ReachRaw), float64(bins.Reach)*avg/100)
+		lifted := float64(bins.Reach) * avg / 100
+		if !opts.IncludeAll {
+			lifted = math.Max(float64(bins.ReachRaw), lifted)
+		}
 		delta = lifted - float64(bins.ReachShown)
 	}
 	estShown := math.Min(math.Max(float64(shown)+delta, 0), float64(prompt))

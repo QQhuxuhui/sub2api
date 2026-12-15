@@ -145,6 +145,34 @@ const baseImageRow = {
 }
 
 describe('admin UsageTable tooltip', () => {
+  it.each([
+    { raw: 4096, shown: 0, diff: '(-4,096)' },
+    { raw: 1000, shown: 3000, diff: '(+2,000)' },
+  ])('formats the cache simulation difference with its own sign ($diff)', async ({ raw, shown, diff }) => {
+    const row = {
+      ...baseImageRow,
+      image_count: 0,
+      billing_mode: 'token',
+      input_tokens: 5000,
+      cache_read_tokens: shown,
+      raw_cache_read_tokens: raw,
+      cache_sim_cost_delta: shown < raw ? -0.001 : 0.001,
+    }
+    const wrapper = mount(UsageTable, {
+      props: { data: [row], loading: false, columns: [] },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+    try {
+      await wrapper.find('.group.relative').trigger('mouseenter')
+      await nextTick()
+      const text = wrapper.get('.fixed').text()
+      expect(text).toContain(diff)
+      expect(text).not.toContain('+-')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('shows the two OpenAI cache-write buckets without Anthropic lifetime labels', async () => {
     const row = { ...baseImageRow, image_count: 0, billing_mode: 'token', cache_creation_tokens: 2399, cache_creation_30m_tokens: 9, cache_creation_12h_tokens: 2390 }
     const wrapper = mount(UsageTable, {

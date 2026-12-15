@@ -35,11 +35,13 @@ import (
 //   - the gap since the session's previous successful response, mapped to a
 //     percentage by the configured table.
 //
-// The upstream's own cache report enters only as a floor: the shown value is
-// never below what the serving account really read, so a switch of accounts
-// (upstream 0) leaves the session's simulated value in place. The account,
-// by-user, boost-zero and intent-smoothing simulations do not act on such a
-// request.
+// The simulated value stands, also below what the serving account really
+// read, so a switch of accounts (upstream 0) leaves the session's simulated
+// value in place and a lower strength lowers what is shown. The upstream's own
+// cache reads enter only as a floor for an "off" exception, after a failed
+// session read, or for every decision when the configuration's upstream_floor
+// is on. The account, by-user, boost-zero and intent-smoothing simulations do
+// not act on such a request.
 
 const (
 	openAICacheExitSimReadWait   = 100 * time.Millisecond
@@ -284,6 +286,19 @@ type openAICacheExitSimDecision struct {
 	// Floored: the upstream's own cache reads were above the simulated value
 	// and stand (set by decideExit).
 	Floored bool
+	// BelowUpstream: the shown value is below the upstream's own cache reads
+	// (set by decideExit).
+	BelowUpstream bool
+	// off / readFailed: an exception turned the simulation off / the session
+	// read failed. Kept apart from Reason, which a later cap may overwrite.
+	off        bool
+	readFailed bool
+}
+
+// floors reports whether the upstream's own cache reads are a floor for this
+// decision.
+func (d openAICacheExitSimDecision) floors(cfg OpenAICacheExitSimConfig) bool {
+	return cfg.upstreamFloorOn() || d.off || d.readFailed
 }
 
 // decide computes the shown cache reads of a successful final usage (total
@@ -341,9 +356,11 @@ func (p *OpenAIExitCacheSimPlan) decideFor(total, creation int, accountID int64)
 			d.Reason = OpenAICacheExitReasonHistoryUnknownGap
 		}
 	}
+	d.readFailed = !p.ReadOK
 	pct, off := p.Config.ratioForTarget(gap, d.GapKnown, openAICacheExitSimTarget{GroupID: p.GroupID, UserID: p.UserID, AccountID: accountID})
 	if off {
 		d.Reason = OpenAICacheExitReasonOverrideOff
+		d.off = true
 	}
 	want := math.Floor(float64(d.Reachable) * pct / 100)
 	limit := float64(max(total-max(creation, 0), 0))
@@ -425,9 +442,12 @@ func (r *openAICacheSimRequest) decideExit(rawTotal, rawCached, rawCreation int)
 		decided = true
 		d = r.exit.decideFor(total, rawCreation, r.accountID)
 		if cached > d.Sim {
-			// Never below what the serving account really read.
-			d.Sim = cached
-			d.Floored = true
+			if d.floors(r.exit.Config) {
+				d.Sim = cached
+				d.Floored = true
+			} else {
+				d.BelowUpstream = true
+			}
 		}
 		return d.Sim
 	})
@@ -640,6 +660,9 @@ func openAICacheExitSimStatsAddDecision(d openAICacheExitSimDecision) {
 		if d.Floored {
 			openAICacheExitSimStats.reasons[openAICacheExitSimUpstreamFloor]++
 		}
+		if d.BelowUpstream {
+			openAICacheExitSimStats.reasons[openAICacheExitSimBelowUpstream]++
+		}
 	})
 }
 
@@ -666,7 +689,7 @@ func openAICacheExitSimStatsUpdate(add func()) {
 		OpenAICacheExitReasonHistory, OpenAICacheExitReasonHistoryUnknownGap, OpenAICacheExitReasonRedisFail,
 		OpenAICacheExitReasonPrevResponse, OpenAICacheExitReasonPrevResponseMissing, OpenAICacheExitReasonNoHistory,
 		OpenAICacheExitReasonBelowMin, OpenAICacheExitReasonCreationCap, OpenAICacheExitReasonSplitUsage,
-		OpenAICacheExitReasonStaticPrefix, openAICacheExitSimUpstreamFloor,
+		OpenAICacheExitReasonStaticPrefix, openAICacheExitSimUpstreamFloor, openAICacheExitSimBelowUpstream,
 	} {
 		fields = append(fields, zap.Int64("reason_"+reason, reasons[reason]))
 	}
@@ -676,6 +699,10 @@ func openAICacheExitSimStatsUpdate(add func()) {
 // openAICacheExitSimUpstreamFloor counts decisions raised to the upstream's
 // own cache reads (statistics key, not a reason).
 const openAICacheExitSimUpstreamFloor = "upstream_floor"
+
+// openAICacheExitSimBelowUpstream counts decisions shown below the upstream's
+// own cache reads (statistics key, not a reason).
+const openAICacheExitSimBelowUpstream = "below_upstream"
 
 func openAICacheExitSimClampRatio(r float64) float64 {
 	if math.IsNaN(r) || r < 0 {

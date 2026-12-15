@@ -226,6 +226,8 @@ export interface OpenAICacheExitSimConfig {
   groups?: OpenAICacheExitSimGroup[]
   /** 用户 / 账号单独设置（不传 = 保留已存的） */
   overrides?: OpenAICacheExitSimOverride[]
+  /** 不低于上游真实缓存读（不传 = 保留已存的；默认关 = 以模拟为准） */
+  upstream_floor?: boolean
 }
 
 export interface OpenAICacheExitSimGroup {

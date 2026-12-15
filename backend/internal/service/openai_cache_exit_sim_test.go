@@ -196,8 +196,8 @@ func TestOpenAICacheExitSimPlan_Decide(t *testing.T) {
 }
 
 // The shown value comes from the request: the same request shows the same
-// number whatever the upstream reported below it (0 after a switch of
-// accounts included); an upstream read above it stands (floor).
+// number whatever the upstream reported (0 after a switch of accounts
+// included, and above it too: the simulated value stands).
 func TestOpenAICacheExitSim_IndependentOfUpstream(t *testing.T) {
 	var shown []int64
 	for _, upstream := range []string{
@@ -221,9 +221,9 @@ func TestOpenAICacheExitSim_IndependentOfUpstream(t *testing.T) {
 	plan := exitPlan(0.9, OpenAICacheExitSimSnapshot{SessionTS: time.Now().Add(-10 * time.Second).UnixMilli(), HasSession: true}, nil)
 	c, state := exitSimContext(t, plan)
 	out := zeroRewrite(c, simTestAccount(nil)).applyJSON([]byte(`{"type":"response.completed","response":{"id":"r","status":"completed","usage":{"input_tokens":100000,"output_tokens":5,"input_tokens_details":{"cached_tokens":99968}}}}`))
-	require.Equal(t, int64(99968), gjson.GetBytes(out, "response.usage.input_tokens_details.cached_tokens").Int())
+	require.Equal(t, int64(86784), gjson.GetBytes(out, "response.usage.input_tokens_details.cached_tokens").Int(), "below the upstream's 99968")
 	_, _, simCached, _ := state.Snapshot()
-	require.Equal(t, 99968, simCached)
+	require.Equal(t, 86784, simCached)
 }
 
 func TestOpenAICacheExitSim_ZeroIsWrittenExplicitly(t *testing.T) {
@@ -235,10 +235,22 @@ func TestOpenAICacheExitSim_ZeroIsWrittenExplicitly(t *testing.T) {
 	require.Zero(t, cached.Int())
 	require.True(t, state.Decided())
 
-	// Upstream reported cache reads above the exit decision (0): they stand.
+	// Upstream reported cache reads above the exit decision (0): the decision
+	// stands, written as an explicit 0.
+	body := []byte(`{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":5000,"input_tokens_details":{"cached_tokens":4096}}}}`)
 	plan = exitPlan(0, OpenAICacheExitSimSnapshot{}, nil)
 	c, _ = exitSimContext(t, plan)
-	out = zeroRewrite(c, simTestAccount(nil)).applyJSON([]byte(`{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":5000,"input_tokens_details":{"cached_tokens":4096}}}}`))
+	out = zeroRewrite(c, simTestAccount(nil)).applyJSON(body)
+	cached = gjson.GetBytes(out, "response.usage.input_tokens_details.cached_tokens")
+	require.True(t, cached.Exists(), string(out))
+	require.Zero(t, cached.Int())
+
+	// upstream_floor on: the upstream's reads stand.
+	plan = exitPlan(0, OpenAICacheExitSimSnapshot{}, nil)
+	floor := true
+	plan.Config.UpstreamFloor = &floor
+	c, _ = exitSimContext(t, plan)
+	out = zeroRewrite(c, simTestAccount(nil)).applyJSON(body)
 	require.Equal(t, int64(4096), gjson.GetBytes(out, "response.usage.input_tokens_details.cached_tokens").Int())
 }
 

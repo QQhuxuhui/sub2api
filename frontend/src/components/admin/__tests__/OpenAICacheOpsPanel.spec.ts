@@ -111,6 +111,26 @@ describe('OpenAICacheOpsPanel', () => {
     expect(showSuccess).toHaveBeenCalled()
   })
 
+  it('保存时原样带回兜底开关；高级设置改了开关后即使保留草稿也重新预计', async () => {
+    getOpsOverview.mockResolvedValue({ ...overview(), config: { ...overview().config, upstream_floor: true } })
+    const wrapper = mountPanel()
+    await settle()
+    await wrapper.get('[data-testid="openai-cache-ops-preset-high"]').trigger('click')
+    await settle()
+    const calls = estimateOps.mock.calls.length
+
+    // 高级设置保存后父组件调用 load：草稿未保存，保留；开关已变，需按新口径重算。
+    getOpsOverview.mockResolvedValue({ ...overview(), config: { ...overview().config, upstream_floor: false } })
+    await (wrapper.vm as unknown as { load: () => Promise<void> }).load()
+    await settle()
+    expect(estimateOps.mock.calls.length).toBeGreaterThan(calls)
+    expect(estimateOps).toHaveBeenLastCalledWith(expect.objectContaining({ group_id: 4, level: 80 }))
+
+    await wrapper.get('[data-testid="openai-cache-ops-save"]').trigger('click')
+    await flushPromises()
+    expect(updateExitSimulation).toHaveBeenCalledWith(expect.objectContaining({ upstream_floor: false }))
+  })
+
   it('逐档微调写入该组自己的间隔表，撤销恢复', async () => {
     const wrapper = mountPanel()
     await settle()

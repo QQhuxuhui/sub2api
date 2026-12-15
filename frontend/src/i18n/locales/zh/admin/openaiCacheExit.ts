@@ -10,6 +10,8 @@ export default {
     unknown: '间隔未知',
     unknownHint: '首次见到的会话、超过 24 小时或读取失败时使用',
     invalid: '间隔需递增、比例在 0~100 之间',
-    takenOver: '已由出口模拟接管'
+    takenOver: '已由出口模拟接管',
+    floor: '不低于上游真实值',
+    floorHint: '关闭时以模拟值为准，可低于上游'
   }
 }

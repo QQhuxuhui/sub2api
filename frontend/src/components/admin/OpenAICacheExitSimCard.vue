@@ -25,6 +25,27 @@
       <span class="badge badge-gray" data-testid="openai-cache-exit-scope">
         {{ form.group_ids.length ? t('admin.openaiCacheExit.groupsN', { n: form.group_ids.length }) : t('admin.openaiCacheExit.allGroups') }}
       </span>
+      <div class="flex items-center gap-2" :title="t('admin.openaiCacheExit.floorHint')">
+        <span class="text-sm text-gray-600 dark:text-gray-300">{{ t('admin.openaiCacheExit.floor') }}</span>
+        <button
+          type="button"
+          role="switch"
+          data-testid="openai-cache-exit-floor"
+          :aria-checked="form.upstream_floor"
+          :class="[
+            'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
+            form.upstream_floor ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
+          ]"
+          @click="form.upstream_floor = !form.upstream_floor"
+        >
+          <span
+            :class="[
+              'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
+              form.upstream_floor ? 'translate-x-5' : 'translate-x-0'
+            ]"
+          />
+        </button>
+      </div>
       <button
         type="button"
         class="btn btn-secondary btn-sm"
@@ -135,13 +156,20 @@ const loaded = ref(false)
 const saving = ref(false)
 const expanded = ref(false)
 const groups = ref<AdminGroup[]>([])
-const form = reactive<OpenAICacheExitSimConfig>({ enabled: false, group_ids: [], gap_ratios: [], unknown_ratio: 95 })
+const form = reactive<OpenAICacheExitSimConfig & { upstream_floor: boolean }>({
+  enabled: false,
+  group_ids: [],
+  gap_ratios: [],
+  unknown_ratio: 95,
+  upstream_floor: false
+})
 
 const apply = (cfg: OpenAICacheExitSimConfig) => {
   form.enabled = cfg.enabled
   form.group_ids = [...(cfg.group_ids ?? [])]
   form.gap_ratios = (cfg.gap_ratios ?? []).map((row) => ({ ...row }))
   form.unknown_ratio = cfg.unknown_ratio
+  form.upstream_floor = cfg.upstream_floor ?? false
   emit('loaded', cfg.enabled)
 }
 
@@ -196,7 +224,8 @@ const save = async () => {
       enabled: form.enabled,
       group_ids: [...form.group_ids],
       gap_ratios: form.gap_ratios.map((row) => ({ ...row })),
-      unknown_ratio: form.unknown_ratio
+      unknown_ratio: form.unknown_ratio,
+      upstream_floor: form.upstream_floor
     })
     apply(res.config)
     appStore.showSuccess(t('admin.openaiCache.simModal.saved'))

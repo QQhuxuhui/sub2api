@@ -15,6 +15,8 @@ type fakeOpsRepo struct {
 	groups map[int64]string
 	users  map[int64]string
 	calls  int
+	// binOpts: the options of every bins call.
+	binOpts []OpenAICacheOpsBinsOptions
 }
 
 func (f *fakeOpsRepo) ListOpenAICacheOpsGroups(context.Context, time.Time, time.Time) ([]OpenAICacheOpsGroupRow, error) {
@@ -22,7 +24,8 @@ func (f *fakeOpsRepo) ListOpenAICacheOpsGroups(context.Context, time.Time, time.
 	return f.rows, nil
 }
 
-func (f *fakeOpsRepo) ListOpenAICacheOpsBins(_ context.Context, g int64, _, _ time.Time) (OpenAICacheOpsBins, error) {
+func (f *fakeOpsRepo) ListOpenAICacheOpsBins(_ context.Context, g int64, _, _ time.Time, opts OpenAICacheOpsBinsOptions) (OpenAICacheOpsBins, error) {
+	f.binOpts = append(f.binOpts, opts)
 	return f.bins[g], nil
 }
 

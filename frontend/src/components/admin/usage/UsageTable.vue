@@ -401,7 +401,7 @@
             <template v-if="tokenTooltipData && hasCacheSimDiff(tokenTooltipData)">
               <div class="flex items-center justify-between gap-4">
                 <span class="text-gray-400">{{ t('admin.usage.rawCacheReadTokens') }}</span>
-                <span class="font-medium text-amber-300">{{ (tokenTooltipData.raw_cache_read_tokens ?? 0).toLocaleString() }} (+{{ (tokenTooltipData.cache_read_tokens - (tokenTooltipData.raw_cache_read_tokens ?? 0)).toLocaleString() }})</span>
+                <span class="font-medium text-amber-300">{{ (tokenTooltipData.raw_cache_read_tokens ?? 0).toLocaleString() }} ({{ formatCacheSimDiff(tokenTooltipData) }})</span>
               </div>
               <div class="flex items-center justify-between gap-4">
                 <span class="text-gray-400">{{ t('admin.usage.cacheSimCostDelta') }}</span>
@@ -652,6 +652,12 @@ const showIpGeoToolbar = computed(() => props.columns.some((col) => col.key === 
 // OpenAI 缓存模拟：原始缓存读与展示值不同时，悬浮框里显示真实值与让利（仅管理端有这两个字段）。
 const hasCacheSimDiff = (row: AdminUsageLog): boolean =>
   row.raw_cache_read_tokens != null && row.raw_cache_read_tokens !== row.cache_read_tokens
+
+// 展示值与上游原始缓存读之差：正数加 +，负数（模拟低于上游）用自身负号。
+const formatCacheSimDiff = (row: AdminUsageLog): string => {
+  const diff = row.cache_read_tokens - (row.raw_cache_read_tokens ?? 0)
+  return (diff > 0 ? '+' : '') + diff.toLocaleString()
+}
 
 const hasReasoningEffortMapping = (row: AdminUsageLog): boolean => {
   const requested = row.reasoning_effort?.trim() || ''

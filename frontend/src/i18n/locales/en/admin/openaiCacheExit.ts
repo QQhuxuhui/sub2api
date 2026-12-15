@@ -10,6 +10,8 @@ export default {
     unknown: 'Unknown gap',
     unknownHint: 'Used for a new session, a gap over 24 hours, or a failed read',
     invalid: 'Gaps must increase and ratios be within 0–100',
-    takenOver: 'Taken over by exit simulation'
+    takenOver: 'Taken over by exit simulation',
+    floor: 'Never below upstream',
+    floorHint: 'Off: the simulated value stands, also below the upstream'
   }
 }

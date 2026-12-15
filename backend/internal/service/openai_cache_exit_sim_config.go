@@ -50,6 +50,11 @@ type OpenAICacheExitSimConfig struct {
 	Groups []OpenAICacheExitSimGroup `json:"groups"`
 	// Overrides: per-user / per-account exceptions.
 	Overrides []OpenAICacheExitSimOverride `json:"overrides"`
+	// UpstreamFloor: never show fewer cache reads than the serving account
+	// really read. nil or false: the simulated value stands, also below the
+	// upstream (an "off" exception and a failed session read still floor).
+	// A PUT without the field keeps the stored value.
+	UpstreamFloor *bool `json:"upstream_floor,omitempty"`
 
 	overrideIndex map[openAICacheExitSimOverrideKey]string
 }
@@ -97,6 +102,12 @@ func (c OpenAICacheExitSimConfig) Validate() error {
 		return errors.New("unknown_ratio: must be within 0..100")
 	}
 	return c.validateLevels()
+}
+
+// upstreamFloorOn reports whether every decision is floored at the upstream's
+// own cache reads.
+func (c OpenAICacheExitSimConfig) upstreamFloorOn() bool {
+	return c.UpstreamFloor != nil && *c.UpstreamFloor
 }
 
 // normalized returns a copy with group ids sorted and de-duplicated.
@@ -155,12 +166,13 @@ func (c OpenAICacheExitSimConfig) ratioFor(gap time.Duration, known bool) float6
 
 // openAICacheExitSimStored is the stored JSON; missing fields take defaults.
 type openAICacheExitSimStored struct {
-	Enabled      *bool                        `json:"enabled"`
-	GroupIDs     []int64                      `json:"group_ids"`
-	GapRatios    []OpenAICacheExitSimGap      `json:"gap_ratios"`
-	UnknownRatio *float64                     `json:"unknown_ratio"`
-	Groups       []OpenAICacheExitSimGroup    `json:"groups"`
-	Overrides    []OpenAICacheExitSimOverride `json:"overrides"`
+	Enabled       *bool                        `json:"enabled"`
+	GroupIDs      []int64                      `json:"group_ids"`
+	GapRatios     []OpenAICacheExitSimGap      `json:"gap_ratios"`
+	UnknownRatio  *float64                     `json:"unknown_ratio"`
+	Groups        []OpenAICacheExitSimGroup    `json:"groups"`
+	Overrides     []OpenAICacheExitSimOverride `json:"overrides"`
+	UpstreamFloor *bool                        `json:"upstream_floor"`
 }
 
 // ParseOpenAICacheExitSimConfig parses a stored or submitted value. Empty →
@@ -193,6 +205,10 @@ func ParseOpenAICacheExitSimConfig(raw string) (OpenAICacheExitSimConfig, error)
 	}
 	if stored.Overrides != nil {
 		cfg.Overrides = stored.Overrides
+	}
+	if stored.UpstreamFloor != nil {
+		floor := *stored.UpstreamFloor
+		cfg.UpstreamFloor = &floor
 	}
 	if err := cfg.Validate(); err != nil {
 		return DefaultOpenAICacheExitSimConfig(), err

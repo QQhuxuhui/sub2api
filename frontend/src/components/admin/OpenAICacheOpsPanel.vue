@@ -393,7 +393,8 @@ const runEstimate = () => {
     .catch((error) => console.error('Failed to estimate cache ops:', error))
 }
 watch(
-  () => [selectedId.value, hours.value, JSON.stringify(selectedDraft.value ?? null)],
+  // 兜底开关在高级设置里保存后面板会重新加载：即使草稿保留，也按新口径重算。
+  () => [selectedId.value, hours.value, JSON.stringify(selectedDraft.value ?? null), overview.value?.config.upstream_floor ?? false],
   ([id], old) => {
     if (estimateTimer) clearTimeout(estimateTimer)
     if (!old || id !== old[0]) estimate.value = null
@@ -476,7 +477,9 @@ const buildConfig = (): OpenAICacheExitSimConfig | null => {
     gap_ratios: cfg.gap_ratios,
     unknown_ratio: cfg.unknown_ratio,
     groups,
-    overrides: overrides.value.map((o) => ({ ...o }))
+    overrides: overrides.value.map((o) => ({ ...o })),
+    // 不在本页编辑：原样带回（未设置时不带，后端保留已存的）。
+    ...(cfg.upstream_floor !== undefined ? { upstream_floor: cfg.upstream_floor } : {})
   }
 }
 
