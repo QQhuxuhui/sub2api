@@ -182,7 +182,7 @@ func TestAccountKeepAvailableBulkEnableRestoresScheduling(t *testing.T) {
 	r := newAccountRepositoryWithSQL(tx.Client(), tx, nil)
 	admin := service.NewAdminService(
 		nil, nil, nil, r, nil, nil, nil, nil, nil, nil, nil, nil,
-		nil, tx.Client(), nil, nil, nil, nil, nil, nil, nil, nil, nil,
+		nil, tx.Client(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 	)
 	ids := make([]int64, 0, 4)
 	for _, status := range []string{service.StatusActive, service.StatusError, service.StatusDisabled} {

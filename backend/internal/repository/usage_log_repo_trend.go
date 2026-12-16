@@ -282,6 +282,11 @@ func (r *usageLogRepository) GetUsageTrendWithUsageFilters(ctx context.Context, 
 }
 
 func (r *usageLogRepository) getUsageTrendWithFilters(ctx context.Context, startTime, endTime time.Time, granularity string, userID, apiKeyID, accountID, groupID int64, model string, modelSource string, requestType *int16, stream *bool, billingType *int8, billingMode string, upstreamModelMismatch *bool, nativeCompactionV2 *bool) (results []TrendDataPoint, err error) {
+	if userRollupFiltersEligible(accountID, groupID, model, requestType, stream, billingType, billingMode, upstreamModelMismatch, nativeCompactionV2) {
+		if rolled, ok, err := r.tryUserRollupTrend(ctx, startTime, endTime, granularity, userRollupOwner{userID: userID, apiKeyID: apiKeyID}); ok || err != nil {
+			return rolled, err
+		}
+	}
 	if shouldUsePreaggregatedTrend(granularity, userID, apiKeyID, accountID, groupID, model, requestType, stream, billingType, billingMode, upstreamModelMismatch, nativeCompactionV2) {
 		aggregated, aggregatedErr := r.getUsageTrendFromAggregates(ctx, startTime, endTime, granularity)
 		if aggregatedErr == nil && len(aggregated) > 0 {
@@ -449,6 +454,11 @@ func (r *usageLogRepository) GetModelStatsWithUsageFiltersBySource(ctx context.C
 }
 
 func (r *usageLogRepository) getModelStatsWithFiltersBySource(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, model string, requestType *int16, stream *bool, billingType *int8, source string, billingMode string, upstreamModelMismatch *bool, nativeCompactionV2 *bool) (results []ModelStat, err error) {
+	if usagestats.NormalizeModelSource(source) == usagestats.ModelSourceRequested && userRollupFiltersEligible(accountID, groupID, model, requestType, stream, billingType, billingMode, upstreamModelMismatch, nativeCompactionV2) {
+		if rolled, ok, err := r.tryUserRollupModelStats(ctx, startTime, endTime, userRollupOwner{userID: userID, apiKeyID: apiKeyID}); ok || err != nil {
+			return rolled, err
+		}
+	}
 	modelExpr := resolveModelDimensionExpression(source)
 
 	query := fmt.Sprintf(`
@@ -530,6 +540,11 @@ func (r *usageLogRepository) GetGroupStatsWithUsageFilters(ctx context.Context, 
 }
 
 func (r *usageLogRepository) getGroupStatsWithFilters(ctx context.Context, startTime, endTime time.Time, userID, apiKeyID, accountID, groupID int64, model string, requestType *int16, stream *bool, billingType *int8, billingMode string, upstreamModelMismatch *bool, nativeCompactionV2 *bool) (results []usagestats.GroupStat, err error) {
+	if userRollupFiltersEligible(accountID, groupID, model, requestType, stream, billingType, billingMode, upstreamModelMismatch, nativeCompactionV2) {
+		if rolled, ok, err := r.tryUserRollupGroupStats(ctx, startTime, endTime, userRollupOwner{userID: userID, apiKeyID: apiKeyID}); ok || err != nil {
+			return rolled, err
+		}
+	}
 	query := `
 		SELECT
 			COALESCE(ul.group_id, 0) as group_id,

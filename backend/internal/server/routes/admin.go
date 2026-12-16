@@ -411,6 +411,8 @@ func registerDashboardRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		dashboard.POST("/api-keys-usage", h.Admin.Dashboard.GetBatchAPIKeysUsage)
 		dashboard.GET("/user-breakdown", h.Admin.Dashboard.GetUserBreakdown)
 		dashboard.POST("/aggregation/backfill", h.Admin.Dashboard.BackfillAggregation)
+		dashboard.POST("/aggregation/user-rollup/recompute", h.Admin.Dashboard.RecomputeUserUsageRollups)
+		dashboard.GET("/aggregation/user-rollup/status", h.Admin.Dashboard.GetUserUsageRollupStatus)
 	}
 }
 
