@@ -130,7 +130,7 @@ BEGIN
 END;
 $$;
 
--- UPDATE/DELETE 行级触发器：OLD/NEW 两侧小时分别判定，去重后升序记脏。
+-- UPDATE/DELETE（及门控后的行级 INSERT）触发器：OLD/NEW 两侧小时分别判定，去重后升序记脏。INSERT 时 OLD 为 NULL。
 CREATE OR REPLACE FUNCTION user_usage_rollup_after_row_change()
 RETURNS TRIGGER
 LANGUAGE plpgsql
@@ -160,7 +160,7 @@ BEGIN
         IF OLD.created_at >= st_expired AND OLD.created_at >= st_retained AND OLD.created_at < mark_limit THEN
             hours := hours || date_trunc('hour', OLD.created_at, 'UTC');
         END IF;
-        IF TG_OP = 'UPDATE' THEN
+        IF TG_OP IN ('UPDATE', 'INSERT') THEN
             IF NEW.created_at >= st_expired AND NEW.created_at >= st_retained AND NEW.created_at < mark_limit THEN
                 hours := hours || date_trunc('hour', NEW.created_at, 'UTC');
             END IF;
@@ -183,6 +183,16 @@ AFTER INSERT ON usage_logs
 REFERENCING NEW TABLE AS inserted_usage_logs
 FOR EACH STATEMENT
 EXECUTE FUNCTION user_usage_rollup_after_insert();
+
+-- 分区表上跨分区 UPDATE 只触发行级 DELETE + 行级 INSERT，不触发语句级 INSERT 与行级 UPDATE，
+-- 目标小时须由行级 INSERT 记脏。只有早于当前整点的行才可能落在已发布/构建中的小时
+-- （published_until 与 building_until 都不晚于当前整点），WHEN 门控让正常写入不进入函数。
+DROP TRIGGER IF EXISTS usage_logs_user_rollup_insert_row ON usage_logs;
+CREATE TRIGGER usage_logs_user_rollup_insert_row
+AFTER INSERT ON usage_logs
+FOR EACH ROW
+WHEN (NEW.created_at < date_trunc('hour', clock_timestamp(), 'UTC'))
+EXECUTE FUNCTION user_usage_rollup_after_row_change();
 
 DROP TRIGGER IF EXISTS usage_logs_user_rollup_delete ON usage_logs;
 CREATE TRIGGER usage_logs_user_rollup_delete
