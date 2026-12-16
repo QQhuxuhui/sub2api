@@ -339,6 +339,10 @@ export interface OpenAIStreamPreludeConfig {
   /** The early event goes out at a random moment in [min, max] ms after arrival, unless real output or an error came first. */
   delay_min_ms: number
   delay_max_ms: number
+  /** Added in proportion to the request's size, in full from about 100k tokens; 0 turns it off. */
+  size_delay_max_ms?: number
+  /** Type of the early Responses event. */
+  responses_event?: string
   /** all: every request of the group; listed: only the listed users (narrowed to api_keys when any of theirs are listed). */
   scope: 'all' | 'listed'
   user_ids: number[]

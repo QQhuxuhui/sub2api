@@ -146,6 +146,13 @@ type OpenAIStreamPreludeConfig struct {
 	// after the request arrived, unless real output or an error came first.
 	DelayMinMs int `json:"delay_min_ms"`
 	DelayMaxMs int `json:"delay_max_ms"`
+	// SizeDelayMaxMs is added on top in proportion to the request's size, in
+	// full from about 100k input tokens on: a real first token comes later
+	// for a longer input. Nil means the default; 0 turns it off.
+	SizeDelayMaxMs *int `json:"size_delay_max_ms,omitempty"`
+	// ResponsesEvent is the type of the early Responses event; empty means
+	// the default.
+	ResponsesEvent string `json:"responses_event,omitempty"`
 	// Scope is IntentJevScopeAll or IntentJevScopeListed, with UserIDs and
 	// APIKeys meaning what they mean for Jev.
 	Scope   string            `json:"scope"`

@@ -37,7 +37,7 @@ func activePreludeContext(t *testing.T, c *gin.Context) *openAIStreamPreludeWrit
 	c.Writer = w
 	c.Set(openAIStreamPreludeWriterKey, w)
 	apiKey := c.MustGet("api_key").(*service.APIKey)
-	w.arm(openAIStreamPreludeRequest{apiKey: apiKey, userID: 100, model: "gpt-6-astra", schedule: "gpt-6-astra"}, *apiKey.GroupID, time.Time{})
+	w.arm(openAIStreamPreludeRequest{apiKey: apiKey, userID: 100, model: "gpt-6-astra", schedule: "gpt-6-astra"}, "", *apiKey.GroupID, time.Time{})
 	return w
 }
 
@@ -86,7 +86,7 @@ func TestOpenAIStreamPrelude_FailoverStillSwitchesAccounts(t *testing.T) {
 	require.ElementsMatch(t, []int64{1, 2}, accountIDs, "a 403 after the early event and a heartbeat still fails over")
 	body := rec.Body.String()
 	require.Equal(t, http.StatusOK, rec.Code)
-	require.True(t, strings.HasPrefix(body, "event: response.relay_ready\ndata: {\"type\":\"response.relay_ready\"}\n\n"), body)
+	require.True(t, strings.HasPrefix(body, "event: response.heartbeat\ndata: {\"type\":\"response.heartbeat\"}\n\n"), body)
 	require.Contains(t, body, "response.output_text.delta")
 	require.Contains(t, body, "event: response.completed")
 	require.NotContains(t, body, "Forbidden", "the first account's error never reaches the client")
@@ -107,7 +107,7 @@ func TestOpenAIStreamPrelude_ExhaustedFailoverEndsWithFailedEvent(t *testing.T) 
 	require.Len(t, accountIDs, 2)
 	body := rec.Body.String()
 	require.Equal(t, http.StatusOK, rec.Code)
-	require.True(t, strings.HasPrefix(body, "event: response.relay_ready\n"), body)
+	require.True(t, strings.HasPrefix(body, "event: response.heartbeat\n"), body)
 	require.Contains(t, body, "event: response.failed\n")
 	require.Contains(t, body, `"status":"failed"`)
 }
@@ -141,7 +141,7 @@ func TestOpenAIStreamPrelude_FiresDuringForwardAndStillFailsOver(t *testing.T) {
 	c.Writer = w
 	c.Set(openAIStreamPreludeWriterKey, w)
 	apiKey := c.MustGet("api_key").(*service.APIKey)
-	w.arm(openAIStreamPreludeRequest{apiKey: apiKey, userID: 100, model: "gpt-6-astra", schedule: "gpt-6-astra"}, *apiKey.GroupID, time.Now().Add(20*time.Millisecond))
+	w.arm(openAIStreamPreludeRequest{apiKey: apiKey, userID: 100, model: "gpt-6-astra", schedule: "gpt-6-astra"}, "", *apiKey.GroupID, time.Now().Add(20*time.Millisecond))
 	upstream.w = w
 
 	h.Responses(c)
@@ -150,7 +150,7 @@ func TestOpenAIStreamPrelude_FiresDuringForwardAndStillFailsOver(t *testing.T) {
 	_, accountIDs, _ := captured.snapshot()
 	require.ElementsMatch(t, []int64{1, 2}, accountIDs)
 	body := rec.Body.String()
-	require.True(t, strings.HasPrefix(body, "event: response.relay_ready\n"), body)
+	require.True(t, strings.HasPrefix(body, "event: response.heartbeat\n"), body)
 	require.Contains(t, body, "event: response.completed")
 	require.NotContains(t, body, "Forbidden")
 }

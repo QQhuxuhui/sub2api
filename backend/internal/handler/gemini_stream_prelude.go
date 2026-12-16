@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	mrand "math/rand/v2"
 	"net/http"
 	"net/http/httptrace"
 	"strings"
@@ -62,9 +63,9 @@ const (
 
 var geminiStreamPreludeEvent = []byte("data: {}\n\n")
 
-// geminiStreamPreludeDelay is the group's scope and range; tests replace it.
-var geminiStreamPreludeDelay = func(router *service.IntentRouterService, ctx context.Context, groupID, userID, apiKeyID int64) (time.Duration, time.Duration, bool) {
-	return router.OpenAIStreamPreludeDelay(ctx, groupID, userID, apiKeyID)
+// geminiStreamPreludeDelay is the group's scope and timing; tests replace it.
+var geminiStreamPreludeDelay = func(router *service.IntentRouterService, ctx context.Context, groupID, userID, apiKeyID int64) (service.OpenAIStreamPreludePlan, bool) {
+	return router.OpenAIStreamPreludePlanFor(ctx, groupID, userID, apiKeyID)
 }
 
 // GeminiStreamPreludeMiddleware installs the dormant writer for Gemini native
@@ -116,6 +117,8 @@ type geminiStreamPreludeRequest struct {
 	eligible bool
 	// viaAntigravity: this attempt goes through ForwardGemini.
 	viaAntigravity bool
+	// bodyBytes is the request body's size, which pushes the moment back.
+	bodyBytes int
 }
 
 func geminiStreamPreludeWriterOf(c *gin.Context) *geminiStreamPreludeWriter {
@@ -156,7 +159,7 @@ func geminiStreamPreludeBegin(c *gin.Context, req geminiStreamPreludeRequest) {
 	}
 	ctx := c.Request.Context()
 	groupID := *req.apiKey.GroupID
-	minDelay, maxDelay, ok := geminiStreamPreludeDelay(w.router, ctx, groupID, req.userID, req.apiKey.ID)
+	plan, ok := geminiStreamPreludeDelay(w.router, ctx, groupID, req.userID, req.apiKey.ID)
 	if !ok {
 		w.giveUp()
 		return
@@ -165,7 +168,7 @@ func geminiStreamPreludeBegin(c *gin.Context, req geminiStreamPreludeRequest) {
 	if tracker := firstbyte.FromContext(ctx); tracker != nil {
 		start = tracker.Start()
 	}
-	w.arm(req, groupID, start.Add(openAIStreamPreludeRandomDelay(minDelay, maxDelay)))
+	w.arm(req, groupID, start.Add(openAIStreamPreludeDelay(plan, req.bodyBytes, mrand.Float64(), mrand.NormFloat64())))
 }
 
 // geminiStreamPreludePause runs after each forwarding attempt, before the

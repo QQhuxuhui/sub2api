@@ -747,7 +747,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		}
 		// 账号槽位/等待计数需要在超时或断开时安全回收
 		accountReleaseFunc = wrapReleaseOnDone(c.Request.Context(), accountReleaseFunc)
-		geminiStreamPreludeBegin(c, geminiStreamPreludeRequest{apiKey: apiKey, userID: authSubject.UserID, model: urlModel, eligible: stream && cachedContentBinding == nil && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformGemini, viaAntigravity: account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey})
+		geminiStreamPreludeBegin(c, geminiStreamPreludeRequest{apiKey: apiKey, userID: authSubject.UserID, model: urlModel, eligible: stream && cachedContentBinding == nil && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformGemini, viaAntigravity: account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey, bodyBytes: len(body)})
 
 		// 5) forward (根据平台分流)
 		var result *service.ForwardResult

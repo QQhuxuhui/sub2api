@@ -68,8 +68,8 @@ func (h *geminiPreludeHarness) write(s string) {
 func serveGeminiPrelude(t *testing.T, delay time.Duration, ctx context.Context, handler func(h *geminiPreludeHarness)) (*httptest.ResponseRecorder, *geminiStreamPreludeWriter) {
 	t.Helper()
 	original := geminiStreamPreludeDelay
-	geminiStreamPreludeDelay = func(*service.IntentRouterService, context.Context, int64, int64, int64) (time.Duration, time.Duration, bool) {
-		return delay, delay, true
+	geminiStreamPreludeDelay = func(*service.IntentRouterService, context.Context, int64, int64, int64) (service.OpenAIStreamPreludePlan, bool) {
+		return service.OpenAIStreamPreludePlan{MinDelay: delay, MaxDelay: delay}, true
 	}
 	t.Cleanup(func() { geminiStreamPreludeDelay = original })
 
@@ -488,8 +488,8 @@ func TestGeminiStreamPrelude_ScopeAndEligibility(t *testing.T) {
 		geminiStreamPreludeBegin(h.c, geminiStreamPreludeRequest{apiKey: &service.APIKey{ID: 9, GroupID: &groupID}})
 		require.Equal(t, preludeDormant, h.state())
 		require.False(t, h.w.given, "not eligible leaves it untouched")
-		geminiStreamPreludeDelay = func(*service.IntentRouterService, context.Context, int64, int64, int64) (time.Duration, time.Duration, bool) {
-			return 0, 0, false
+		geminiStreamPreludeDelay = func(*service.IntentRouterService, context.Context, int64, int64, int64) (service.OpenAIStreamPreludePlan, bool) {
+			return service.OpenAIStreamPreludePlan{}, false
 		}
 		h.begin(false)
 		require.True(t, h.w.given)

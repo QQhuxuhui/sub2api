@@ -32,7 +32,7 @@ func activatePrelude(t *testing.T, c *gin.Context, chat bool) {
 	value, ok := c.Get(openAIStreamPreludeWriterKey)
 	require.True(t, ok)
 	groupID := int64(1)
-	value.(*openAIStreamPreludeWriter).arm(preludeTestRequest(chat), groupID, time.Time{})
+	value.(*openAIStreamPreludeWriter).arm(preludeTestRequest(chat), "", groupID, time.Time{})
 }
 
 func preludeTestRequest(chat bool) openAIStreamPreludeRequest {
@@ -48,7 +48,7 @@ func armPrelude(t *testing.T, c *gin.Context, chat bool, delay time.Duration) *o
 	value, ok := c.Get(openAIStreamPreludeWriterKey)
 	require.True(t, ok)
 	w := value.(*openAIStreamPreludeWriter)
-	w.arm(preludeTestRequest(chat), 1, time.Now().Add(delay))
+	w.arm(preludeTestRequest(chat), "", 1, time.Now().Add(delay))
 	return w
 }
 
@@ -115,13 +115,38 @@ func TestOpenAIStreamPrelude_FiresAfterHeadersAndPings(t *testing.T) {
 	require.Equal(t, gjson.Get(lines[0], "id").String(), gjson.Get(lines[1], "id").String())
 }
 
-func TestOpenAIStreamPreludeRandomDelay(t *testing.T) {
-	for i := 0; i < 200; i++ {
-		d := openAIStreamPreludeRandomDelay(800*time.Millisecond, 1800*time.Millisecond)
-		require.GreaterOrEqual(t, d, 800*time.Millisecond)
-		require.LessOrEqual(t, d, 1800*time.Millisecond)
+func TestOpenAIStreamPreludeDelay(t *testing.T) {
+	plan := service.OpenAIStreamPreludePlan{MinDelay: 800 * time.Millisecond, MaxDelay: 1800 * time.Millisecond}
+
+	// Spread: never before the minimum, never after the cap, a tail beyond
+	// the range for a high draw, and the range's points for a neutral one.
+	for _, u := range []float64{0, 0.5, 0.999} {
+		for _, n := range []float64{-4, 0, 4} {
+			d := openAIStreamPreludeDelay(plan, 0, u, n)
+			require.GreaterOrEqual(t, d, 800*time.Millisecond)
+			require.LessOrEqual(t, d, openAIStreamPreludeDelayCap)
+		}
 	}
-	require.Equal(t, time.Second, openAIStreamPreludeRandomDelay(time.Second, time.Second))
+	require.Equal(t, 1300*time.Millisecond, openAIStreamPreludeDelay(plan, 0, 0.5, 0))
+	require.Greater(t, openAIStreamPreludeDelay(plan, 0, 0.999, 2), 1800*time.Millisecond, "a tail beyond the range")
+
+	// Size: in proportion up to about 100k tokens (400k body bytes), no more.
+	plan.SizeDelay = 2 * time.Second
+	require.Equal(t, 1300*time.Millisecond+time.Second, openAIStreamPreludeDelay(plan, 200_000, 0.5, 0))
+	require.Equal(t, 1300*time.Millisecond+2*time.Second, openAIStreamPreludeDelay(plan, 400_000, 0.5, 0))
+	require.Equal(t, 1300*time.Millisecond+2*time.Second, openAIStreamPreludeDelay(plan, 50_000_000, 0.5, 0))
+
+	// A single point stays fixed (plus size); a minimum above the cap wins.
+	fixed := service.OpenAIStreamPreludePlan{MinDelay: time.Second, MaxDelay: time.Second}
+	require.Equal(t, time.Second, openAIStreamPreludeDelay(fixed, 0, 0.9, 3))
+	require.Equal(t, 12*time.Second, openAIStreamPreludeDelay(service.OpenAIStreamPreludePlan{MinDelay: 12 * time.Second}, 0, 0, 0))
+}
+
+// The group's event type is what goes out.
+func TestOpenAIStreamPrelude_GroupEvent(t *testing.T) {
+	w := &openAIStreamPreludeWriter{event: "response.custom_beat"}
+	require.Equal(t, "event: response.custom_beat\ndata: {\"type\":\"response.custom_beat\"}\n\n", string(w.neutralEvent(true)))
+	require.Equal(t, "event: keepalive\ndata: {\"type\":\"keepalive\"}\n\n", string(w.neutralEvent(false)))
 }
 
 func sseDataLines(body string) []string {
@@ -184,7 +209,7 @@ func TestOpenAIStreamPrelude_ResponsesErrorBecomesFailedEvent(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, w.Code, "committed by the early event")
 	body := w.Body.String()
-	require.True(t, strings.HasPrefix(body, "event: response.relay_ready\ndata: {\"type\":\"response.relay_ready\"}\n\n"), body)
+	require.True(t, strings.HasPrefix(body, "event: response.heartbeat\ndata: {\"type\":\"response.heartbeat\"}\n\n"), body)
 	require.Contains(t, body, "event: response.failed\n")
 	lines := sseDataLines(body)
 	failed := gjson.Parse(lines[len(lines)-1])
@@ -236,7 +261,7 @@ func TestOpenAIStreamPrelude_HeartbeatUntilOutputAndHiddenFromSize(t *testing.T)
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{}`)))
 	body := rec.Body.String()
-	require.Equal(t, 1, strings.Count(body, "event: response.relay_ready"), "the early event")
+	require.Equal(t, 1, strings.Count(body, "event: response.heartbeat"), "the early event")
 	require.GreaterOrEqual(t, strings.Count(body, "event: keepalive"), 2, "its repeats")
 	require.True(t, strings.HasSuffix(body, "event: response.created\ndata: {\"type\":\"response.created\"}\n\n"))
 }
@@ -345,7 +370,7 @@ func TestOpenAIStreamPrelude_OutcomeSeesInStreamFailures(t *testing.T) {
 // TTFT, openAIStreamEventIsMetadata upstream); the early event must not be one.
 func TestOpenAIStreamPrelude_ResponsesEventCountsDownstream(t *testing.T) {
 	for _, skipped := range []string{"response.created", "response.queued", "response.in_progress", "response.metadata", "keepalive", "response.failed", "error"} {
-		require.NotEqual(t, skipped, openAIStreamPreludeResponsesEvent)
+		require.NotEqual(t, skipped, service.OpenAIStreamPreludeDefaultResponsesEvent)
 	}
 }
 
@@ -375,7 +400,7 @@ func TestOpenAIStreamPrelude_UpstreamKeepaliveEventsAreNotOutput(t *testing.T) {
 		})
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{}`)))
-		require.Equal(t, 1, strings.Count(rec.Body.String(), "event: response.relay_ready"), rec.Body.String())
+		require.Equal(t, 1, strings.Count(rec.Body.String(), "event: response.heartbeat"), rec.Body.String())
 	})
 
 	t.Run("after the early event", func(t *testing.T) {

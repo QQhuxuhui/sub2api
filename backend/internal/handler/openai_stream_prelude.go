@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"log/slog"
+	"math"
 	mrand "math/rand/v2"
 	"net/http"
 	"strings"
@@ -99,6 +100,8 @@ type openAIStreamPreludeRequest struct {
 	platform   string
 	capability service.OpenAIEndpointCapability
 	chat       bool // Chat Completions; otherwise Responses
+	// bodyBytes is the request body's size, which pushes the moment back.
+	bodyBytes int
 }
 
 // startOpenAIStreamPrelude arms the early event when the request is in the
@@ -116,7 +119,7 @@ func startOpenAIStreamPrelude(c *gin.Context, req openAIStreamPreludeRequest) {
 	}
 	ctx := c.Request.Context()
 	groupID := *req.apiKey.GroupID
-	minDelay, maxDelay, ok := w.router.OpenAIStreamPreludeDelay(ctx, groupID, req.userID, req.apiKey.ID)
+	plan, ok := w.router.OpenAIStreamPreludePlanFor(ctx, groupID, req.userID, req.apiKey.ID)
 	if !ok {
 		return
 	}
@@ -127,14 +130,37 @@ func startOpenAIStreamPrelude(c *gin.Context, req openAIStreamPreludeRequest) {
 	if tracker := firstbyte.FromContext(ctx); tracker != nil {
 		start = tracker.Start()
 	}
-	w.arm(req, groupID, start.Add(openAIStreamPreludeRandomDelay(minDelay, maxDelay)))
+	w.arm(req, plan.ResponsesEvent, groupID, start.Add(openAIStreamPreludeDelay(plan, req.bodyBytes, mrand.Float64(), mrand.NormFloat64())))
 }
 
-func openAIStreamPreludeRandomDelay(minDelay, maxDelay time.Duration) time.Duration {
-	if maxDelay <= minDelay {
-		return minDelay
+const (
+	// openAIStreamPreludeSizeFullTokens is the input size from which the
+	// size delay applies in full; real first tokens stop growing about there.
+	openAIStreamPreludeSizeFullTokens = 100_000
+	// openAIStreamPreludeTailSigma spreads the base moment log-normally, so
+	// the moments have no hard edges and a tail as real ones do.
+	openAIStreamPreludeTailSigma = 0.3
+	openAIStreamPreludeDelayCap  = 10 * time.Second
+)
+
+// openAIStreamPreludeDelay is the moment, from the request's arrival, the
+// early event goes out: a point of the base range (u in [0,1)) spread by a
+// log-normal factor (n standard normal) unless the range is a single point,
+// plus the size delay in proportion to the input (about 4 body bytes a token;
+// images just reach the cap). Never before the range's minimum, never after
+// the cap.
+func openAIStreamPreludeDelay(plan service.OpenAIStreamPreludePlan, bodyBytes int, u, n float64) time.Duration {
+	// A range of one point is a fixed moment: no spread.
+	d := plan.MinDelay
+	if plan.MaxDelay > plan.MinDelay {
+		base := plan.MinDelay + time.Duration(u*float64(plan.MaxDelay-plan.MinDelay))
+		d = time.Duration(float64(base) * math.Exp(openAIStreamPreludeTailSigma*n))
 	}
-	return minDelay + time.Duration(mrand.Int64N(int64(maxDelay-minDelay)+1))
+	if plan.SizeDelay > 0 && bodyBytes > 0 {
+		share := math.Min(float64(bodyBytes)/4/openAIStreamPreludeSizeFullTokens, 1)
+		d += time.Duration(share * float64(plan.SizeDelay))
+	}
+	return min(max(d, plan.MinDelay), max(openAIStreamPreludeDelayCap, plan.MinDelay))
 }
 
 type openAIStreamPreludeState int
@@ -164,6 +190,7 @@ type openAIStreamPreludeWriter struct {
 	req    openAIStreamPreludeRequest
 	group  int64
 	chatID string
+	event  string // the early Responses event's type
 	stop   chan struct{}
 	// Captured when armed: the handler replaces c.Request while the timer
 	// and the heartbeat run.
@@ -194,7 +221,7 @@ type openAIStreamPreludeWriter struct {
 
 // arm schedules the early event at the given moment (at once when it has
 // passed).
-func (w *openAIStreamPreludeWriter) arm(req openAIStreamPreludeRequest, groupID int64, at time.Time) {
+func (w *openAIStreamPreludeWriter) arm(req openAIStreamPreludeRequest, event string, groupID int64, at time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.state != preludeDormant || w.done || w.ResponseWriter.Size() > 0 || w.ResponseWriter.Status() >= http.StatusBadRequest {
@@ -202,6 +229,10 @@ func (w *openAIStreamPreludeWriter) arm(req openAIStreamPreludeRequest, groupID 
 	}
 	w.state = preludeArmed
 	w.req = req
+	w.event = event
+	if w.event == "" {
+		w.event = service.OpenAIStreamPreludeDefaultResponsesEvent
+	}
 	w.group = groupID
 	w.header = w.ResponseWriter.Header().Clone()
 	w.stop = make(chan struct{})
@@ -323,12 +354,12 @@ func (w *openAIStreamPreludeWriter) heartbeat(interval time.Duration) {
 	}
 }
 
-// openAIStreamPreludeResponsesEvent is the early Responses event. A sub2api
+// The early Responses event (w.event, the group's choice). A sub2api
 // downstream (semantic TTFT) counts every event type as the first token except
 // lifecycle metadata and transport heartbeats — since 0.2.6 that list is
-// response.created/queued/in_progress/metadata and keepalive — so the early
-// event must not be any of them. Clients ignore event types they do not know.
-const openAIStreamPreludeResponsesEvent = "response.relay_ready"
+// response.created/queued/in_progress/metadata and keepalive — and new-api
+// counts any data event, so the early event must not be one of those; clients
+// ignore event types they do not know (service.openAIStreamPreludeEventUsable).
 
 // neutralEvent is an event a client ignores but a sub2api downstream counts
 // as the first token: an empty assistant delta, or an event type Responses
@@ -339,7 +370,7 @@ func (w *openAIStreamPreludeWriter) neutralEvent(first bool) []byte {
 		if !first {
 			return []byte("event: keepalive\ndata: {\"type\":\"keepalive\"}\n\n")
 		}
-		return []byte("event: " + openAIStreamPreludeResponsesEvent + "\ndata: {\"type\":\"" + openAIStreamPreludeResponsesEvent + "\"}\n\n")
+		return []byte("event: " + w.event + "\ndata: {\"type\":\"" + w.event + "\"}\n\n")
 	}
 	delta := map[string]any{"content": ""}
 	if first {

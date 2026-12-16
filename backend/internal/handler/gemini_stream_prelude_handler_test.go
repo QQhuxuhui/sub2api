@@ -83,8 +83,8 @@ func serveGeminiPreludeHandler(t *testing.T, accounts int, upstream *geminiPrelu
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	original := geminiStreamPreludeDelay
-	geminiStreamPreludeDelay = func(*service.IntentRouterService, context.Context, int64, int64, int64) (time.Duration, time.Duration, bool) {
-		return geminiPreludeE2EDelay, geminiPreludeE2EDelay, true
+	geminiStreamPreludeDelay = func(*service.IntentRouterService, context.Context, int64, int64, int64) (service.OpenAIStreamPreludePlan, bool) {
+		return service.OpenAIStreamPreludePlan{MinDelay: geminiPreludeE2EDelay, MaxDelay: geminiPreludeE2EDelay}, true
 	}
 	t.Cleanup(func() { geminiStreamPreludeDelay = original })
 

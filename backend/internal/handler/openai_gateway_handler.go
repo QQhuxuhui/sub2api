@@ -659,6 +659,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		startOpenAIStreamPrelude(c, openAIStreamPreludeRequest{
 			apiKey: apiKey, userID: subject.UserID, model: reqModel, schedule: forwardModel,
 			platform: requestPlatform, capability: openAIResponsesRequiredCapabilityForRequest(imageIntent, false, requestPlatform),
+			bodyBytes: len(body),
 		})
 	}
 

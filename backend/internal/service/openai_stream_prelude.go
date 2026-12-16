@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -19,10 +21,12 @@ import (
 // stream from the first data event that is not a preamble
 // (openAIStreamDataStartsSemanticTTFT), and some downstreams reject channels
 // whose first token is slow. A group that opts in sends a protocol-neutral
-// event — an empty assistant delta on Chat Completions, a keepalive event on
-// Responses — for streaming requests in scope that are known to be servable, at
-// a random moment of the configured range after arrival (an instant first token
-// would look fake) unless real output or an error came first. The real
+// event — an empty assistant delta on Chat Completions, an event type clients
+// skip on Responses — for streaming requests in scope that are known to be
+// servable, at a random moment after arrival unless real output or an error
+// came first. The moment is drawn from the configured range with a long tail
+// and pushed back for a larger request, since an instant or size-independent
+// first token looks fake. The real
 // upstream output follows unchanged. The writing side lives in
 // handler/openai_stream_prelude.go; this file holds the setting, the scope and
 // the records.
@@ -35,23 +39,68 @@ const (
 	openAIStreamPreludeDefaultMinMs = 800
 	openAIStreamPreludeDefaultMaxMs = 1800
 	openAIStreamPreludeMaxDelayMs   = 10000
+	// A real first token comes later for a longer input (group 4 on
+	// 2026-12-16: p50 4.4s under 10k tokens, about 14s from 60k on), while a
+	// flat range does not move with it at all.
+	openAIStreamPreludeDefaultSizeDelayMs = 2500
+
+	// OpenAIStreamPreludeDefaultResponsesEvent is the early Responses event
+	// unless the group names another.
+	OpenAIStreamPreludeDefaultResponsesEvent = "response.heartbeat"
 )
+
+// openAIStreamPreludeEventPattern is the shape of an SSE event type a client
+// skips: lower case, dot-separated words.
+var openAIStreamPreludeEventPattern = regexp.MustCompile(`^[a-z][a-z0-9_]*(\.[a-z0-9_]+)*$`)
+
+// openAIStreamPreludeEventUsable reports whether the event type can be the
+// early Responses event. It must not be one a sub2api downstream skips when
+// timing the first token (then the event is pointless), nor one a client
+// acts on (it would change the response).
+func openAIStreamPreludeEventUsable(event string) bool {
+	if len(event) > 64 || !openAIStreamPreludeEventPattern.MatchString(event) {
+		return false
+	}
+	switch event {
+	case "response.created", "response.queued", "response.in_progress", "response.metadata",
+		"codex.rate_limits", "codex.response.metadata", "keepalive",
+		"response.completed", "response.done", "response.failed", "response.incomplete", "error":
+		return false
+	}
+	for _, prefix := range []string{
+		"response.output_", "response.content_part.", "response.reasoning", "response.refusal.",
+		"response.function_call", "response.custom_tool_call", "response.audio", "response.image_generation",
+		"response.web_search", "response.file_search", "response.code_interpreter", "response.mcp",
+	} {
+		if strings.HasPrefix(event, prefix) {
+			return false
+		}
+	}
+	return true
+}
+
+// OpenAIStreamPreludePlan is how the early event goes out for one request.
+type OpenAIStreamPreludePlan struct {
+	// MinDelay..MaxDelay is the base range from the request's arrival;
+	// SizeDelay is added in full for a request of about 100k tokens.
+	MinDelay, MaxDelay, SizeDelay time.Duration
+	ResponsesEvent                string
+}
 
 // openAIStreamPreludeConfig is the hot-path copy of a group's setting.
 type openAIStreamPreludeConfig struct {
-	scope    intentJevConfig // only AllUsers / UserIDs / UserKeys are used
-	min, max time.Duration
+	scope intentJevConfig // only AllUsers / UserIDs / UserKeys are used
+	plan  OpenAIStreamPreludePlan
 }
 
-// OpenAIStreamPreludeDelay reports whether the group sends an early first
-// event for this user's key, and the range (from the request's arrival) of the
-// random moment it goes out.
-func (s *IntentRouterService) OpenAIStreamPreludeDelay(ctx context.Context, groupID, userID, apiKeyID int64) (minDelay, maxDelay time.Duration, ok bool) {
+// OpenAIStreamPreludePlanFor reports whether the group sends an early first
+// event for this user's key, and how.
+func (s *IntentRouterService) OpenAIStreamPreludePlanFor(ctx context.Context, groupID, userID, apiKeyID int64) (OpenAIStreamPreludePlan, bool) {
 	cfg := s.openAIStreamPreludeConfig(ctx, groupID)
 	if cfg == nil || !cfg.scope.covers(userID, apiKeyID) {
-		return 0, 0, false
+		return OpenAIStreamPreludePlan{}, false
 	}
-	return cfg.min, cfg.max, true
+	return cfg.plan, true
 }
 
 // openAIStreamPreludeAvailability is the part of the availability check the
@@ -102,10 +151,22 @@ func (s *IntentRouterService) reloadOpenAIStreamPreludeConfigs(ctx context.Conte
 			continue
 		}
 		cfg := openAIStreamPreludeDefaults(row.Config)
+		if !openAIStreamPreludeEventUsable(cfg.ResponsesEvent) {
+			// Saving refuses such a name; a row edited by hand falls back.
+			cfg.ResponsesEvent = OpenAIStreamPreludeDefaultResponsesEvent
+		}
+		if *cfg.SizeDelayMaxMs < 0 || *cfg.SizeDelayMaxMs > openAIStreamPreludeMaxDelayMs {
+			size := openAIStreamPreludeDefaultSizeDelayMs
+			cfg.SizeDelayMaxMs = &size
+		}
 		next[row.GroupID] = &openAIStreamPreludeConfig{
 			scope: newIntentJevConfig("", domain.IntentJevConfig{Scope: cfg.Scope, UserIDs: cfg.UserIDs, APIKeys: cfg.APIKeys}),
-			min:   time.Duration(cfg.DelayMinMs) * time.Millisecond,
-			max:   time.Duration(cfg.DelayMaxMs) * time.Millisecond,
+			plan: OpenAIStreamPreludePlan{
+				MinDelay:       time.Duration(cfg.DelayMinMs) * time.Millisecond,
+				MaxDelay:       time.Duration(cfg.DelayMaxMs) * time.Millisecond,
+				SizeDelay:      time.Duration(*cfg.SizeDelayMaxMs) * time.Millisecond,
+				ResponsesEvent: cfg.ResponsesEvent,
+			},
 		}
 	}
 	s.preludeConfigs.Store(&next)
@@ -244,6 +305,14 @@ func openAIStreamPreludeDefaults(cfg domain.OpenAIStreamPreludeConfig) domain.Op
 	if cfg.DelayMinMs == 0 && cfg.DelayMaxMs == 0 {
 		cfg.DelayMinMs, cfg.DelayMaxMs = openAIStreamPreludeDefaultMinMs, openAIStreamPreludeDefaultMaxMs
 	}
+	if cfg.SizeDelayMaxMs == nil {
+		size := openAIStreamPreludeDefaultSizeDelayMs
+		cfg.SizeDelayMaxMs = &size
+	}
+	cfg.ResponsesEvent = strings.TrimSpace(cfg.ResponsesEvent)
+	if cfg.ResponsesEvent == "" {
+		cfg.ResponsesEvent = OpenAIStreamPreludeDefaultResponsesEvent
+	}
 	return cfg
 }
 
@@ -275,6 +344,12 @@ func (s *IntentRouterService) SaveOpenAIStreamPrelude(ctx context.Context, group
 	}
 	if in.DelayMinMs < 0 || in.DelayMaxMs > openAIStreamPreludeMaxDelayMs || in.DelayMinMs > in.DelayMaxMs {
 		return nil, infraerrors.BadRequest("STREAM_PRELUDE_INVALID_DELAY", fmt.Sprintf("delay must satisfy 0 <= min <= max <= %d ms", openAIStreamPreludeMaxDelayMs))
+	}
+	if *in.SizeDelayMaxMs < 0 || *in.SizeDelayMaxMs > openAIStreamPreludeMaxDelayMs {
+		return nil, infraerrors.BadRequest("STREAM_PRELUDE_INVALID_SIZE_DELAY", fmt.Sprintf("size delay must be within 0..%d ms", openAIStreamPreludeMaxDelayMs))
+	}
+	if !openAIStreamPreludeEventUsable(in.ResponsesEvent) {
+		return nil, infraerrors.BadRequest("STREAM_PRELUDE_INVALID_EVENT", "responses event must be a lower-case dotted name that clients ignore and that is not a lifecycle or output event")
 	}
 	var err error
 	if in.UserIDs, err = normalizeIntentJevIDs(in.UserIDs); err != nil {

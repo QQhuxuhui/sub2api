@@ -66,6 +66,21 @@ describe('StreamPreludeCard', () => {
     expect(api.saveStreamPrelude).toHaveBeenCalledWith(4, expect.objectContaining({ delay_min_ms: 600, delay_max_ms: 1500 }))
   })
 
+  it('edits the size delay and the event, keeping a saved 0', async () => {
+    api.streamPrelude.mockResolvedValueOnce({ data: { ...listedView, config: { ...listedView.config, size_delay_max_ms: 0, responses_event: 'response.beat' } } })
+    api.saveStreamPrelude.mockImplementation(async (_id: number, config: object) => ({ data: { ...listedView, config } }))
+    const wrapper = mount(StreamPreludeCard, { props: { groupId: 4 } })
+    await flushPromises()
+    expect((wrapper.get('[data-test="stream-prelude-size-delay"]').element as HTMLInputElement).value).toBe('0')
+    expect((wrapper.get('[data-test="stream-prelude-event"]').element as HTMLInputElement).value).toBe('response.beat')
+    expect(wrapper.get('[data-test="stream-prelude-save"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-test="stream-prelude-size-delay"]').setValue('3000')
+    await wrapper.get('[data-test="stream-prelude-event"]').setValue(' response.pulse ')
+    await wrapper.get('[data-test="stream-prelude-save"]').trigger('click')
+    await flushPromises()
+    expect(api.saveStreamPrelude).toHaveBeenCalledWith(4, expect.objectContaining({ size_delay_max_ms: 3000, responses_event: 'response.pulse' }))
+  })
+
   it('saves its own setting', async () => {
     api.saveStreamPrelude.mockImplementation(async (_id: number, config: object) => ({ data: { ...listedView, config } }))
     const wrapper = mount(StreamPreludeCard, { props: { groupId: 4 } })
@@ -73,7 +88,7 @@ describe('StreamPreludeCard', () => {
     await wrapper.get('[data-test="stream-prelude-key-22"] button').trigger('click')
     await wrapper.get('[data-test="stream-prelude-save"]').trigger('click')
     await flushPromises()
-    expect(api.saveStreamPrelude).toHaveBeenCalledWith(4, { enabled: true, delay_min_ms: 600, delay_max_ms: 1200, scope: 'listed', user_ids: [14], api_keys: [] })
+    expect(api.saveStreamPrelude).toHaveBeenCalledWith(4, { enabled: true, delay_min_ms: 600, delay_max_ms: 1200, size_delay_max_ms: 2500, responses_event: 'response.heartbeat', scope: 'listed', user_ids: [14], api_keys: [] })
     expect(toast.showSuccess).toHaveBeenCalledWith('intentRouter.streamPrelude.saved')
   })
 })

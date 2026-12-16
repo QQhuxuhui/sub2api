@@ -27,6 +27,20 @@
       </div>
     </div>
 
+    <div class="flex flex-wrap gap-6">
+      <div>
+        <label class="input-label flex items-center gap-1">{{ t('intentRouter.streamPrelude.sizeDelay') }} <InfoTip :text="t('intentRouter.streamPrelude.sizeDelayHint')" :label="t('intentRouter.streamPrelude.sizeDelay')" /></label>
+        <div class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+          <input v-model.number="form.sizeDelay" data-test="stream-prelude-size-delay" type="number" min="0" max="10000" step="100" class="input w-28" />
+          <span>ms</span>
+        </div>
+      </div>
+      <div>
+        <label class="input-label flex items-center gap-1">{{ t('intentRouter.streamPrelude.event') }} <InfoTip :text="t('intentRouter.streamPrelude.eventHint')" :label="t('intentRouter.streamPrelude.event')" /></label>
+        <input v-model.trim="form.event" data-test="stream-prelude-event" type="text" maxlength="64" class="input w-56 font-mono text-sm" />
+      </div>
+    </div>
+
     <div>
       <label class="input-label">{{ t('intentRouter.jev.scope') }}</label>
       <div class="flex flex-wrap gap-4 text-sm text-gray-700 dark:text-gray-300">
@@ -116,7 +130,9 @@ const emit = defineEmits<{ 'dirty-change': [dirty: boolean] }>()
 const { t } = useI18n()
 const appStore = useAppStore()
 
-const form = reactive<{ enabled: boolean; delayMin: number; delayMax: number; scope: 'all' | 'listed'; users: ScopeUser[]; keys: ScopeKey[] }>({ enabled: false, delayMin: 800, delayMax: 1800, scope: 'all', users: [], keys: [] })
+const defaultSizeDelay = 2500
+const defaultEvent = 'response.heartbeat'
+const form = reactive<{ enabled: boolean; delayMin: number; delayMax: number; sizeDelay: number; event: string; scope: 'all' | 'listed'; users: ScopeUser[]; keys: ScopeKey[] }>({ enabled: false, delayMin: 800, delayMax: 1800, sizeDelay: defaultSizeDelay, event: defaultEvent, scope: 'all', users: [], keys: [] })
 const baseline = ref('')
 // Until the current group's setting has arrived, the form holds nothing
 // worth saving.
@@ -125,7 +141,7 @@ const saving = ref(false)
 const status = ref<OpenAIStreamPreludeStatus | null>(null)
 
 function toConfig(): OpenAIStreamPreludeConfig {
-  return { enabled: form.enabled, delay_min_ms: Number(form.delayMin) || 0, delay_max_ms: Number(form.delayMax) || 0, scope: form.scope, user_ids: form.users.map((u) => u.id), api_keys: form.keys.map((k) => ({ id: k.id })) }
+  return { enabled: form.enabled, delay_min_ms: Number(form.delayMin) || 0, delay_max_ms: Number(form.delayMax) || 0, size_delay_max_ms: Number(form.sizeDelay) || 0, responses_event: form.event, scope: form.scope, user_ids: form.users.map((u) => u.id), api_keys: form.keys.map((k) => ({ id: k.id })) }
 }
 const dirty = computed(() => JSON.stringify(toConfig()) !== baseline.value)
 // Nothing typed before this group's setting arrived can be lost.
@@ -137,6 +153,8 @@ function fill(view: OpenAIStreamPreludeView) {
   form.enabled = view.config.enabled
   form.delayMin = view.config.delay_min_ms
   form.delayMax = view.config.delay_max_ms
+  form.sizeDelay = view.config.size_delay_max_ms ?? defaultSizeDelay
+  form.event = view.config.responses_event || defaultEvent
   form.scope = view.config.scope
   form.users = view.config.user_ids.map((id) => ({ id, email: userLabels.get(id) ?? '' }))
   form.keys = view.config.api_keys.map((k) => ({ id: k.id, user_id: k.user_id ?? 0, name: keyLabels.get(k.id) ?? '' }))
@@ -147,6 +165,8 @@ function reset() {
   form.enabled = false
   form.delayMin = 800
   form.delayMax = 1800
+  form.sizeDelay = defaultSizeDelay
+  form.event = defaultEvent
   form.scope = 'all'
   form.users = []
   form.keys = []

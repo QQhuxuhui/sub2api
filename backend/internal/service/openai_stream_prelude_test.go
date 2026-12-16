@@ -19,7 +19,7 @@ func (s *stubProbeAvailability) HasServableOpenAIAccountNow(ctx context.Context,
 }
 
 func preludeCovers(s *IntentRouterService, ctx context.Context, groupID, userID, keyID int64) bool {
-	_, _, ok := s.OpenAIStreamPreludeDelay(ctx, groupID, userID, keyID)
+	_, ok := s.OpenAIStreamPreludePlanFor(ctx, groupID, userID, keyID)
 	return ok
 }
 
@@ -32,16 +32,26 @@ func TestOpenAIStreamPrelude_Delay(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 800, view.Config.DelayMinMs, "default range")
 	require.Equal(t, 1800, view.Config.DelayMaxMs)
-	lo, hi, ok := f.svc.OpenAIStreamPreludeDelay(ctx, f.groupID, alice, aliceKeys[0])
+	require.Equal(t, 2500, *view.Config.SizeDelayMaxMs, "default size delay")
+	require.Equal(t, "response.heartbeat", view.Config.ResponsesEvent, "default event")
+	plan, ok := f.svc.OpenAIStreamPreludePlanFor(ctx, f.groupID, alice, aliceKeys[0])
 	require.True(t, ok)
-	require.Equal(t, 800*time.Millisecond, lo)
-	require.Equal(t, 1800*time.Millisecond, hi)
+	require.Equal(t, OpenAIStreamPreludePlan{MinDelay: 800 * time.Millisecond, MaxDelay: 1800 * time.Millisecond, SizeDelay: 2500 * time.Millisecond, ResponsesEvent: "response.heartbeat"}, plan)
 
-	_, err = f.svc.SaveOpenAIStreamPrelude(ctx, f.groupID, domain.OpenAIStreamPreludeConfig{Enabled: true, DelayMinMs: 500, DelayMaxMs: 900})
+	zero := 0
+	_, err = f.svc.SaveOpenAIStreamPrelude(ctx, f.groupID, domain.OpenAIStreamPreludeConfig{Enabled: true, DelayMinMs: 500, DelayMaxMs: 900, SizeDelayMaxMs: &zero, ResponsesEvent: " response.custom_beat "})
 	require.NoError(t, err)
-	lo, hi, _ = f.svc.OpenAIStreamPreludeDelay(ctx, f.groupID, alice, aliceKeys[0])
-	require.Equal(t, 500*time.Millisecond, lo)
-	require.Equal(t, 900*time.Millisecond, hi)
+	plan, _ = f.svc.OpenAIStreamPreludePlanFor(ctx, f.groupID, alice, aliceKeys[0])
+	require.Equal(t, OpenAIStreamPreludePlan{MinDelay: 500 * time.Millisecond, MaxDelay: 900 * time.Millisecond, ResponsesEvent: "response.custom_beat"}, plan, "0 turns the size delay off")
+
+	for _, size := range []int{-1, 10001} {
+		_, err = f.svc.SaveOpenAIStreamPrelude(ctx, f.groupID, domain.OpenAIStreamPreludeConfig{Enabled: true, SizeDelayMaxMs: &size})
+		require.Equal(t, "STREAM_PRELUDE_INVALID_SIZE_DELAY", infraerrors.Reason(err), "%d", size)
+	}
+	for _, event := range []string{"keepalive", "response.created", "response.in_progress", "response.output_text.delta", "response.reasoning_summary_part.added", "error", "Response.Beat", "beat event", "response..x"} {
+		_, err = f.svc.SaveOpenAIStreamPrelude(ctx, f.groupID, domain.OpenAIStreamPreludeConfig{Enabled: true, ResponsesEvent: event})
+		require.Equal(t, "STREAM_PRELUDE_INVALID_EVENT", infraerrors.Reason(err), "%q", event)
+	}
 
 	for _, bad := range [][2]int{{-1, 100}, {900, 500}, {0, 10001}} {
 		_, err = f.svc.SaveOpenAIStreamPrelude(ctx, f.groupID, domain.OpenAIStreamPreludeConfig{Enabled: true, DelayMinMs: bad[0], DelayMaxMs: bad[1]})

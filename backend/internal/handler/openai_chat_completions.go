@@ -134,6 +134,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		startOpenAIStreamPrelude(c, openAIStreamPreludeRequest{
 			apiKey: apiKey, userID: subject.UserID, model: reqModel, schedule: forwardModel,
 			platform: requestPlatform, capability: service.OpenAIEndpointCapabilityChatCompletions, chat: true,
+			bodyBytes: len(body),
 		})
 	}
 
