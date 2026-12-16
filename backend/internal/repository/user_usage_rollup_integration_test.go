@@ -439,26 +439,6 @@ func TestUserUsageRollupMatchesRawQueries(t *testing.T) {
 		assertUserRollupMatches(t, fx, now)
 	})
 
-	t.Run("row-level insert trigger marks late rows without statement trigger", func(t *testing.T) {
-		// 模拟分区表跨分区 UPDATE：只有行级 INSERT 触发，语句级 INSERT 不触发。
-		ctx := context.Background()
-		_, err := integrationDB.ExecContext(ctx, `ALTER TABLE usage_logs DISABLE TRIGGER usage_logs_user_rollup_insert`)
-		require.NoError(t, err)
-		defer func() {
-			_, err := integrationDB.ExecContext(ctx, `ALTER TABLE usage_logs ENABLE TRIGGER usage_logs_user_rollup_insert`)
-			require.NoError(t, err)
-		}()
-		before := userRollupDirtyCount(t)
-		fx.insert(t, integrationDB, fx.randomRow(userUsageRollupHour(now.Add(-60*time.Hour)).Add(7*time.Minute)))
-		require.Equal(t, before+1, userRollupDirtyCount(t))
-		// 当前小时的写入不进入函数，也不记脏。
-		fx.insert(t, integrationDB, fx.randomRow(time.Now().UTC()))
-		require.Equal(t, before+1, userRollupDirtyCount(t))
-		assertUserRollupMatches(t, fx, now)
-		syncUserRollup(t, now)
-		assertUserRollupMatches(t, fx, now)
-	})
-
 	t.Run("key-only queries ignore current key owner", func(t *testing.T) {
 		ctx := context.Background()
 		other := mustCreateUser(t, testEntClient(t), &service.User{Email: fmt.Sprintf("rollup-other-%d@example.com", time.Now().UnixNano())})
@@ -725,4 +705,97 @@ func TestUserUsageRollupHalfHourTimezone(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	assertDashboardStatsEqual(t, want, got)
+}
+
+// 分区表跨分区 UPDATE：只触发语句级 UPDATE，移动的行出现在转换表中，新旧小时都须记脏。
+func TestUserUsageRollupCrossPartitionUpdateMarksBothHours(t *testing.T) {
+	resetUserRollupState(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	hourA := userUsageRollupHour(now.Add(-40 * 24 * time.Hour))
+	hourB := userUsageRollupHour(now.Add(-2 * 24 * time.Hour))
+	_, err := integrationDB.ExecContext(ctx, `UPDATE usage_user_rollup_state SET retained_from = $1, published_until = $2 WHERE id = 1`,
+		hourA.Add(-2*time.Hour), userUsageRollupHour(now).Add(-time.Hour))
+	require.NoError(t, err)
+
+	stmts := []string{
+		`DROP SCHEMA IF EXISTS user_rollup_part CASCADE`,
+		`CREATE SCHEMA user_rollup_part`,
+		`CREATE TABLE user_rollup_part.usage_logs (LIKE public.usage_logs INCLUDING DEFAULTS) PARTITION BY RANGE (created_at)`,
+		fmt.Sprintf(`CREATE TABLE user_rollup_part.p1 PARTITION OF user_rollup_part.usage_logs FOR VALUES FROM ('%s') TO ('%s')`,
+			hourA.Add(-24*time.Hour).Format(time.RFC3339), hourA.Add(24*time.Hour).Format(time.RFC3339)),
+		fmt.Sprintf(`CREATE TABLE user_rollup_part.p2 PARTITION OF user_rollup_part.usage_logs FOR VALUES FROM ('%s') TO ('%s')`,
+			hourB.Add(-24*time.Hour).Format(time.RFC3339), hourB.Add(24*time.Hour).Format(time.RFC3339)),
+		`CREATE TRIGGER usage_logs_user_rollup_update AFTER UPDATE ON user_rollup_part.usage_logs
+			REFERENCING OLD TABLE AS old_usage_logs NEW TABLE AS new_usage_logs
+			FOR EACH STATEMENT EXECUTE FUNCTION public.user_usage_rollup_after_update()`,
+	}
+	for _, stmt := range stmts {
+		_, err := integrationDB.ExecContext(ctx, stmt)
+		require.NoError(t, err, stmt)
+	}
+	defer func() { _, _ = integrationDB.ExecContext(ctx, `DROP SCHEMA IF EXISTS user_rollup_part CASCADE`) }()
+
+	_, err = integrationDB.ExecContext(ctx, `
+		INSERT INTO user_rollup_part.usage_logs (id, user_id, api_key_id, account_id, request_id, model, created_at)
+		VALUES (900000001, 1, 1, 1, 'part-move', 'm', $1)`, hourA.Add(10*time.Minute))
+	require.NoError(t, err)
+	_, err = integrationDB.ExecContext(ctx, `UPDATE user_rollup_part.usage_logs SET created_at = $1 WHERE id = 900000001`, hourB.Add(10*time.Minute))
+	require.NoError(t, err)
+
+	rows, err := integrationDB.QueryContext(ctx, `SELECT bucket_start FROM usage_user_rollup_dirty_hours ORDER BY bucket_start`)
+	require.NoError(t, err)
+	defer func() { _ = rows.Close() }()
+	var got []time.Time
+	for rows.Next() {
+		var h time.Time
+		require.NoError(t, rows.Scan(&h))
+		got = append(got, h.UTC())
+	}
+	require.Equal(t, []time.Time{hourA, hourB}, got)
+}
+
+// 两个事务以相反顺序批量补写同两个历史小时：每条语句一次按升序记脏，不死锁。
+func TestUserUsageRollupReverseOrderBulkInsertsDoNotDeadlock(t *testing.T) {
+	resetUserRollupState(t)
+	fx := newUserRollupFixture(t)
+	now := time.Now().UTC()
+	hourA := userUsageRollupHour(now.Add(-30 * time.Hour))
+	hourB := userUsageRollupHour(now.Add(-20 * time.Hour))
+	fx.insert(t, integrationDB, fx.randomRow(hourA.Add(time.Minute)), fx.randomRow(hourB.Add(time.Minute)))
+	syncUserRollup(t, now)
+	require.Zero(t, userRollupDirtyCount(t))
+
+	ctx := context.Background()
+	tx1, err := integrationDB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	fx.insert(t, tx1, fx.randomRow(hourA.Add(2*time.Minute)), fx.randomRow(hourB.Add(2*time.Minute)))
+
+	var wg sync.WaitGroup
+	var err2 error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		tx2, err := integrationDB.BeginTx(ctx, nil)
+		if err != nil {
+			err2 = err
+			return
+		}
+		defer func() { _ = tx2.Rollback() }()
+		rows := []userRollupRow{fx.randomRow(hourB.Add(3 * time.Minute)), fx.randomRow(hourA.Add(3 * time.Minute))}
+		query := `INSERT INTO usage_logs (user_id, api_key_id, account_id, request_id, model, created_at) VALUES
+			($1, $2, $3, $4, 'm', $5), ($1, $2, $3, $6, 'm', $7)`
+		suffix := time.Now().UnixNano()
+		if _, err := tx2.ExecContext(ctx, query, fx.userID, rows[0].key, rows[0].account,
+			fmt.Sprintf("rev-b-%d", suffix), rows[0].at, fmt.Sprintf("rev-a-%d", suffix), rows[1].at); err != nil {
+			err2 = err
+			return
+		}
+		err2 = tx2.Commit()
+	}()
+	time.Sleep(300 * time.Millisecond)
+	require.NoError(t, tx1.Commit())
+	wg.Wait()
+	require.NoError(t, err2)
+	require.Equal(t, int64(2), userRollupDirtyCount(t))
 }
