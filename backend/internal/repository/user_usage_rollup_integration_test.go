@@ -439,6 +439,57 @@ func TestUserUsageRollupMatchesRawQueries(t *testing.T) {
 		assertUserRollupMatches(t, fx, now)
 	})
 
+	t.Run("row-level insert trigger marks late rows without statement trigger", func(t *testing.T) {
+		// 模拟分区表跨分区 UPDATE：只有行级 INSERT 触发，语句级 INSERT 不触发。
+		ctx := context.Background()
+		_, err := integrationDB.ExecContext(ctx, `ALTER TABLE usage_logs DISABLE TRIGGER usage_logs_user_rollup_insert`)
+		require.NoError(t, err)
+		defer func() {
+			_, err := integrationDB.ExecContext(ctx, `ALTER TABLE usage_logs ENABLE TRIGGER usage_logs_user_rollup_insert`)
+			require.NoError(t, err)
+		}()
+		before := userRollupDirtyCount(t)
+		fx.insert(t, integrationDB, fx.randomRow(userUsageRollupHour(now.Add(-60*time.Hour)).Add(7*time.Minute)))
+		require.Equal(t, before+1, userRollupDirtyCount(t))
+		// 当前小时的写入不进入函数，也不记脏。
+		fx.insert(t, integrationDB, fx.randomRow(time.Now().UTC()))
+		require.Equal(t, before+1, userRollupDirtyCount(t))
+		assertUserRollupMatches(t, fx, now)
+		syncUserRollup(t, now)
+		assertUserRollupMatches(t, fx, now)
+	})
+
+	t.Run("key-only queries ignore current key owner", func(t *testing.T) {
+		ctx := context.Background()
+		other := mustCreateUser(t, testEntClient(t), &service.User{Email: fmt.Sprintf("rollup-other-%d@example.com", time.Now().UnixNano())})
+		_, err := integrationDB.ExecContext(ctx, `
+			UPDATE usage_logs SET user_id = $1
+			WHERE id = (SELECT id FROM usage_logs WHERE user_id = $2 AND api_key_id = $3 AND created_at < $4 ORDER BY id LIMIT 1)`,
+			other.ID, fx.userID, fx.keys[0], now.Add(-30*time.Hour))
+		require.NoError(t, err)
+		syncUserRollup(t, now)
+		repo := newUsageLogRepositoryWithSQL(testEntClient(t), integrationDB)
+		start := timezone.StartOfDay(now.AddDate(0, 0, -8))
+		end := timezone.StartOfDay(now.AddDate(0, 0, 1))
+		filters := UsageLogFilters{APIKeyID: fx.keys[0], StartTime: &start, EndTime: &end}
+		params := pagination.PaginationParams{Page: 1, PageSize: 50, SortBy: "created_at", SortOrder: "desc"}
+
+		setUserRollupReadEnabled(t, false)
+		wantTrend, err := repo.GetUsageTrendWithFilters(ctx, start, end, "day", 0, fx.keys[0], 0, 0, "", nil, nil, nil)
+		require.NoError(t, err)
+		_, wantPage, err := repo.ListWithFilters(ctx, params, filters)
+		require.NoError(t, err)
+		setUserRollupReadEnabled(t, true)
+		gotTrend, ok, err := repo.tryUserRollupTrend(ctx, start, end, "day", userRollupOwner{apiKeyID: fx.keys[0]})
+		require.NoError(t, err)
+		require.True(t, ok)
+		assertTrendEqual(t, wantTrend, gotTrend)
+		_, gotPage, err := repo.ListWithFilters(ctx, params, filters)
+		require.NoError(t, err)
+		require.Equal(t, wantPage.Total, gotPage.Total)
+		assertUserRollupMatches(t, fx, now)
+	})
+
 	t.Run("update moves row across hours", func(t *testing.T) {
 		_, err := integrationDB.ExecContext(context.Background(), `
 			UPDATE usage_logs SET created_at = created_at - INTERVAL '30 hours', input_tokens = input_tokens + 7, actual_cost = actual_cost + 0.5

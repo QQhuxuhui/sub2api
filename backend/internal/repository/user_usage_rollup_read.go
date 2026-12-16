@@ -214,12 +214,16 @@ func (q *userRollupSQL) arg(v any) string {
 	return fmt.Sprintf("$%d", len(q.args))
 }
 
+// ownerCond 只使用调用方给定的条件，与原查询一致（不按 api_keys 当前归属补 user_id）。
 func (q *userRollupSQL) ownerCond(owner userRollupOwner, alias string) string {
-	cond := fmt.Sprintf("%suser_id = %s", alias, q.arg(owner.userID))
-	if owner.apiKeyID > 0 {
-		cond += fmt.Sprintf(" AND %sapi_key_id = %s", alias, q.arg(owner.apiKeyID))
+	conds := make([]string, 0, 2)
+	if owner.userID > 0 {
+		conds = append(conds, fmt.Sprintf("%suser_id = %s", alias, q.arg(owner.userID)))
 	}
-	return cond
+	if owner.apiKeyID > 0 {
+		conds = append(conds, fmt.Sprintf("%sapi_key_id = %s", alias, q.arg(owner.apiKeyID)))
+	}
+	return strings.Join(conds, " AND ")
 }
 
 const userRollupRawColumns = `
@@ -316,10 +320,6 @@ func (r *usageLogRepository) tryUserRollupTrend(ctx context.Context, startTime, 
 	}
 	var results []TrendDataPoint
 	ok, err := r.withUserRollupRead(ctx, "trend", func(s *userRollupSnapshot) error {
-		owner, err := s.resolveOwner(ctx, owner)
-		if err != nil {
-			return err
-		}
 		q := &userRollupSQL{}
 		src := q.source(owner, s.split(timePtr(startTime), timePtr(endTime), false))
 		query := fmt.Sprintf(`
@@ -351,19 +351,6 @@ func (r *usageLogRepository) tryUserRollupTrend(ctx context.Context, startTime, 
 	return results, ok, err
 }
 
-// resolveOwner 只按 API Key 查询时，补上该 Key 的 user_id，使汇总与原表都能走用户维度索引。
-func (s *userRollupSnapshot) resolveOwner(ctx context.Context, owner userRollupOwner) (userRollupOwner, error) {
-	if owner.userID > 0 || owner.apiKeyID <= 0 {
-		return owner, nil
-	}
-	var userID int64
-	if err := scanSingleRow(ctx, s.tx, "SELECT user_id FROM api_keys WHERE id = $1", []any{owner.apiKeyID}, &userID); err != nil {
-		return owner, err
-	}
-	owner.userID = userID
-	return owner, nil
-}
-
 // ---- models ----
 
 func (r *usageLogRepository) tryUserRollupModelStats(ctx context.Context, startTime, endTime time.Time, owner userRollupOwner) ([]ModelStat, bool, error) {
@@ -372,10 +359,6 @@ func (r *usageLogRepository) tryUserRollupModelStats(ctx context.Context, startT
 	}
 	var results []ModelStat
 	ok, err := r.withUserRollupRead(ctx, "models", func(s *userRollupSnapshot) error {
-		owner, err := s.resolveOwner(ctx, owner)
-		if err != nil {
-			return err
-		}
 		q := &userRollupSQL{}
 		src := q.source(owner, s.split(timePtr(startTime), timePtr(endTime), false))
 		query := `
@@ -415,10 +398,6 @@ func (r *usageLogRepository) tryUserRollupGroupStats(ctx context.Context, startT
 	}
 	var results []usagestats.GroupStat
 	ok, err := r.withUserRollupRead(ctx, "groups", func(s *userRollupSnapshot) error {
-		owner, err := s.resolveOwner(ctx, owner)
-		if err != nil {
-			return err
-		}
 		q := &userRollupSQL{}
 		src := q.source(owner, s.split(timePtr(startTime), timePtr(endTime), false))
 		query := `
@@ -554,6 +533,13 @@ func (r *usageLogRepository) tryUserRollupDashboardStats(ctx context.Context, us
 			return err
 		}
 
+		// RPM/TPM 紧跟快照建立计算：其窗口按当前时刻取，放到长查询之后会因快照看不到期间提交的请求而少计。
+		rpm, tpm, err := s.repo.getPerformanceStats(ctx, userID)
+		if err != nil {
+			return err
+		}
+		out.Rpm, out.Tpm = rpm, tpm
+
 		allRange := s.split(nil, nil, false)
 		// 今日起点不是整点时，今日部分整段读原表；今日没有完整已发布小时时 split 也会整段读原表。
 		todayAligned := today.UTC().Equal(userUsageRollupHour(today))
@@ -561,7 +547,6 @@ func (r *usageLogRepository) tryUserRollupDashboardStats(ctx context.Context, us
 
 		var total, todayTotals userRollupTotals
 		var allPlatforms, todayPlatforms map[string]userRollupPlatformRow
-		var err error
 		if todayAligned {
 			// 一次扫描同时得到累计、今日与两者的平台拆分，避免原表尾段被读多遍。
 			total, todayTotals, allPlatforms, todayPlatforms, err = s.statsOnePass(ctx, owner, allRange, today)
@@ -591,12 +576,6 @@ func (r *usageLogRepository) tryUserRollupDashboardStats(ctx context.Context, us
 		out.TodayCost = todayTotals.cost
 		out.TodayActualCost = todayTotals.actualCost
 		out.TodayTokens = out.TodayInputTokens + out.TodayOutputTokens + out.TodayCacheCreationTokens + out.TodayCacheReadTokens
-
-		rpm, tpm, err := s.repo.getPerformanceStats(ctx, userID)
-		if err != nil {
-			return err
-		}
-		out.Rpm, out.Tpm = rpm, tpm
 
 		for platform, all := range allPlatforms {
 			td := todayPlatforms[platform]
@@ -738,14 +717,7 @@ func (r *usageLogRepository) tryUserRollupList(ctx context.Context, filters Usag
 	var logs []service.UsageLog
 	var page *pagination.PaginationResult
 	ok, err := r.withUserRollupRead(ctx, "list", func(s *userRollupSnapshot) error {
-		owner, err := s.resolveOwner(ctx, userRollupOwner{userID: filters.UserID, apiKeyID: filters.APIKeyID})
-		if err != nil {
-			return err
-		}
-		if filters.UserID > 0 && owner.userID != filters.UserID {
-			// API Key 不属于该用户：结果必为空，交给原查询处理。
-			return errUserRollupOwnerMismatch
-		}
+		owner := userRollupOwner{userID: filters.UserID, apiKeyID: filters.APIKeyID}
 		q := &userRollupSQL{}
 		src := q.source(owner, s.split(filters.StartTime, filters.EndTime, false))
 		var total int64
@@ -756,6 +728,7 @@ func (r *usageLogRepository) tryUserRollupList(ctx context.Context, filters Usag
 		offsetPos := len(args) + 2
 		listArgs := append(append([]any{}, args...), params.Limit(), params.Offset())
 		query := fmt.Sprintf("SELECT %s FROM usage_logs %s ORDER BY %s LIMIT $%d OFFSET $%d", usageLogSelectColumns, whereClause, usageLogOrderBy(params), limitPos, offsetPos)
+		var err error
 		logs, err = s.repo.queryUsageLogs(ctx, query, listArgs...)
 		if err != nil {
 			return err
@@ -769,4 +742,3 @@ func (r *usageLogRepository) tryUserRollupList(ctx context.Context, filters Usag
 	return logs, page, true, nil
 }
 
-var errUserRollupOwnerMismatch = errors.New("API Key 与用户不匹配")
