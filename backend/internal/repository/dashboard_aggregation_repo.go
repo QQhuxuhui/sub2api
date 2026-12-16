@@ -234,6 +234,9 @@ func (r *dashboardAggregationRepository) CleanupUsageLogs(ctx context.Context, c
 	if err := expireGroupUsageRollupsBefore(ctx, r.sql, cutoff); err != nil {
 		return err
 	}
+	if err := expireUserUsageRollupsBefore(ctx, r.sql, cutoff); err != nil {
+		return err
+	}
 	isPartitioned, err := r.isUsageLogsPartitioned(ctx)
 	if err != nil {
 		return err
@@ -604,6 +607,9 @@ func (r *dashboardAggregationRepository) dropUsageLogsPartition(ctx context.Cont
 			return err
 		}
 		if earliestRetained.Valid {
+			if err := markUserUsageRollupsDirtyForDroppedPartition(ctx, q, name, earliestRetained.Time); err != nil {
+				return err
+			}
 			return invalidateGroupUsageRollupsAt(ctx, q, earliestRetained.Time)
 		}
 		return nil

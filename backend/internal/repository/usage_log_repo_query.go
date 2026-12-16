@@ -146,7 +146,9 @@ func (r *usageLogRepository) ListWithFilters(ctx context.Context, params paginat
 		page *pagination.PaginationResult
 		err  error
 	)
-	if shouldUseFastUsageLogTotal(filters) {
+	if rolledLogs, rolledPage, ok, rollErr := r.tryUserRollupList(ctx, filters, whereClause, args, params); ok || rollErr != nil {
+		logs, page, err = rolledLogs, rolledPage, rollErr
+	} else if shouldUseFastUsageLogTotal(filters) {
 		logs, page, err = r.listUsageLogsWithFastPagination(ctx, whereClause, args, params)
 	} else {
 		logs, page, err = r.listUsageLogsWithPagination(ctx, whereClause, args, params)

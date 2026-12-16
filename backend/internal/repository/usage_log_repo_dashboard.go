@@ -379,6 +379,9 @@ type PlatformDashboardStats = usagestats.PlatformDashboardStats
 
 // GetUserDashboardStats 获取用户专属的仪表盘统计
 func (r *usageLogRepository) GetUserDashboardStats(ctx context.Context, userID int64) (*UserDashboardStats, error) {
+	if rolled, ok, err := r.tryUserRollupDashboardStats(ctx, userID); ok || err != nil {
+		return rolled, err
+	}
 	stats := &UserDashboardStats{}
 	today := timezone.Today()
 

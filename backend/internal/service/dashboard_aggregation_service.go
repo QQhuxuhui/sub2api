@@ -103,6 +103,7 @@ func (s *DashboardAggregationService) Start() {
 		return
 	}
 	go s.runStartupGroupUsageSync()
+	s.startUserUsageRollupJobs()
 
 	interval := time.Duration(s.cfg.IntervalSeconds) * time.Second
 	if interval <= 0 {
