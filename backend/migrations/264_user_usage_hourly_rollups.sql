@@ -130,8 +130,11 @@ BEGIN
 END;
 $$;
 
--- UPDATE/DELETE（及门控后的行级 INSERT）触发器：OLD/NEW 两侧小时分别判定，去重后升序记脏。INSERT 时 OLD 为 NULL。
-CREATE OR REPLACE FUNCTION user_usage_rollup_after_row_change()
+-- UPDATE / DELETE 语句级触发器：从转换表收集本语句涉及的全部小时，按升序一次记脏。
+-- 不用行级触发器：逐行记脏的加锁顺序取决于行顺序，两个事务反序批量修改会死锁。
+-- 分区表上跨分区移动的行出现在 UPDATE 的转换表中（不会触发语句级 INSERT/DELETE），同样覆盖。
+-- UPDATE 只统计影响汇总的列确有变化的行。
+CREATE OR REPLACE FUNCTION user_usage_rollup_after_update()
 RETURNS TRIGGER
 LANGUAGE plpgsql
 AS $$
@@ -141,7 +144,7 @@ DECLARE
     st_expired TIMESTAMPTZ;
     st_building TIMESTAMPTZ;
     mark_limit TIMESTAMPTZ;
-    hours TIMESTAMPTZ[] := ARRAY[]::TIMESTAMPTZ[];
+    hours TIMESTAMPTZ[];
 BEGIN
     SELECT published_until, retained_from, expired_before, building_until
     INTO st_published, st_retained, st_expired, st_building
@@ -149,31 +152,82 @@ BEGIN
     WHERE id = 1
     FOR KEY SHARE;
     IF NOT FOUND THEN
-        IF TG_OP = 'DELETE' THEN
-            RETURN OLD;
-        END IF;
-        RETURN NEW;
+        RETURN NULL;
     END IF;
 
     mark_limit := GREATEST(st_published, COALESCE(st_building, st_published));
-    IF mark_limit > st_retained THEN
-        IF OLD.created_at >= st_expired AND OLD.created_at >= st_retained AND OLD.created_at < mark_limit THEN
-            hours := hours || date_trunc('hour', OLD.created_at, 'UTC');
-        END IF;
-        IF TG_OP IN ('UPDATE', 'INSERT') THEN
-            IF NEW.created_at >= st_expired AND NEW.created_at >= st_retained AND NEW.created_at < mark_limit THEN
-                hours := hours || date_trunc('hour', NEW.created_at, 'UTC');
-            END IF;
-        END IF;
-        IF cardinality(hours) > 0 THEN
-            PERFORM mark_user_usage_rollup_dirty_hours(hours);
-        END IF;
+    IF mark_limit <= st_retained THEN
+        RETURN NULL;
     END IF;
 
-    IF TG_OP = 'DELETE' THEN
-        RETURN OLD;
+    WITH changed AS (
+        SELECT o.created_at AS old_at, n.created_at AS new_at
+        FROM old_usage_logs o
+        JOIN new_usage_logs n ON n.id = o.id
+        WHERE (o.created_at, o.user_id, o.api_key_id, o.group_id, o.account_id, o.model, o.requested_model,
+               o.input_tokens, o.output_tokens, o.cache_creation_tokens, o.cache_read_tokens,
+               o.total_cost, o.actual_cost, o.account_stats_cost, o.account_rate_multiplier, o.duration_ms)
+            IS DISTINCT FROM
+              (n.created_at, n.user_id, n.api_key_id, n.group_id, n.account_id, n.model, n.requested_model,
+               n.input_tokens, n.output_tokens, n.cache_creation_tokens, n.cache_read_tokens,
+               n.total_cost, n.actual_cost, n.account_stats_cost, n.account_rate_multiplier, n.duration_ms)
+    ),
+    touched AS (
+        SELECT old_at AS at FROM changed
+        UNION ALL
+        SELECT new_at FROM changed
+    )
+    SELECT array_agg(DISTINCT date_trunc('hour', at, 'UTC'))
+    INTO hours
+    FROM touched
+    WHERE at >= st_expired
+        AND at >= st_retained
+        AND at < mark_limit;
+
+    IF hours IS NOT NULL THEN
+        PERFORM mark_user_usage_rollup_dirty_hours(hours);
     END IF;
-    RETURN NEW;
+    RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION user_usage_rollup_after_delete()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    st_published TIMESTAMPTZ;
+    st_retained TIMESTAMPTZ;
+    st_expired TIMESTAMPTZ;
+    st_building TIMESTAMPTZ;
+    mark_limit TIMESTAMPTZ;
+    hours TIMESTAMPTZ[];
+BEGIN
+    SELECT published_until, retained_from, expired_before, building_until
+    INTO st_published, st_retained, st_expired, st_building
+    FROM usage_user_rollup_state
+    WHERE id = 1
+    FOR KEY SHARE;
+    IF NOT FOUND THEN
+        RETURN NULL;
+    END IF;
+
+    mark_limit := GREATEST(st_published, COALESCE(st_building, st_published));
+    IF mark_limit <= st_retained THEN
+        RETURN NULL;
+    END IF;
+
+    SELECT array_agg(DISTINCT date_trunc('hour', created_at, 'UTC'))
+    INTO hours
+    FROM old_usage_logs
+    WHERE created_at >= st_expired
+        AND created_at >= st_retained
+        AND created_at < mark_limit;
+
+    IF hours IS NOT NULL THEN
+        PERFORM mark_user_usage_rollup_dirty_hours(hours);
+    END IF;
+    RETURN NULL;
 END;
 $$;
 
@@ -184,48 +238,20 @@ REFERENCING NEW TABLE AS inserted_usage_logs
 FOR EACH STATEMENT
 EXECUTE FUNCTION user_usage_rollup_after_insert();
 
--- 分区表上跨分区 UPDATE 只触发行级 DELETE + 行级 INSERT，不触发语句级 INSERT 与行级 UPDATE，
--- 目标小时须由行级 INSERT 记脏。只有早于当前整点的行才可能落在已发布/构建中的小时
--- （published_until 与 building_until 都不晚于当前整点），WHEN 门控让正常写入不进入函数。
-DROP TRIGGER IF EXISTS usage_logs_user_rollup_insert_row ON usage_logs;
-CREATE TRIGGER usage_logs_user_rollup_insert_row
-AFTER INSERT ON usage_logs
-FOR EACH ROW
-WHEN (NEW.created_at < date_trunc('hour', clock_timestamp(), 'UTC'))
-EXECUTE FUNCTION user_usage_rollup_after_row_change();
-
 DROP TRIGGER IF EXISTS usage_logs_user_rollup_delete ON usage_logs;
 CREATE TRIGGER usage_logs_user_rollup_delete
 AFTER DELETE ON usage_logs
-FOR EACH ROW
-EXECUTE FUNCTION user_usage_rollup_after_row_change();
+REFERENCING OLD TABLE AS old_usage_logs
+FOR EACH STATEMENT
+EXECUTE FUNCTION user_usage_rollup_after_delete();
 
 DROP TRIGGER IF EXISTS usage_logs_user_rollup_update ON usage_logs;
 CREATE TRIGGER usage_logs_user_rollup_update
-AFTER UPDATE OF created_at, user_id, api_key_id, group_id, account_id, model, requested_model,
-    input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens,
-    total_cost, actual_cost, account_stats_cost, account_rate_multiplier, duration_ms
-ON usage_logs
-FOR EACH ROW
-WHEN (
-    OLD.created_at IS DISTINCT FROM NEW.created_at
-    OR OLD.user_id IS DISTINCT FROM NEW.user_id
-    OR OLD.api_key_id IS DISTINCT FROM NEW.api_key_id
-    OR OLD.group_id IS DISTINCT FROM NEW.group_id
-    OR OLD.account_id IS DISTINCT FROM NEW.account_id
-    OR OLD.model IS DISTINCT FROM NEW.model
-    OR OLD.requested_model IS DISTINCT FROM NEW.requested_model
-    OR OLD.input_tokens IS DISTINCT FROM NEW.input_tokens
-    OR OLD.output_tokens IS DISTINCT FROM NEW.output_tokens
-    OR OLD.cache_creation_tokens IS DISTINCT FROM NEW.cache_creation_tokens
-    OR OLD.cache_read_tokens IS DISTINCT FROM NEW.cache_read_tokens
-    OR OLD.total_cost IS DISTINCT FROM NEW.total_cost
-    OR OLD.actual_cost IS DISTINCT FROM NEW.actual_cost
-    OR OLD.account_stats_cost IS DISTINCT FROM NEW.account_stats_cost
-    OR OLD.account_rate_multiplier IS DISTINCT FROM NEW.account_rate_multiplier
-    OR OLD.duration_ms IS DISTINCT FROM NEW.duration_ms
-)
-EXECUTE FUNCTION user_usage_rollup_after_row_change();
+AFTER UPDATE ON usage_logs
+REFERENCING OLD TABLE AS old_usage_logs NEW TABLE AS new_usage_logs
+FOR EACH STATEMENT
+EXECUTE FUNCTION user_usage_rollup_after_update();
+
 
 -- 区间记脏：把与 [range_from, range_to) 相交的小时与可读区间求交后记脏。
 -- include_building 为 true 时上界覆盖进行中构建（分区 DROP 用），否则只覆盖已发布区间（管理重算用）。
