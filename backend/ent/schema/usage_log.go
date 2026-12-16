@@ -131,6 +131,12 @@ func (UsageLog) Fields() []ent.Field {
 		field.Bool("usage_estimated").
 			Default(false).
 			Comment("Whether token usage was estimated locally because the upstream returned content without usage"),
+		field.Bool("interrupted_billing_waived").
+			Default(false).
+			Comment("Whether this charge was waived because the upstream failed mid-response without reporting usage"),
+		field.Float("interrupted_waived_cost").
+			Default(0).
+			SchemaType(map[string]string{dialect.Postgres: "decimal(20,10)"}),
 
 		// account_rate_multiplier: 账号计费倍率快照（NULL 表示按 1.0 处理）
 		field.Float("account_rate_multiplier").

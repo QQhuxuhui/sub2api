@@ -727,6 +727,9 @@ type AdminUsageLog struct {
 	EmptyResponseWaivedCost    float64 `json:"empty_response_waived_cost"`
 	// UsageEstimated 表示 token 用量是本地估算值（上游交付了内容却没有返回用量），仅管理端可见。
 	UsageEstimated bool `json:"usage_estimated"`
+	// 上游报错中断免收：标记与免掉的金额，仅管理端可见。
+	InterruptedBillingWaived bool    `json:"interrupted_billing_waived"`
+	InterruptedWaivedCost    float64 `json:"interrupted_waived_cost"`
 
 	// IPAddress 用户请求 IP
 	IPAddress *string `json:"ip_address,omitempty"`

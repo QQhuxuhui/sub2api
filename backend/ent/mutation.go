@@ -45810,6 +45810,9 @@ type UsageLogMutation struct {
 	empty_response_waived_cost        *float64
 	addempty_response_waived_cost     *float64
 	usage_estimated                   *bool
+	interrupted_billing_waived        *bool
+	interrupted_waived_cost           *float64
+	addinterrupted_waived_cost        *float64
 	account_rate_multiplier           *float64
 	addaccount_rate_multiplier        *float64
 	billing_type                      *int8
@@ -47714,6 +47717,98 @@ func (m *UsageLogMutation) ResetUsageEstimated() {
 	m.usage_estimated = nil
 }
 
+// SetInterruptedBillingWaived sets the "interrupted_billing_waived" field.
+func (m *UsageLogMutation) SetInterruptedBillingWaived(b bool) {
+	m.interrupted_billing_waived = &b
+}
+
+// InterruptedBillingWaived returns the value of the "interrupted_billing_waived" field in the mutation.
+func (m *UsageLogMutation) InterruptedBillingWaived() (r bool, exists bool) {
+	v := m.interrupted_billing_waived
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldInterruptedBillingWaived returns the old "interrupted_billing_waived" field's value of the UsageLog entity.
+// If the UsageLog object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *UsageLogMutation) OldInterruptedBillingWaived(ctx context.Context) (v bool, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldInterruptedBillingWaived is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldInterruptedBillingWaived requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldInterruptedBillingWaived: %w", err)
+	}
+	return oldValue.InterruptedBillingWaived, nil
+}
+
+// ResetInterruptedBillingWaived resets all changes to the "interrupted_billing_waived" field.
+func (m *UsageLogMutation) ResetInterruptedBillingWaived() {
+	m.interrupted_billing_waived = nil
+}
+
+// SetInterruptedWaivedCost sets the "interrupted_waived_cost" field.
+func (m *UsageLogMutation) SetInterruptedWaivedCost(f float64) {
+	m.interrupted_waived_cost = &f
+	m.addinterrupted_waived_cost = nil
+}
+
+// InterruptedWaivedCost returns the value of the "interrupted_waived_cost" field in the mutation.
+func (m *UsageLogMutation) InterruptedWaivedCost() (r float64, exists bool) {
+	v := m.interrupted_waived_cost
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldInterruptedWaivedCost returns the old "interrupted_waived_cost" field's value of the UsageLog entity.
+// If the UsageLog object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *UsageLogMutation) OldInterruptedWaivedCost(ctx context.Context) (v float64, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldInterruptedWaivedCost is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldInterruptedWaivedCost requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldInterruptedWaivedCost: %w", err)
+	}
+	return oldValue.InterruptedWaivedCost, nil
+}
+
+// AddInterruptedWaivedCost adds f to the "interrupted_waived_cost" field.
+func (m *UsageLogMutation) AddInterruptedWaivedCost(f float64) {
+	if m.addinterrupted_waived_cost != nil {
+		*m.addinterrupted_waived_cost += f
+	} else {
+		m.addinterrupted_waived_cost = &f
+	}
+}
+
+// AddedInterruptedWaivedCost returns the value that was added to the "interrupted_waived_cost" field in this mutation.
+func (m *UsageLogMutation) AddedInterruptedWaivedCost() (r float64, exists bool) {
+	v := m.addinterrupted_waived_cost
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// ResetInterruptedWaivedCost resets all changes to the "interrupted_waived_cost" field.
+func (m *UsageLogMutation) ResetInterruptedWaivedCost() {
+	m.interrupted_waived_cost = nil
+	m.addinterrupted_waived_cost = nil
+}
+
 // SetAccountRateMultiplier sets the "account_rate_multiplier" field.
 func (m *UsageLogMutation) SetAccountRateMultiplier(f float64) {
 	m.account_rate_multiplier = &f
@@ -48831,7 +48926,7 @@ func (m *UsageLogMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *UsageLogMutation) Fields() []string {
-	fields := make([]string, 0, 53)
+	fields := make([]string, 0, 55)
 	if m.user != nil {
 		fields = append(fields, usagelog.FieldUserID)
 	}
@@ -48936,6 +49031,12 @@ func (m *UsageLogMutation) Fields() []string {
 	}
 	if m.usage_estimated != nil {
 		fields = append(fields, usagelog.FieldUsageEstimated)
+	}
+	if m.interrupted_billing_waived != nil {
+		fields = append(fields, usagelog.FieldInterruptedBillingWaived)
+	}
+	if m.interrupted_waived_cost != nil {
+		fields = append(fields, usagelog.FieldInterruptedWaivedCost)
 	}
 	if m.account_rate_multiplier != nil {
 		fields = append(fields, usagelog.FieldAccountRateMultiplier)
@@ -49069,6 +49170,10 @@ func (m *UsageLogMutation) Field(name string) (ent.Value, bool) {
 		return m.EmptyResponseWaivedCost()
 	case usagelog.FieldUsageEstimated:
 		return m.UsageEstimated()
+	case usagelog.FieldInterruptedBillingWaived:
+		return m.InterruptedBillingWaived()
+	case usagelog.FieldInterruptedWaivedCost:
+		return m.InterruptedWaivedCost()
 	case usagelog.FieldAccountRateMultiplier:
 		return m.AccountRateMultiplier()
 	case usagelog.FieldBillingType:
@@ -49184,6 +49289,10 @@ func (m *UsageLogMutation) OldField(ctx context.Context, name string) (ent.Value
 		return m.OldEmptyResponseWaivedCost(ctx)
 	case usagelog.FieldUsageEstimated:
 		return m.OldUsageEstimated(ctx)
+	case usagelog.FieldInterruptedBillingWaived:
+		return m.OldInterruptedBillingWaived(ctx)
+	case usagelog.FieldInterruptedWaivedCost:
+		return m.OldInterruptedWaivedCost(ctx)
 	case usagelog.FieldAccountRateMultiplier:
 		return m.OldAccountRateMultiplier(ctx)
 	case usagelog.FieldBillingType:
@@ -49474,6 +49583,20 @@ func (m *UsageLogMutation) SetField(name string, value ent.Value) error {
 		}
 		m.SetUsageEstimated(v)
 		return nil
+	case usagelog.FieldInterruptedBillingWaived:
+		v, ok := value.(bool)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetInterruptedBillingWaived(v)
+		return nil
+	case usagelog.FieldInterruptedWaivedCost:
+		v, ok := value.(float64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetInterruptedWaivedCost(v)
+		return nil
 	case usagelog.FieldAccountRateMultiplier:
 		v, ok := value.(float64)
 		if !ok {
@@ -49662,6 +49785,9 @@ func (m *UsageLogMutation) AddedFields() []string {
 	if m.addempty_response_waived_cost != nil {
 		fields = append(fields, usagelog.FieldEmptyResponseWaivedCost)
 	}
+	if m.addinterrupted_waived_cost != nil {
+		fields = append(fields, usagelog.FieldInterruptedWaivedCost)
+	}
 	if m.addaccount_rate_multiplier != nil {
 		fields = append(fields, usagelog.FieldAccountRateMultiplier)
 	}
@@ -49727,6 +49853,8 @@ func (m *UsageLogMutation) AddedField(name string) (ent.Value, bool) {
 		return m.AddedEmptyResponseBillingRuleID()
 	case usagelog.FieldEmptyResponseWaivedCost:
 		return m.AddedEmptyResponseWaivedCost()
+	case usagelog.FieldInterruptedWaivedCost:
+		return m.AddedInterruptedWaivedCost()
 	case usagelog.FieldAccountRateMultiplier:
 		return m.AddedAccountRateMultiplier()
 	case usagelog.FieldBillingType:
@@ -49875,6 +50003,13 @@ func (m *UsageLogMutation) AddField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.AddEmptyResponseWaivedCost(v)
+		return nil
+	case usagelog.FieldInterruptedWaivedCost:
+		v, ok := value.(float64)
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.AddInterruptedWaivedCost(v)
 		return nil
 	case usagelog.FieldAccountRateMultiplier:
 		v, ok := value.(float64)
@@ -50197,6 +50332,12 @@ func (m *UsageLogMutation) ResetField(name string) error {
 		return nil
 	case usagelog.FieldUsageEstimated:
 		m.ResetUsageEstimated()
+		return nil
+	case usagelog.FieldInterruptedBillingWaived:
+		m.ResetInterruptedBillingWaived()
+		return nil
+	case usagelog.FieldInterruptedWaivedCost:
+		m.ResetInterruptedWaivedCost()
 		return nil
 	case usagelog.FieldAccountRateMultiplier:
 		m.ResetAccountRateMultiplier()

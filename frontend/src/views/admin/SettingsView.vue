@@ -5542,6 +5542,22 @@
                 </p>
               </div>
 
+              <!-- Gemini 上游报错中断免收费 -->
+              <div class="flex items-center justify-between gap-5">
+                <div>
+                  <label class="text-sm font-medium text-gray-700 dark:text-gray-300">
+                    {{ t("admin.settings.gatewayForwarding.geminiInterruptedBillingWaiver") }}
+                  </label>
+                  <p class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">
+                    {{ t("admin.settings.gatewayForwarding.geminiInterruptedBillingWaiverHint") }}
+                  </p>
+                </div>
+                <Toggle
+                  v-model="form.gemini_interrupted_billing_waiver_enabled"
+                  data-testid="gemini-interrupted-billing-waiver-toggle"
+                />
+              </div>
+
               <!-- Fingerprint Unification -->
               <div class="flex items-center justify-between">
                 <div>
@@ -10317,6 +10333,7 @@ const form = reactive<SettingsForm>({
   risk_control_enabled: false,
   cyber_policy_user_allowlist: "",
   cyber_session_block_enabled: false,
+  gemini_interrupted_billing_waiver_enabled: false,
   cyber_session_block_ttl_seconds: 3600,
   payment_min_amount: 1,
   payment_max_amount: 10000,
@@ -12290,6 +12307,8 @@ async function saveSettings() {
       risk_control_enabled: form.risk_control_enabled,
       cyber_policy_user_allowlist: form.cyber_policy_user_allowlist,
       cyber_session_block_enabled: form.cyber_session_block_enabled,
+      gemini_interrupted_billing_waiver_enabled:
+        form.gemini_interrupted_billing_waiver_enabled,
       cyber_session_block_ttl_seconds:
         Number(form.cyber_session_block_ttl_seconds) || 3600,
       payment_min_amount: Number(form.payment_min_amount) || 0,

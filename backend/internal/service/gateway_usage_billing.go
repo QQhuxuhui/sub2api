@@ -876,6 +876,25 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		cost = waiveCostForEmptyResponse(cost)
 	}
 
+	// Gemini 上游报错中断免收（全站开关）。空返回免单已命中时跳过，一条记录只有一种免收原因。
+	var interruptedWaivedCost float64
+	interruptedWaived := false
+	if !waiver.Applied {
+		interruptedWaivedCost, interruptedWaived = s.resolveInterruptedBillingWaiver(ctx, result, cost)
+	}
+	if interruptedWaived {
+		logger.L().With(
+			zap.String("component", "service.gateway"),
+			zap.Int64("user_id", user.ID),
+			zap.Any("group_id", apiKey.GroupID),
+			zap.Int64("account_id", account.ID),
+			zap.String("model", billingModel),
+			zap.String("request_id", result.RequestID),
+			zap.Float64("waived_cost", interruptedWaivedCost),
+		).Info("billing.upstream_interrupted_waived")
+		cost = waiveCostForEmptyResponse(cost)
+	}
+
 	// 判断计费方式：订阅模式 vs 余额模式
 	isSubscriptionBilling := subscription != nil && apiKey.Group != nil && apiKey.Group.IsSubscriptionType()
 	billingType := BillingTypeBalance
@@ -891,6 +910,10 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		usageLog.EmptyResponseBillingWaived = true
 		usageLog.EmptyResponseBillingRuleID = waiver.RuleID
 		usageLog.EmptyResponseWaivedCost = waiver.WaivedCost
+	}
+	if interruptedWaived {
+		usageLog.InterruptedBillingWaived = true
+		usageLog.InterruptedWaivedCost = interruptedWaivedCost
 	}
 
 	// 计算账号统计定价费用（使用最终上游模型匹配自定义规则）。纯存储费不是一次模型请求，

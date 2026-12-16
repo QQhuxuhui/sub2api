@@ -1707,6 +1707,7 @@ func (s *GeminiMessagesCompatService) ForwardNative(ctx context.Context, c *gin.
 		ImageSize:                     imageSize,
 		ImageInputSize:                imageInputSize,
 		UsageEstimated:                usageEstimated,
+		UpstreamInterrupted:           usageEstimated && outputMeter.interruptedByUpstreamError(),
 		UpstreamPriceMultiplier:       VertexUpstreamPriceMultiplier(account, mappedModel, cachedContentLocation),
 	}, nil
 }

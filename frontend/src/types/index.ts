@@ -1956,6 +1956,8 @@ export interface AdminUsageLog extends UsageLog {
 	empty_response_billing_waived?: boolean
 	empty_response_billing_rule_id?: number
 	empty_response_waived_cost?: number
+	interrupted_billing_waived?: boolean
+	interrupted_waived_cost?: number
 
   // 最小账号信息（仅管理员接口返回）
   account?: UsageLogAccountSummary

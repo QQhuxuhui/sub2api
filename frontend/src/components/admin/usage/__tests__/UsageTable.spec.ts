@@ -52,6 +52,7 @@ const messages: Record<string, string> = {
   'usage.accountMultiplier': 'Account rate',
   'usage.original': 'Original',
   'usage.userBilled': 'User billed',
+  'usage.interruptedWaived': 'Waived (interrupted)',
   'usage.accountBilled': 'Account billed',
   'usage.imageUnit': ' images',
   'usage.imageCount': 'Image count',
@@ -163,6 +164,25 @@ describe('admin UsageTable tooltip', () => {
     } finally {
       wrapper.unmount()
     }
+  })
+
+  it.each([
+    [{ interrupted_billing_waived: true, interrupted_waived_cost: 0.0182 }, true],
+    [{ interrupted_billing_waived: false, interrupted_waived_cost: 0 }, false],
+    [{}, false],
+  ])('shows the waived amount only for interrupted charges: %o', async (fields, visible) => {
+    const wrapper = mount(UsageTable, {
+      props: { data: [{ ...baseImageRow, image_count: 0, billing_mode: 'token', actual_cost: 0, total_cost: 0, ...fields }], loading: false, columns: [] },
+      global: { stubs: { DataTable: DataTableStub, EmptyState: true, Icon: true, Teleport: true } },
+    })
+    const triggers = wrapper.findAll('.group.relative')
+    await triggers[triggers.length - 1].trigger('mouseenter')
+    await nextTick()
+    const text = wrapper.text()
+    expect(text).toContain('User billed')
+    expect(text.includes('Waived (interrupted)')).toBe(visible)
+    expect(text.includes('$0.01820000')).toBe(visible)
+    wrapper.unmount()
   })
 
   it('shows output TPS in the latency cell using total duration', () => {

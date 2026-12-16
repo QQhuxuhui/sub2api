@@ -168,6 +168,9 @@ type SystemSettings struct {
 	CustomEndpoints             string // JSON array of custom endpoints
 	CustomExternalLinks         string // JSON array of custom external links
 
+	// GeminiInterruptedBillingWaiverEnabled：Gemini 上游报错中断且没给用量时不扣客户费用。
+	GeminiInterruptedBillingWaiverEnabled bool
+
 	DefaultConcurrency           int
 	DefaultBalance               float64
 	RiskControlEnabled           bool

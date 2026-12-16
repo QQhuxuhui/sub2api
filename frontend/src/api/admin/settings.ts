@@ -671,6 +671,9 @@ export interface SystemSettings {
   cyber_session_block_enabled: boolean;
   cyber_session_block_ttl_seconds: number;
 
+  // Waive Gemini charges when the upstream fails mid-response without usage
+  gemini_interrupted_billing_waiver_enabled: boolean;
+
   payment_min_amount: number;
   payment_max_amount: number;
   payment_daily_limit: number;
@@ -998,6 +1001,8 @@ export interface UpdateSettingsRequest {
   cyber_policy_user_allowlist?: string;
   cyber_session_block_enabled?: boolean;
   cyber_session_block_ttl_seconds?: number;
+
+  gemini_interrupted_billing_waiver_enabled?: boolean;
 
   payment_min_amount?: number;
   payment_max_amount?: number;

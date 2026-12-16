@@ -130,6 +130,8 @@ type usageLogInsertPrepared struct {
 	emptyResponseBillingRuleID int64
 	emptyResponseWaivedCost    float64
 	usageEstimated             bool
+	interruptedBillingWaived   bool
+	interruptedWaivedCost      float64
 	args                       []any
 }
 
@@ -299,7 +301,9 @@ func (r *usageLogRepository) createSingle(ctx context.Context, sqlq sqlExecutor,
 			empty_response_billing_waived,
 			empty_response_billing_rule_id,
 			empty_response_waived_cost,
-			usage_estimated
+			usage_estimated,
+			interrupted_billing_waived,
+			interrupted_waived_cost
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7, $8, $9,
 			$10, $11,
@@ -766,7 +770,9 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 			empty_response_billing_waived,
 			empty_response_billing_rule_id,
 			empty_response_waived_cost,
-			usage_estimated
+			usage_estimated,
+			interrupted_billing_waived,
+			interrupted_waived_cost
 		) AS (VALUES `)
 
 	// Each batch row prepends the synthetic input_index before the 62
@@ -869,7 +875,9 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 				empty_response_billing_waived,
 				empty_response_billing_rule_id,
 				empty_response_waived_cost,
-				usage_estimated
+				usage_estimated,
+				interrupted_billing_waived,
+				interrupted_waived_cost
 			)
 			SELECT
 				user_id,
@@ -939,7 +947,9 @@ func buildUsageLogBatchInsertQuery(keys []string, preparedByKey map[string]usage
 				empty_response_billing_waived,
 				empty_response_billing_rule_id,
 				empty_response_waived_cost,
-				usage_estimated
+				usage_estimated,
+				interrupted_billing_waived,
+				interrupted_waived_cost
 			FROM input
 			ON CONFLICT (request_id, api_key_id) DO NOTHING
 			RETURNING request_id, api_key_id, id, created_at
@@ -1049,7 +1059,9 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			empty_response_billing_waived,
 			empty_response_billing_rule_id,
 			empty_response_waived_cost,
-			usage_estimated
+			usage_estimated,
+			interrupted_billing_waived,
+			interrupted_waived_cost
 		) AS (VALUES `)
 
 	args := make([]any, 0, len(preparedList)*62)
@@ -1147,7 +1159,9 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			empty_response_billing_waived,
 			empty_response_billing_rule_id,
 			empty_response_waived_cost,
-			usage_estimated
+			usage_estimated,
+			interrupted_billing_waived,
+			interrupted_waived_cost
 		)
 		SELECT
 			user_id,
@@ -1217,7 +1231,9 @@ func buildUsageLogBestEffortInsertQuery(preparedList []usageLogInsertPrepared) (
 			empty_response_billing_waived,
 			empty_response_billing_rule_id,
 			empty_response_waived_cost,
-			usage_estimated
+			usage_estimated,
+			interrupted_billing_waived,
+			interrupted_waived_cost
 		FROM input
 		ON CONFLICT (request_id, api_key_id) DO NOTHING
 	`)
@@ -1295,7 +1311,9 @@ func execUsageLogInsertNoResult(ctx context.Context, sqlq sqlExecutor, prepared 
 			empty_response_billing_waived,
 			empty_response_billing_rule_id,
 			empty_response_waived_cost,
-			usage_estimated
+			usage_estimated,
+			interrupted_billing_waived,
+			interrupted_waived_cost
 		) VALUES (
 			$1, $2, $3, $4, $5, $6, $7, $8, $9,
 			$10, $11,
@@ -1435,17 +1453,30 @@ func prepareUsageLogInsert(log *service.UsageLog) usageLogInsertPrepared {
 		emptyResponseBillingRuleID: log.EmptyResponseBillingRuleID,
 		emptyResponseWaivedCost:    log.EmptyResponseWaivedCost,
 		usageEstimated:             log.UsageEstimated,
+		interruptedBillingWaived:   log.InterruptedBillingWaived,
+		interruptedWaivedCost:      log.InterruptedWaivedCost,
 	}
 }
 
 // usageLogTrailingValuesSQL 生成列清单末尾那几列的 SQL 字面量：empty_response_* 三列
-// 加 usage_estimated。它们不占位置参数，因此新增时不必移动 $N 占位符与 usageLogInsertArgTypes。
+// 加 usage_estimated 与 interrupted_* 两列。它们不占位置参数，因此新增时不必移动 $N 占位符与 usageLogInsertArgTypes。
 func usageLogTrailingValuesSQL(prepared usageLogInsertPrepared) string {
 	estimated := "FALSE"
 	if prepared.usageEstimated {
 		estimated = "TRUE"
 	}
-	return emptyResponseBillingValuesSQL(prepared) + ", " + estimated
+	return emptyResponseBillingValuesSQL(prepared) + ", " + estimated + ", " + interruptedBillingValuesSQL(prepared)
+}
+
+func interruptedBillingValuesSQL(prepared usageLogInsertPrepared) string {
+	if !prepared.interruptedBillingWaived {
+		return "FALSE, 0::numeric"
+	}
+	cost := prepared.interruptedWaivedCost
+	if math.IsNaN(cost) || math.IsInf(cost, 0) {
+		cost = 0
+	}
+	return "TRUE, " + strconv.FormatFloat(cost, 'f', -1, 64) + "::numeric"
 }
 
 func emptyResponseBillingValuesSQL(prepared usageLogInsertPrepared) string {

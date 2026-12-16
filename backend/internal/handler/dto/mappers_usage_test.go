@@ -427,3 +427,16 @@ func TestUsageLogApplyResponseModel(t *testing.T) {
 		})
 	}
 }
+
+func TestUsageLogFromServiceAdmin_IncludesInterruptedWaiverAdminOnly(t *testing.T) {
+	log := &service.UsageLog{InterruptedBillingWaived: true, InterruptedWaivedCost: 0.5}
+
+	adminJSON, err := json.Marshal(UsageLogFromServiceAdmin(log))
+	require.NoError(t, err)
+	require.Contains(t, string(adminJSON), `"interrupted_billing_waived":true`)
+	require.Contains(t, string(adminJSON), `"interrupted_waived_cost":0.5`)
+
+	userJSON, err := json.Marshal(UsageLogFromService(log))
+	require.NoError(t, err)
+	require.NotContains(t, string(userJSON), "interrupted_")
+}

@@ -23,6 +23,8 @@ type geminiNativeOutputMeter struct {
 	firstError  []byte
 	textRunes   int
 	textASCII   int
+	// interruption 独立判断「写到一半被上游报错中断」，见 gemini_interrupted_billing.go。
+	interruption geminiInterruptionTracker
 }
 
 const (
@@ -85,7 +87,10 @@ func (m *geminiNativeOutputMeter) observe(raw []byte) {
 	if u := gjson.GetBytes(raw, "usageMetadata"); u.Exists() && u.IsObject() {
 		m.usageSeen = true
 	}
-	if e := gjson.GetBytes(raw, "error"); e.Exists() && e.Type != gjson.Null {
+	errResult := gjson.GetBytes(raw, "error")
+	candidates := gjson.GetBytes(raw, "candidates")
+	m.interruption.observe(raw, errResult, candidates)
+	if e := errResult; e.Exists() && e.Type != gjson.Null {
 		if !m.errorSeen {
 			m.errorSeen = true
 			n := len(raw)
@@ -95,7 +100,7 @@ func (m *geminiNativeOutputMeter) observe(raw []byte) {
 			m.firstError = append([]byte(nil), raw[:n]...)
 		}
 	}
-	gjson.GetBytes(raw, "candidates").ForEach(func(_, cand gjson.Result) bool {
+	candidates.ForEach(func(_, cand gjson.Result) bool {
 		cand.Get("content.parts").ForEach(func(_, part gjson.Result) bool {
 			if !part.IsObject() {
 				return true

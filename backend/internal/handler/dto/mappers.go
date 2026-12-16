@@ -813,6 +813,8 @@ func UsageLogFromServiceAdmin(l *service.UsageLog) *AdminUsageLog {
 		EmptyResponseBillingRuleID: l.EmptyResponseBillingRuleID,
 		EmptyResponseWaivedCost:    l.EmptyResponseWaivedCost,
 		UsageEstimated:             l.UsageEstimated,
+		InterruptedBillingWaived:   l.InterruptedBillingWaived,
+		InterruptedWaivedCost:      l.InterruptedWaivedCost,
 		IPAddress:                  l.IPAddress,
 		Account:                    AccountSummaryFromService(l.Account),
 	}

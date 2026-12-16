@@ -293,18 +293,18 @@ func TestPrepareUsageLogInsert_PersistsUsageEstimatedAsTrailingLiteral(t *testin
 		CreatedAt: time.Date(2026, 11, 4, 12, 0, 0, 0, time.UTC),
 	}
 	plain := prepareUsageLogInsert(&base)
-	require.Equal(t, "FALSE, NULL::bigint, 0::numeric, FALSE", usageLogTrailingValuesSQL(plain))
+	require.Equal(t, "FALSE, NULL::bigint, 0::numeric, FALSE, FALSE, 0::numeric", usageLogTrailingValuesSQL(plain))
 
 	estimated := base
 	estimated.UsageEstimated = true
 	prepared := prepareUsageLogInsert(&estimated)
-	require.Equal(t, "FALSE, NULL::bigint, 0::numeric, TRUE", usageLogTrailingValuesSQL(prepared))
+	require.Equal(t, "FALSE, NULL::bigint, 0::numeric, TRUE, FALSE, 0::numeric", usageLogTrailingValuesSQL(prepared))
 	require.Len(t, prepared.args, len(usageLogInsertArgTypes), "字面量列不占位置参数")
 
 	// 批量与 best-effort 两条拼接路径都要带上 usage_estimated 列与对应字面量。
 	bestEffort, _ := buildUsageLogBestEffortInsertQuery([]usageLogInsertPrepared{prepared})
-	require.Contains(t, bestEffort, "empty_response_waived_cost,\n\t\t\tusage_estimated\n")
-	require.Contains(t, bestEffort, "0::numeric, TRUE)")
+	require.Contains(t, bestEffort, "empty_response_waived_cost,\n\t\t\tusage_estimated,\n\t\t\tinterrupted_billing_waived,\n\t\t\tinterrupted_waived_cost\n")
+	require.Contains(t, bestEffort, "0::numeric, TRUE, FALSE, 0::numeric)")
 }
 
 func TestPrepareUsageLogInsert_PersistsNativeCompactionV2WithoutChangingRequestType(t *testing.T) {
@@ -1009,6 +1009,8 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullInt64{Valid: true, Int64: 77},
 			0.25,
 			true, // usage_estimated
+			true, // interrupted_billing_waived
+			0.75, // interrupted_waived_cost
 			0,    // cache_creation_30m_tokens
 			0,    // cache_creation_12h_tokens
 			now,
@@ -1028,6 +1030,8 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 		require.Equal(t, int64(77), log.EmptyResponseBillingRuleID)
 		require.Equal(t, 0.25, log.EmptyResponseWaivedCost)
 		require.True(t, log.UsageEstimated)
+		require.True(t, log.InterruptedBillingWaived)
+		require.Equal(t, 0.75, log.InterruptedWaivedCost)
 	})
 
 	t.Run("request_type_ws_v2_overrides_legacy", func(t *testing.T) {
@@ -1099,6 +1103,8 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullInt64{},   // empty_response_billing_rule_id
 			0.0,               // empty_response_waived_cost
 			false,             // usage_estimated
+			false,             // interrupted_billing_waived
+			0.0,               // interrupted_waived_cost
 			0,                 // cache_creation_30m_tokens
 			0,                 // cache_creation_12h_tokens
 			now,
@@ -1168,6 +1174,8 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullInt64{},   // empty_response_billing_rule_id
 			0.0,               // empty_response_waived_cost
 			false,             // usage_estimated
+			false,             // interrupted_billing_waived
+			0.0,               // interrupted_waived_cost
 			0,                 // cache_creation_30m_tokens
 			0,                 // cache_creation_12h_tokens
 			now,
@@ -1238,6 +1246,8 @@ func TestScanUsageLogRequestTypeAndLegacyFallback(t *testing.T) {
 			sql.NullInt64{},   // empty_response_billing_rule_id
 			0.0,               // empty_response_waived_cost
 			false,             // usage_estimated
+			false,             // interrupted_billing_waived
+			0.0,               // interrupted_waived_cost
 			0,                 // cache_creation_30m_tokens
 			0,                 // cache_creation_12h_tokens
 			now,

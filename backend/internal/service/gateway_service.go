@@ -755,6 +755,9 @@ type ForwardResult struct {
 	// UsageEstimated 表示 Usage 是本地估算值：上游交付了内容却没有返回用量
 	// （目前只有 Gemini 原生路径会设置），落库为 usage_logs.usage_estimated。
 	UsageEstimated bool
+	// UpstreamInterrupted 表示响应写到一半被上游报错中断且没给用量（此时 UsageEstimated 必为真），
+	// 全站开关打开时据此免收客户费用。
+	UpstreamInterrupted bool
 	// CacheStorageTokenHours 显式上下文缓存的存储量（缓存 token 数 × 存储小时数），按计费模型的
 	// 存储单价折算为费用后叠加在 token 费用之上。
 	CacheStorageTokenHours float64

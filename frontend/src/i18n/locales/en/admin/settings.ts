@@ -531,6 +531,8 @@ export default {
       gatewayForwarding: {
         title: 'Request Forwarding',
         description: 'Control how requests are forwarded to upstream OAuth accounts',
+        geminiInterruptedBillingWaiver: 'Waive interrupted Gemini requests',
+        geminiInterruptedBillingWaiverHint: 'No user charge when the upstream fails mid-response without reporting usage',
         grokDefaultTextModel: 'Default Grok text model',
         grokDefaultTextModelHint: 'Used for empty model values and, only when the switch is enabled, requests from other client model namespaces. Custom Grok model IDs are accepted.',
         grokCrossClientMap: 'Map other clients to Grok',

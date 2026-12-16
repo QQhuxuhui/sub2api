@@ -477,6 +477,34 @@ func (_c *UsageLogCreate) SetNillableUsageEstimated(v *bool) *UsageLogCreate {
 	return _c
 }
 
+// SetInterruptedBillingWaived sets the "interrupted_billing_waived" field.
+func (_c *UsageLogCreate) SetInterruptedBillingWaived(v bool) *UsageLogCreate {
+	_c.mutation.SetInterruptedBillingWaived(v)
+	return _c
+}
+
+// SetNillableInterruptedBillingWaived sets the "interrupted_billing_waived" field if the given value is not nil.
+func (_c *UsageLogCreate) SetNillableInterruptedBillingWaived(v *bool) *UsageLogCreate {
+	if v != nil {
+		_c.SetInterruptedBillingWaived(*v)
+	}
+	return _c
+}
+
+// SetInterruptedWaivedCost sets the "interrupted_waived_cost" field.
+func (_c *UsageLogCreate) SetInterruptedWaivedCost(v float64) *UsageLogCreate {
+	_c.mutation.SetInterruptedWaivedCost(v)
+	return _c
+}
+
+// SetNillableInterruptedWaivedCost sets the "interrupted_waived_cost" field if the given value is not nil.
+func (_c *UsageLogCreate) SetNillableInterruptedWaivedCost(v *float64) *UsageLogCreate {
+	if v != nil {
+		_c.SetInterruptedWaivedCost(*v)
+	}
+	return _c
+}
+
 // SetAccountRateMultiplier sets the "account_rate_multiplier" field.
 func (_c *UsageLogCreate) SetAccountRateMultiplier(v float64) *UsageLogCreate {
 	_c.mutation.SetAccountRateMultiplier(v)
@@ -857,6 +885,14 @@ func (_c *UsageLogCreate) defaults() {
 		v := usagelog.DefaultUsageEstimated
 		_c.mutation.SetUsageEstimated(v)
 	}
+	if _, ok := _c.mutation.InterruptedBillingWaived(); !ok {
+		v := usagelog.DefaultInterruptedBillingWaived
+		_c.mutation.SetInterruptedBillingWaived(v)
+	}
+	if _, ok := _c.mutation.InterruptedWaivedCost(); !ok {
+		v := usagelog.DefaultInterruptedWaivedCost
+		_c.mutation.SetInterruptedWaivedCost(v)
+	}
 	if _, ok := _c.mutation.BillingType(); !ok {
 		v := usagelog.DefaultBillingType
 		_c.mutation.SetBillingType(v)
@@ -996,6 +1032,12 @@ func (_c *UsageLogCreate) check() error {
 	}
 	if _, ok := _c.mutation.UsageEstimated(); !ok {
 		return &ValidationError{Name: "usage_estimated", err: errors.New(`ent: missing required field "UsageLog.usage_estimated"`)}
+	}
+	if _, ok := _c.mutation.InterruptedBillingWaived(); !ok {
+		return &ValidationError{Name: "interrupted_billing_waived", err: errors.New(`ent: missing required field "UsageLog.interrupted_billing_waived"`)}
+	}
+	if _, ok := _c.mutation.InterruptedWaivedCost(); !ok {
+		return &ValidationError{Name: "interrupted_waived_cost", err: errors.New(`ent: missing required field "UsageLog.interrupted_waived_cost"`)}
 	}
 	if _, ok := _c.mutation.BillingType(); !ok {
 		return &ValidationError{Name: "billing_type", err: errors.New(`ent: missing required field "UsageLog.billing_type"`)}
@@ -1205,6 +1247,14 @@ func (_c *UsageLogCreate) createSpec() (*UsageLog, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.UsageEstimated(); ok {
 		_spec.SetField(usagelog.FieldUsageEstimated, field.TypeBool, value)
 		_node.UsageEstimated = value
+	}
+	if value, ok := _c.mutation.InterruptedBillingWaived(); ok {
+		_spec.SetField(usagelog.FieldInterruptedBillingWaived, field.TypeBool, value)
+		_node.InterruptedBillingWaived = value
+	}
+	if value, ok := _c.mutation.InterruptedWaivedCost(); ok {
+		_spec.SetField(usagelog.FieldInterruptedWaivedCost, field.TypeFloat64, value)
+		_node.InterruptedWaivedCost = value
 	}
 	if value, ok := _c.mutation.AccountRateMultiplier(); ok {
 		_spec.SetField(usagelog.FieldAccountRateMultiplier, field.TypeFloat64, value)
@@ -2006,6 +2056,36 @@ func (u *UsageLogUpsert) SetUsageEstimated(v bool) *UsageLogUpsert {
 // UpdateUsageEstimated sets the "usage_estimated" field to the value that was provided on create.
 func (u *UsageLogUpsert) UpdateUsageEstimated() *UsageLogUpsert {
 	u.SetExcluded(usagelog.FieldUsageEstimated)
+	return u
+}
+
+// SetInterruptedBillingWaived sets the "interrupted_billing_waived" field.
+func (u *UsageLogUpsert) SetInterruptedBillingWaived(v bool) *UsageLogUpsert {
+	u.Set(usagelog.FieldInterruptedBillingWaived, v)
+	return u
+}
+
+// UpdateInterruptedBillingWaived sets the "interrupted_billing_waived" field to the value that was provided on create.
+func (u *UsageLogUpsert) UpdateInterruptedBillingWaived() *UsageLogUpsert {
+	u.SetExcluded(usagelog.FieldInterruptedBillingWaived)
+	return u
+}
+
+// SetInterruptedWaivedCost sets the "interrupted_waived_cost" field.
+func (u *UsageLogUpsert) SetInterruptedWaivedCost(v float64) *UsageLogUpsert {
+	u.Set(usagelog.FieldInterruptedWaivedCost, v)
+	return u
+}
+
+// UpdateInterruptedWaivedCost sets the "interrupted_waived_cost" field to the value that was provided on create.
+func (u *UsageLogUpsert) UpdateInterruptedWaivedCost() *UsageLogUpsert {
+	u.SetExcluded(usagelog.FieldInterruptedWaivedCost)
+	return u
+}
+
+// AddInterruptedWaivedCost adds v to the "interrupted_waived_cost" field.
+func (u *UsageLogUpsert) AddInterruptedWaivedCost(v float64) *UsageLogUpsert {
+	u.Add(usagelog.FieldInterruptedWaivedCost, v)
 	return u
 }
 
@@ -3062,6 +3142,41 @@ func (u *UsageLogUpsertOne) SetUsageEstimated(v bool) *UsageLogUpsertOne {
 func (u *UsageLogUpsertOne) UpdateUsageEstimated() *UsageLogUpsertOne {
 	return u.Update(func(s *UsageLogUpsert) {
 		s.UpdateUsageEstimated()
+	})
+}
+
+// SetInterruptedBillingWaived sets the "interrupted_billing_waived" field.
+func (u *UsageLogUpsertOne) SetInterruptedBillingWaived(v bool) *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetInterruptedBillingWaived(v)
+	})
+}
+
+// UpdateInterruptedBillingWaived sets the "interrupted_billing_waived" field to the value that was provided on create.
+func (u *UsageLogUpsertOne) UpdateInterruptedBillingWaived() *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdateInterruptedBillingWaived()
+	})
+}
+
+// SetInterruptedWaivedCost sets the "interrupted_waived_cost" field.
+func (u *UsageLogUpsertOne) SetInterruptedWaivedCost(v float64) *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetInterruptedWaivedCost(v)
+	})
+}
+
+// AddInterruptedWaivedCost adds v to the "interrupted_waived_cost" field.
+func (u *UsageLogUpsertOne) AddInterruptedWaivedCost(v float64) *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.AddInterruptedWaivedCost(v)
+	})
+}
+
+// UpdateInterruptedWaivedCost sets the "interrupted_waived_cost" field to the value that was provided on create.
+func (u *UsageLogUpsertOne) UpdateInterruptedWaivedCost() *UsageLogUpsertOne {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdateInterruptedWaivedCost()
 	})
 }
 
@@ -4337,6 +4452,41 @@ func (u *UsageLogUpsertBulk) SetUsageEstimated(v bool) *UsageLogUpsertBulk {
 func (u *UsageLogUpsertBulk) UpdateUsageEstimated() *UsageLogUpsertBulk {
 	return u.Update(func(s *UsageLogUpsert) {
 		s.UpdateUsageEstimated()
+	})
+}
+
+// SetInterruptedBillingWaived sets the "interrupted_billing_waived" field.
+func (u *UsageLogUpsertBulk) SetInterruptedBillingWaived(v bool) *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetInterruptedBillingWaived(v)
+	})
+}
+
+// UpdateInterruptedBillingWaived sets the "interrupted_billing_waived" field to the value that was provided on create.
+func (u *UsageLogUpsertBulk) UpdateInterruptedBillingWaived() *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdateInterruptedBillingWaived()
+	})
+}
+
+// SetInterruptedWaivedCost sets the "interrupted_waived_cost" field.
+func (u *UsageLogUpsertBulk) SetInterruptedWaivedCost(v float64) *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.SetInterruptedWaivedCost(v)
+	})
+}
+
+// AddInterruptedWaivedCost adds v to the "interrupted_waived_cost" field.
+func (u *UsageLogUpsertBulk) AddInterruptedWaivedCost(v float64) *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.AddInterruptedWaivedCost(v)
+	})
+}
+
+// UpdateInterruptedWaivedCost sets the "interrupted_waived_cost" field to the value that was provided on create.
+func (u *UsageLogUpsertBulk) UpdateInterruptedWaivedCost() *UsageLogUpsertBulk {
+	return u.Update(func(s *UsageLogUpsert) {
+		s.UpdateInterruptedWaivedCost()
 	})
 }
 

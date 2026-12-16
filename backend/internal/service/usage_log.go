@@ -218,6 +218,10 @@ type UsageLog struct {
 	// UsageEstimated 表示 token 用量是本地估算值（上游交付了内容却没有返回用量）。
 	UsageEstimated bool
 
+	// InterruptedBillingWaived 表示本条因上游报错中断而免收；InterruptedWaivedCost 是免掉的金额。
+	InterruptedBillingWaived bool
+	InterruptedWaivedCost    float64
+
 	CreatedAt time.Time
 
 	User         *User

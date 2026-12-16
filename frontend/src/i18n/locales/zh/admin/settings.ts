@@ -524,6 +524,8 @@ export default {
       gatewayForwarding: {
         title: '请求转发行为',
         description: '控制请求转发到上游 OAuth 账号时的行为',
+        geminiInterruptedBillingWaiver: 'Gemini 上游中断免收费',
+        geminiInterruptedBillingWaiverHint: '上游写到一半报错、且没给用量的请求不扣客户费用',
         grokDefaultTextModel: '默认 Grok 文本模型',
         grokDefaultTextModelHint: '用于空模型值；仅在右侧开关开启时也用于其他客户端模型命名空间。允许填写自定义 Grok 模型 ID。',
         grokCrossClientMap: '映射其他客户端模型到 Grok',

@@ -714,6 +714,41 @@ func (_u *UsageLogUpdate) SetNillableUsageEstimated(v *bool) *UsageLogUpdate {
 	return _u
 }
 
+// SetInterruptedBillingWaived sets the "interrupted_billing_waived" field.
+func (_u *UsageLogUpdate) SetInterruptedBillingWaived(v bool) *UsageLogUpdate {
+	_u.mutation.SetInterruptedBillingWaived(v)
+	return _u
+}
+
+// SetNillableInterruptedBillingWaived sets the "interrupted_billing_waived" field if the given value is not nil.
+func (_u *UsageLogUpdate) SetNillableInterruptedBillingWaived(v *bool) *UsageLogUpdate {
+	if v != nil {
+		_u.SetInterruptedBillingWaived(*v)
+	}
+	return _u
+}
+
+// SetInterruptedWaivedCost sets the "interrupted_waived_cost" field.
+func (_u *UsageLogUpdate) SetInterruptedWaivedCost(v float64) *UsageLogUpdate {
+	_u.mutation.ResetInterruptedWaivedCost()
+	_u.mutation.SetInterruptedWaivedCost(v)
+	return _u
+}
+
+// SetNillableInterruptedWaivedCost sets the "interrupted_waived_cost" field if the given value is not nil.
+func (_u *UsageLogUpdate) SetNillableInterruptedWaivedCost(v *float64) *UsageLogUpdate {
+	if v != nil {
+		_u.SetInterruptedWaivedCost(*v)
+	}
+	return _u
+}
+
+// AddInterruptedWaivedCost adds value to the "interrupted_waived_cost" field.
+func (_u *UsageLogUpdate) AddInterruptedWaivedCost(v float64) *UsageLogUpdate {
+	_u.mutation.AddInterruptedWaivedCost(v)
+	return _u
+}
+
 // SetAccountRateMultiplier sets the "account_rate_multiplier" field.
 func (_u *UsageLogUpdate) SetAccountRateMultiplier(v float64) *UsageLogUpdate {
 	_u.mutation.ResetAccountRateMultiplier()
@@ -1423,6 +1458,15 @@ func (_u *UsageLogUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if value, ok := _u.mutation.UsageEstimated(); ok {
 		_spec.SetField(usagelog.FieldUsageEstimated, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.InterruptedBillingWaived(); ok {
+		_spec.SetField(usagelog.FieldInterruptedBillingWaived, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.InterruptedWaivedCost(); ok {
+		_spec.SetField(usagelog.FieldInterruptedWaivedCost, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedInterruptedWaivedCost(); ok {
+		_spec.AddField(usagelog.FieldInterruptedWaivedCost, field.TypeFloat64, value)
 	}
 	if value, ok := _u.mutation.AccountRateMultiplier(); ok {
 		_spec.SetField(usagelog.FieldAccountRateMultiplier, field.TypeFloat64, value)
@@ -2379,6 +2423,41 @@ func (_u *UsageLogUpdateOne) SetNillableUsageEstimated(v *bool) *UsageLogUpdateO
 	return _u
 }
 
+// SetInterruptedBillingWaived sets the "interrupted_billing_waived" field.
+func (_u *UsageLogUpdateOne) SetInterruptedBillingWaived(v bool) *UsageLogUpdateOne {
+	_u.mutation.SetInterruptedBillingWaived(v)
+	return _u
+}
+
+// SetNillableInterruptedBillingWaived sets the "interrupted_billing_waived" field if the given value is not nil.
+func (_u *UsageLogUpdateOne) SetNillableInterruptedBillingWaived(v *bool) *UsageLogUpdateOne {
+	if v != nil {
+		_u.SetInterruptedBillingWaived(*v)
+	}
+	return _u
+}
+
+// SetInterruptedWaivedCost sets the "interrupted_waived_cost" field.
+func (_u *UsageLogUpdateOne) SetInterruptedWaivedCost(v float64) *UsageLogUpdateOne {
+	_u.mutation.ResetInterruptedWaivedCost()
+	_u.mutation.SetInterruptedWaivedCost(v)
+	return _u
+}
+
+// SetNillableInterruptedWaivedCost sets the "interrupted_waived_cost" field if the given value is not nil.
+func (_u *UsageLogUpdateOne) SetNillableInterruptedWaivedCost(v *float64) *UsageLogUpdateOne {
+	if v != nil {
+		_u.SetInterruptedWaivedCost(*v)
+	}
+	return _u
+}
+
+// AddInterruptedWaivedCost adds value to the "interrupted_waived_cost" field.
+func (_u *UsageLogUpdateOne) AddInterruptedWaivedCost(v float64) *UsageLogUpdateOne {
+	_u.mutation.AddInterruptedWaivedCost(v)
+	return _u
+}
+
 // SetAccountRateMultiplier sets the "account_rate_multiplier" field.
 func (_u *UsageLogUpdateOne) SetAccountRateMultiplier(v float64) *UsageLogUpdateOne {
 	_u.mutation.ResetAccountRateMultiplier()
@@ -3118,6 +3197,15 @@ func (_u *UsageLogUpdateOne) sqlSave(ctx context.Context) (_node *UsageLog, err 
 	}
 	if value, ok := _u.mutation.UsageEstimated(); ok {
 		_spec.SetField(usagelog.FieldUsageEstimated, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.InterruptedBillingWaived(); ok {
+		_spec.SetField(usagelog.FieldInterruptedBillingWaived, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.InterruptedWaivedCost(); ok {
+		_spec.SetField(usagelog.FieldInterruptedWaivedCost, field.TypeFloat64, value)
+	}
+	if value, ok := _u.mutation.AddedInterruptedWaivedCost(); ok {
+		_spec.AddField(usagelog.FieldInterruptedWaivedCost, field.TypeFloat64, value)
 	}
 	if value, ok := _u.mutation.AccountRateMultiplier(); ok {
 		_spec.SetField(usagelog.FieldAccountRateMultiplier, field.TypeFloat64, value)

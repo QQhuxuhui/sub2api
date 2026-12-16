@@ -371,6 +371,9 @@ type UpdateSettingsRequest struct {
 	// 风控中心功能开关
 	RiskControlEnabled *bool `json:"risk_control_enabled"`
 
+	// Gemini 上游报错中断免收费开关
+	GeminiInterruptedBillingWaiverEnabled *bool `json:"gemini_interrupted_billing_waiver_enabled"`
+
 	// cyber 会话屏蔽开关 + TTL
 	CyberSessionBlockEnabled    *bool   `json:"cyber_session_block_enabled"`
 	CyberPolicyUserAllowlist    *string `json:"cyber_policy_user_allowlist"`
@@ -2126,6 +2129,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 			}
 			return previousSettings.CyberPolicyUserAllowlist
 		}(),
+		GeminiInterruptedBillingWaiverEnabled: func() bool {
+			if req.GeminiInterruptedBillingWaiverEnabled != nil {
+				return *req.GeminiInterruptedBillingWaiverEnabled
+			}
+			return previousSettings.GeminiInterruptedBillingWaiverEnabled
+		}(),
 		CyberSessionBlockEnabled: func() bool {
 			if req.CyberSessionBlockEnabled != nil {
 				return *req.CyberSessionBlockEnabled
@@ -2560,6 +2569,8 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 		PluginManagementEnabled: updatedSettings.PluginManagementEnabled,
 
 		AffiliateEnabled: updatedSettings.AffiliateEnabled,
+
+		GeminiInterruptedBillingWaiverEnabled: updatedSettings.GeminiInterruptedBillingWaiverEnabled,
 
 		RiskControlEnabled:          updatedSettings.RiskControlEnabled,
 		CyberSessionBlockEnabled:    updatedSettings.CyberSessionBlockEnabled,

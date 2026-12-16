@@ -230,6 +230,16 @@ func UsageEstimated(v bool) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldEQ(FieldUsageEstimated, v))
 }
 
+// InterruptedBillingWaived applies equality check predicate on the "interrupted_billing_waived" field. It's identical to InterruptedBillingWaivedEQ.
+func InterruptedBillingWaived(v bool) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldInterruptedBillingWaived, v))
+}
+
+// InterruptedWaivedCost applies equality check predicate on the "interrupted_waived_cost" field. It's identical to InterruptedWaivedCostEQ.
+func InterruptedWaivedCost(v float64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldInterruptedWaivedCost, v))
+}
+
 // AccountRateMultiplier applies equality check predicate on the "account_rate_multiplier" field. It's identical to AccountRateMultiplierEQ.
 func AccountRateMultiplier(v float64) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldEQ(FieldAccountRateMultiplier, v))
@@ -1803,6 +1813,56 @@ func UsageEstimatedEQ(v bool) predicate.UsageLog {
 // UsageEstimatedNEQ applies the NEQ predicate on the "usage_estimated" field.
 func UsageEstimatedNEQ(v bool) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldNEQ(FieldUsageEstimated, v))
+}
+
+// InterruptedBillingWaivedEQ applies the EQ predicate on the "interrupted_billing_waived" field.
+func InterruptedBillingWaivedEQ(v bool) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldInterruptedBillingWaived, v))
+}
+
+// InterruptedBillingWaivedNEQ applies the NEQ predicate on the "interrupted_billing_waived" field.
+func InterruptedBillingWaivedNEQ(v bool) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNEQ(FieldInterruptedBillingWaived, v))
+}
+
+// InterruptedWaivedCostEQ applies the EQ predicate on the "interrupted_waived_cost" field.
+func InterruptedWaivedCostEQ(v float64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldEQ(FieldInterruptedWaivedCost, v))
+}
+
+// InterruptedWaivedCostNEQ applies the NEQ predicate on the "interrupted_waived_cost" field.
+func InterruptedWaivedCostNEQ(v float64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNEQ(FieldInterruptedWaivedCost, v))
+}
+
+// InterruptedWaivedCostIn applies the In predicate on the "interrupted_waived_cost" field.
+func InterruptedWaivedCostIn(vs ...float64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldIn(FieldInterruptedWaivedCost, vs...))
+}
+
+// InterruptedWaivedCostNotIn applies the NotIn predicate on the "interrupted_waived_cost" field.
+func InterruptedWaivedCostNotIn(vs ...float64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNotIn(FieldInterruptedWaivedCost, vs...))
+}
+
+// InterruptedWaivedCostGT applies the GT predicate on the "interrupted_waived_cost" field.
+func InterruptedWaivedCostGT(v float64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldGT(FieldInterruptedWaivedCost, v))
+}
+
+// InterruptedWaivedCostGTE applies the GTE predicate on the "interrupted_waived_cost" field.
+func InterruptedWaivedCostGTE(v float64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldGTE(FieldInterruptedWaivedCost, v))
+}
+
+// InterruptedWaivedCostLT applies the LT predicate on the "interrupted_waived_cost" field.
+func InterruptedWaivedCostLT(v float64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldLT(FieldInterruptedWaivedCost, v))
+}
+
+// InterruptedWaivedCostLTE applies the LTE predicate on the "interrupted_waived_cost" field.
+func InterruptedWaivedCostLTE(v float64) predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldLTE(FieldInterruptedWaivedCost, v))
 }
 
 // AccountRateMultiplierEQ applies the EQ predicate on the "account_rate_multiplier" field.

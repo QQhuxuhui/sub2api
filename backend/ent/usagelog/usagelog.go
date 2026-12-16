@@ -84,6 +84,10 @@ const (
 	FieldEmptyResponseWaivedCost = "empty_response_waived_cost"
 	// FieldUsageEstimated holds the string denoting the usage_estimated field in the database.
 	FieldUsageEstimated = "usage_estimated"
+	// FieldInterruptedBillingWaived holds the string denoting the interrupted_billing_waived field in the database.
+	FieldInterruptedBillingWaived = "interrupted_billing_waived"
+	// FieldInterruptedWaivedCost holds the string denoting the interrupted_waived_cost field in the database.
+	FieldInterruptedWaivedCost = "interrupted_waived_cost"
 	// FieldAccountRateMultiplier holds the string denoting the account_rate_multiplier field in the database.
 	FieldAccountRateMultiplier = "account_rate_multiplier"
 	// FieldBillingType holds the string denoting the billing_type field in the database.
@@ -207,6 +211,8 @@ var Columns = []string{
 	FieldEmptyResponseBillingRuleID,
 	FieldEmptyResponseWaivedCost,
 	FieldUsageEstimated,
+	FieldInterruptedBillingWaived,
+	FieldInterruptedWaivedCost,
 	FieldAccountRateMultiplier,
 	FieldBillingType,
 	FieldStream,
@@ -292,6 +298,10 @@ var (
 	DefaultEmptyResponseWaivedCost float64
 	// DefaultUsageEstimated holds the default value on creation for the "usage_estimated" field.
 	DefaultUsageEstimated bool
+	// DefaultInterruptedBillingWaived holds the default value on creation for the "interrupted_billing_waived" field.
+	DefaultInterruptedBillingWaived bool
+	// DefaultInterruptedWaivedCost holds the default value on creation for the "interrupted_waived_cost" field.
+	DefaultInterruptedWaivedCost float64
 	// DefaultBillingType holds the default value on creation for the "billing_type" field.
 	DefaultBillingType int8
 	// DefaultStream holds the default value on creation for the "stream" field.
@@ -501,6 +511,16 @@ func ByEmptyResponseWaivedCost(opts ...sql.OrderTermOption) OrderOption {
 // ByUsageEstimated orders the results by the usage_estimated field.
 func ByUsageEstimated(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldUsageEstimated, opts...).ToFunc()
+}
+
+// ByInterruptedBillingWaived orders the results by the interrupted_billing_waived field.
+func ByInterruptedBillingWaived(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldInterruptedBillingWaived, opts...).ToFunc()
+}
+
+// ByInterruptedWaivedCost orders the results by the interrupted_waived_cost field.
+func ByInterruptedWaivedCost(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldInterruptedWaivedCost, opts...).ToFunc()
 }
 
 // ByAccountRateMultiplier orders the results by the account_rate_multiplier field.
