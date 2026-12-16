@@ -510,6 +510,10 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	}
 	auditReq := settingsAuditRequest(req)
 	omitted := omittedSettingKeys(sentFields)
+	if req.GeminiInterruptedBillingWaiverEnabled == nil {
+		// 未携带时不写该键，避免把并发请求刚保存的开关用旧快照覆盖。
+		omitted[service.SettingKeyGeminiInterruptedBillingWaiverEnabled] = struct{}{}
+	}
 
 	previousSettings, err := h.settingService.GetAllSettings(c.Request.Context())
 	if err != nil {
