@@ -1737,6 +1737,36 @@ describe("admin SettingsView payment visible method controls", () => {
     expect(payload.gemini_interrupted_billing_waiver_enabled).toBe(false);
   });
 
+  it("omits the interrupted Gemini billing waiver unless it was changed", async () => {
+    const key = "gemini_interrupted_billing_waiver_enabled";
+    getSettings.mockResolvedValueOnce({ ...baseSettingsResponse, [key]: false });
+    const wrapper = mountView();
+    await flushPromises();
+    await openGatewayTab(wrapper);
+    const save = async () => {
+      await wrapper.find("form").trigger("submit.prevent");
+      await flushPromises();
+      return updateSettings.mock.calls.at(-1)?.[0] as Record<string, unknown>;
+    };
+
+    // 另一位管理员已打开开关；本页只保存其他设置。
+    updateSettings.mockResolvedValueOnce({ ...baseSettingsResponse, [key]: true });
+    expect(await save()).not.toHaveProperty(key);
+
+    const toggle = wrapper.get(
+      '[data-testid="gemini-interrupted-billing-waiver-toggle"]',
+    );
+    expect((toggle.element as HTMLInputElement).checked).toBe(true);
+
+    // 以保存后返回的值为新基准，改动后才提交。
+    updateSettings.mockResolvedValueOnce({ ...baseSettingsResponse, [key]: false });
+    await toggle.setValue(false);
+    expect((await save())[key]).toBe(false);
+
+    updateSettings.mockResolvedValueOnce({ ...baseSettingsResponse, [key]: false });
+    expect(await save()).not.toHaveProperty(key);
+  });
+
   it("loads and saves the OpenAI Responses first-token metric mode", async () => {
     getSettings.mockResolvedValueOnce({
       ...baseSettingsResponse,

@@ -11636,6 +11636,9 @@ function snapshotExternalLinks(): void {
   );
 }
 
+// 上次从服务端拿到的「Gemini 上游中断免收费」开关值。
+let savedGeminiInterruptedBillingWaiver = false;
+
 async function loadSettings() {
   loading.value = true;
   loadFailed.value = false;
@@ -11649,6 +11652,8 @@ async function loadSettings() {
         (form as Record<string, unknown>)[key] = value;
       }
     }
+    savedGeminiInterruptedBillingWaiver =
+      form.gemini_interrupted_billing_waiver_enabled;
     // For this optional override, null explicitly selects per-account rates.
     if (settings.openai_oauth_scheduling_rate_multiplier === null) {
       form.openai_oauth_scheduling_rate_multiplier = null;
@@ -12307,8 +12312,6 @@ async function saveSettings() {
       risk_control_enabled: form.risk_control_enabled,
       cyber_policy_user_allowlist: form.cyber_policy_user_allowlist,
       cyber_session_block_enabled: form.cyber_session_block_enabled,
-      gemini_interrupted_billing_waiver_enabled:
-        form.gemini_interrupted_billing_waiver_enabled,
       cyber_session_block_ttl_seconds:
         Number(form.cyber_session_block_ttl_seconds) || 3600,
       payment_min_amount: Number(form.payment_min_amount) || 0,
@@ -12447,6 +12450,14 @@ async function saveSettings() {
       form.account_scheduling_thresholds,
     );
     appendAuthSourceDefaultsToUpdateRequest(payload, authSourceDefaults);
+    // 没改过就不提交，避免用本页旧值覆盖其他管理员刚保存的开关。
+    if (
+      form.gemini_interrupted_billing_waiver_enabled !==
+      savedGeminiInterruptedBillingWaiver
+    ) {
+      payload.gemini_interrupted_billing_waiver_enabled =
+        form.gemini_interrupted_billing_waiver_enabled;
+    }
 
     const updated = await settingsStepUp.run(() =>
       adminAPI.settings.updateSettings(payload),
@@ -12457,6 +12468,8 @@ async function saveSettings() {
         (form as Record<string, unknown>)[key] = value;
       }
     }
+    savedGeminiInterruptedBillingWaiver =
+      form.gemini_interrupted_billing_waiver_enabled;
     if (updated.openai_oauth_scheduling_rate_multiplier === null) {
       form.openai_oauth_scheduling_rate_multiplier = null;
     }
