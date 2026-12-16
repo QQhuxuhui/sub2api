@@ -38,10 +38,10 @@ func (t *geminiInterruptionTracker) observe(raw []byte, errResult, candidates gj
 }
 
 func (t *geminiInterruptionTracker) apply(errResult, candidates gjson.Result) {
-	if errResult.IsObject() {
-		// 错误与候选同载荷时按错误处理，不采信其中的结束原因。
+	// 错误与候选同载荷时按错误处理：候选照常登记并校验下标，但不采信其中的输出与结束原因。
+	hasError := errResult.IsObject()
+	if hasError {
 		t.errorTerminal = true
-		return
 	}
 	if !candidates.IsArray() {
 		return
@@ -53,7 +53,7 @@ func (t *geminiInterruptionTracker) apply(errResult, candidates gjson.Result) {
 		if !cand.IsObject() {
 			return true
 		}
-		if geminiCandidateHasOutput(cand) {
+		if !hasError && geminiCandidateHasOutput(cand) {
 			t.errorTerminal = false
 		}
 		if v := cand.Get("index"); v.Exists() {
@@ -69,6 +69,9 @@ func (t *geminiInterruptionTracker) apply(errResult, candidates gjson.Result) {
 		}
 		bit := uint64(1) << uint(index)
 		t.seen |= bit
+		if hasError {
+			return true
+		}
 		if reason := strings.TrimSpace(cand.Get("finishReason").String()); reason != "" && reason != geminiFinishReasonUnspecified {
 			t.finished |= bit
 		}
