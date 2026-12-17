@@ -77,8 +77,10 @@ func OpenAIRequestNeedsParallelTools(format OpenAIParallelToolRequestFormat, bod
 	}
 	count := countOpenAIParallelToolsUpTo(tools, 0)
 	if format == OpenAIParallelToolFormatResponses && count < 2 {
-		// input 缺省或为字符串时附加工具计 0。
-		if input := root.Get("input"); input.IsArray() {
+		// input 缺省或为字符串时附加工具计 0。先用 input.# 判断是否为数组：该路径遇到字符串
+		// 直接跳过、不解码，避免为含转义的长文本 input 分配与正文同量级的内存。
+		if root.Get("input.#").Exists() {
+			input := root.Get("input")
 			input.ForEach(func(_, item gjson.Result) bool {
 				if item.Get("type").String() == "additional_tools" {
 					if extra := item.Get("tools"); extra.IsArray() {

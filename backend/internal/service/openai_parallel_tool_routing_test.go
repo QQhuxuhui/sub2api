@@ -292,6 +292,8 @@ func openAIParallelToolDetectAllocBytes(t *testing.T, body []byte, want bool) ui
 func TestOpenAIRequestNeedsParallelToolsAllocations(t *testing.T) {
 	big := []byte(`{"model":"m","input":"` + strings.Repeat("x", 4<<20) + `"}`)
 	require.Less(t, openAIParallelToolDetectAllocBytes(t, big, false), uint64(256<<10), "a large tool-less body must not be copied")
+	escaped := []byte(`{"model":"m","input":"` + strings.Repeat(`line \"quoted\"\n`, 256<<10) + `","tools":[{"type":"function","name":"a"}]}`)
+	require.Less(t, openAIParallelToolDetectAllocBytes(t, escaped, false), uint64(256<<10), "a large escaped string input must not be decoded")
 
 	var tools strings.Builder
 	tools.WriteString(`{"input":"x","tools":[`)
