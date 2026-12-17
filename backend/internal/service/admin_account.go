@@ -459,6 +459,12 @@ func normalizeOpenAILongContextBillingUpdateExtra(account *Account, input *Updat
 			normalized[OpenAINoEncryptedArgsExtraKey] = current
 		}
 	}
+	// 「不支持并行工具调用」同理：旧客户端/脚本不带这个键时保留现值（gptniubi 二开）。
+	if _, provided := input.Extra[AccountExtraOpenAINoParallelToolCalls]; !provided {
+		if current, ok := account.Extra[AccountExtraOpenAINoParallelToolCalls].(bool); ok {
+			normalized[AccountExtraOpenAINoParallelToolCalls] = current
+		}
+	}
 	return normalized, nil
 }
 

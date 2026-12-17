@@ -1565,6 +1565,8 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		"openai_passthrough_model_filter",
 		// 生图尺寸档位在候选过滤阶段按本投影判定，裁掉后受限账号会接到不允许的档位。
 		service.AccountExtraOpenAIImageSizeTiers,
+		// 「不支持并行工具调用」软排除在候选过滤阶段按本投影判定，裁掉后开关不生效。
+		service.AccountExtraOpenAINoParallelToolCalls,
 		"codex_fingerprint_mode",
 		"codex_fingerprint_seed",
 		"codex_5h_used_percent",

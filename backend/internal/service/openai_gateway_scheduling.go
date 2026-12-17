@@ -467,6 +467,10 @@ func openAICompatibleAccountEligibilityFailureReasonBeforeProfit(ctx context.Con
 	if vetoed, reason := openAIImageSizeVetoReason(ctx, account); vetoed {
 		return reason
 	}
+	// gptniubi 二开：多工具请求软排除不支持并行工具调用的账号（openai_parallel_tool_routing.go）。
+	if vetoed, reason := openAIParallelToolVetoReason(ctx, account); vetoed {
+		return reason
+	}
 	return ""
 }
 

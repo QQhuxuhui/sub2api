@@ -78,6 +78,8 @@ func (s *OpenAIGatewayService) selectIntentRoutedAccount(
 				}
 				boundAccountID = bound
 				candidates = []int64{bound}
+				// gptniubi 二开：续链绑定账号不受并行工具否决（openai_parallel_tool_routing.go）。
+				ctx = withOpenAIParallelToolBoundAccount(ctx, bound)
 			}
 		}
 	}
