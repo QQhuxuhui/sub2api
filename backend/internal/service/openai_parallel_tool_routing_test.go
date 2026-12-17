@@ -3,6 +3,8 @@ package service
 import (
 	"context"
 	"errors"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -269,4 +271,45 @@ func TestNormalizeOpenAIUpdateExtraKeepsNoParallelToolCalls(t *testing.T) {
 	require.NoError(t, err)
 	_, exists := normalized[AccountExtraOpenAINoParallelToolCalls]
 	require.False(t, exists, "nothing is added to an account that never had the key")
+}
+
+// The detector runs on every non-Codex OpenAI request before the Responses body
+// spill, so it must not copy the body or expand long tool arrays: the bytes it
+// allocates stay far below the body size.
+func openAIParallelToolDetectAllocBytes(t *testing.T, body []byte, want bool) uint64 {
+	t.Helper()
+	require.Equal(t, want, OpenAIRequestNeedsParallelTools(OpenAIParallelToolFormatResponses, body))
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for i := 0; i < 5; i++ {
+		OpenAIRequestNeedsParallelTools(OpenAIParallelToolFormatResponses, body)
+	}
+	runtime.ReadMemStats(&after)
+	return (after.TotalAlloc - before.TotalAlloc) / 5
+}
+
+func TestOpenAIRequestNeedsParallelToolsAllocations(t *testing.T) {
+	big := []byte(`{"model":"m","input":"` + strings.Repeat("x", 4<<20) + `"}`)
+	require.Less(t, openAIParallelToolDetectAllocBytes(t, big, false), uint64(256<<10), "a large tool-less body must not be copied")
+
+	var tools strings.Builder
+	tools.WriteString(`{"input":"x","tools":[`)
+	for i := 0; i < 20000; i++ {
+		if i > 0 {
+			tools.WriteString(",")
+		}
+		tools.WriteString(`{"type":"function","name":"f","parameters":{"type":"object"}}`)
+	}
+	tools.WriteString(`]}`)
+	require.Less(t, openAIParallelToolDetectAllocBytes(t, []byte(tools.String()), true), uint64(256<<10), "counting stops at two tools")
+}
+
+func BenchmarkOpenAIRequestNeedsParallelToolsLargeBody(b *testing.B) {
+	big := []byte(`{"model":"m","input":"` + strings.Repeat("x", 4<<20) + `","tools":[{"type":"function","name":"a"},{"type":"function","name":"b"}]}`)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(big)))
+	for i := 0; i < b.N; i++ {
+		OpenAIRequestNeedsParallelTools(OpenAIParallelToolFormatResponses, big)
+	}
 }

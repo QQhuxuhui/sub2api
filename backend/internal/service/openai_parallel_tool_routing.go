@@ -49,20 +49,16 @@ const (
 )
 
 // OpenAIRequestNeedsParallelTools 报告请求是否声明了 ≥2 个工具且未显式关闭并行工具调用。
-// 非法 JSON 或 tools 不是数组时按不需要处理。
+// 非法 JSON 或 tools 不是数组时按不需要处理。只读解析不复制请求体（parseRawJSONView），
+// 工具计数到 2 即停；body 在调用期间不得被修改。
 func OpenAIRequestNeedsParallelTools(format OpenAIParallelToolRequestFormat, body []byte) bool {
 	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return false
 	}
-	root := gjson.ParseBytes(body)
+	root := parseRawJSONView(body)
 	if !root.IsObject() {
 		return false
 	}
-	tools := root.Get("tools")
-	if tools.Exists() && !tools.IsArray() {
-		return false
-	}
-	count := len(tools.Array())
 
 	switch format {
 	case OpenAIParallelToolFormatAnthropicMessages:
@@ -75,21 +71,37 @@ func OpenAIRequestNeedsParallelTools(format OpenAIParallelToolRequestFormat, bod
 		}
 	}
 
+	tools := root.Get("tools")
+	if tools.Exists() && !tools.IsArray() {
+		return false
+	}
+	count := countOpenAIParallelToolsUpTo(tools, 0)
 	if format == OpenAIParallelToolFormatResponses && count < 2 {
 		// input 缺省或为字符串时附加工具计 0。
 		if input := root.Get("input"); input.IsArray() {
 			input.ForEach(func(_, item gjson.Result) bool {
-				if item.Get("type").String() != "additional_tools" {
-					return true
-				}
-				if extra := item.Get("tools"); extra.IsArray() {
-					count += len(extra.Array())
+				if item.Get("type").String() == "additional_tools" {
+					if extra := item.Get("tools"); extra.IsArray() {
+						count = countOpenAIParallelToolsUpTo(extra, count)
+					}
 				}
 				return count < 2
 			})
 		}
 	}
 	return count >= 2
+}
+
+// countOpenAIParallelToolsUpTo 从 count 起累加数组元素数，到 2 即停。
+func countOpenAIParallelToolsUpTo(tools gjson.Result, count int) int {
+	if count >= 2 || !tools.IsArray() {
+		return count
+	}
+	tools.ForEach(func(_, _ gjson.Result) bool {
+		count++
+		return count < 2
+	})
+	return count
 }
 
 type openAIParallelToolRoutingCtxKey struct{}
