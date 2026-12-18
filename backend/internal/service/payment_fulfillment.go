@@ -343,6 +343,7 @@ func (s *PaymentService) toPaid(ctx context.Context, o *dbent.PaymentOrder, trad
 			}
 		}
 		finish()
+		s.notePaymentAfterExpiry(ctx, o, pk, tradeNo, txHash, paid)
 		return s.alreadyProcessed(ctx, o)
 	}
 	paidDetail := map[string]any{"tradeNo": tradeNo, "paidAmount": paid}

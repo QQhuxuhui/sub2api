@@ -1,6 +1,8 @@
 package service
 
 import (
+	"context"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -43,14 +45,22 @@ func expiredOrderGraceCutoff(o *dbent.PaymentOrder, pk string, txHash string, re
 
 func paymentSettlementProviderIsEpusdt(o *dbent.PaymentOrder, pk string) bool {
 	key := strings.TrimSpace(pk)
-	if key == "" && o != nil {
-		key = psStringValue(o.ProviderKey)
-		if snapshot := psOrderProviderSnapshot(o); snapshot != nil && snapshot.ProviderKey != "" {
-			key = snapshot.ProviderKey
-		}
-		key = strings.TrimSpace(key)
+	if key == "" {
+		key = paymentOrderProviderKey(o)
 	}
 	return strings.EqualFold(key, payment.TypeEpusdt)
+}
+
+// paymentOrderProviderKey 是订单记录的供应商：快照里的 ProviderKey 优先，其次订单列。
+func paymentOrderProviderKey(o *dbent.PaymentOrder) string {
+	if o == nil {
+		return ""
+	}
+	key := psStringValue(o.ProviderKey)
+	if snapshot := psOrderProviderSnapshot(o); snapshot != nil && snapshot.ProviderKey != "" {
+		key = snapshot.ProviderKey
+	}
+	return strings.TrimSpace(key)
 }
 
 // paidTransitionStatusPredicate 是 toPaid 转 PAID 时允许的源状态：
@@ -68,4 +78,42 @@ func paidTransitionStatusPredicate(o *dbent.PaymentOrder, pk string, txHash stri
 			paymentorder.UpdatedAtGTE(cutoff),
 		),
 	)
+}
+
+// notePaymentAfterExpiry 补回二开原有的「过期后到账」告警与审计：宽限只拦住了入账，
+// 钱已经到了，订单仍是 EXPIRED。合并 v0.2.30 前这条记录写在 alreadyProcessed 的
+// Expired 分支，上游删掉了该分支；没有它，已付款未入账的订单只剩一次 200 回执，
+// 运营无从发现、补单。只在重新读取后订单确实仍为 EXPIRED 时记录。
+func (s *PaymentService) notePaymentAfterExpiry(ctx context.Context, o *dbent.PaymentOrder, pk, tradeNo, txHash string, paid float64) {
+	if s == nil || s.entClient == nil || o == nil {
+		return
+	}
+	cur, err := s.entClient.PaymentOrder.Get(ctx, o.ID)
+	if err != nil || cur == nil || cur.Status != OrderStatusExpired {
+		return
+	}
+	provider := strings.TrimSpace(pk)
+	if provider == "" {
+		provider = paymentOrderProviderKey(cur)
+	}
+	slog.Warn("webhook payment success for expired order beyond grace period",
+		"orderID", cur.ID,
+		"status", cur.Status,
+		"updatedAt", cur.UpdatedAt,
+		"provider", provider,
+		"tradeNo", tradeNo,
+		"paidAmount", paid,
+	)
+	detail := map[string]any{
+		"status":     cur.Status,
+		"updatedAt":  cur.UpdatedAt,
+		"tradeNo":    tradeNo,
+		"paidAmount": paid,
+		"provider":   provider,
+		"reason":     "payment arrived after expiry grace period",
+	}
+	if txHash != "" && !isGatewayTradeClaimKey(txHash) {
+		detail["txHash"] = txHash
+	}
+	s.writeAuditLog(ctx, cur.ID, "PAYMENT_AFTER_EXPIRY", "system", detail)
 }

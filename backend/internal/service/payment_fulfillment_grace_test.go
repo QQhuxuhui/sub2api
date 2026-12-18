@@ -111,6 +111,16 @@ func TestPaymentGraceEpusdtHashlessCallbackPastGraceLeftForManualSettle(t *testi
 	require.NoError(t, err)
 	require.Zero(t, n, "the trade claim of an unaccepted hashless callback is rolled back")
 	require.Zero(t, countGraceAudits(t, f.client, f.order.ID, "ORDER_PAID"))
+	// 钱到了但没入账：每次回调都要留下「过期后到账」审计，供运营人工补单。
+	require.Equal(t, 2, countGraceAudits(t, f.client, f.order.ID, "PAYMENT_AFTER_EXPIRY"))
+	audit, err := f.client.PaymentAuditLog.Query().Where(
+		paymentauditlog.OrderIDEQ(strconv.FormatInt(f.order.ID, 10)),
+		paymentauditlog.ActionEQ("PAYMENT_AFTER_EXPIRY"),
+	).First(ctx)
+	require.NoError(t, err)
+	require.Contains(t, audit.Detail, f.order.PaymentTradeNo)
+	require.Contains(t, audit.Detail, `"provider":"epusdt"`)
+	require.Contains(t, audit.Detail, `"paidAmount":30`)
 
 	_, err = f.svc.AdminSettleOrderByTxHash(ctx, f.order.ID, ManualSettleRequest{TxHash: manualSettleTxHash})
 	require.NoError(t, err)
@@ -122,6 +132,7 @@ func TestPaymentGraceEpusdtHashlessCallbackPastGraceLeftForManualSettle(t *testi
 	require.NoError(t, f.svc.confirmPayment(ctx, f.order.ID, f.order.PaymentTradeNo, 30, payment.TypeEpusdt,
 		map[string]string{"block_transaction_id": manualSettleTxHash}))
 	require.Equal(t, 30.0, f.userRepo.getByIDUser.Balance, "credited exactly once")
+	require.Equal(t, 2, countGraceAudits(t, f.client, f.order.ID, "PAYMENT_AFTER_EXPIRY"), "no after-expiry audit once the order is settled")
 }
 
 // Inside the grace window the same hashless callback still recovers the order.
@@ -135,6 +146,7 @@ func TestPaymentGraceEpusdtHashlessCallbackWithinGraceCredits(t *testing.T) {
 	claim, err := f.client.PaymentTransactionClaim.Query().Only(ctx)
 	require.NoError(t, err)
 	require.Equal(t, "epusdt-trade:"+f.order.PaymentTradeNo, claim.TxHash)
+	require.Zero(t, countGraceAudits(t, f.client, f.order.ID, "PAYMENT_AFTER_EXPIRY"))
 }
 
 // 2. Epusdt callback carrying a real chain hash past grace: credited at once,
