@@ -1373,6 +1373,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		if earlyBodyRelease && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			// 非 compact 请求在上游接受后不再读改写体：换号重放用 handler 的入口原文。
 			releasePatchedBodyMemory = upstreamBodies.releaseWhenIdle(releasePatchedBodyMemory)
+			rejectedFieldRetryState.releaseInitialBody()
 			body, lineageEntryBody = nil, nil
 			requestView = openAIRequestView{}
 		}
