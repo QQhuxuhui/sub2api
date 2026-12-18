@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/stretchr/testify/require"
@@ -228,4 +229,53 @@ func TestOpenAIIntentRoute_HydrateFailureReleasesSlotOnce(t *testing.T) {
 	require.GreaterOrEqual(t, repo.calls[49001], 2, "precondition: the failure happened during hydration")
 	require.Equal(t, []int64{49001}, acquired)
 	require.Equal(t, []int64{49001}, released, "the slot must be released exactly once")
+}
+
+// movingGroupAccountRepo 让账号 49001 首次读取时属于组 99，之后读取时已被移到组 100，
+// 模拟意图路由确定目标组之后、hydrate 之前账号被管理员挪组。
+type movingGroupAccountRepo struct {
+	AccountRepository
+	reads int
+}
+
+func (r *movingGroupAccountRepo) GetByID(ctx context.Context, id int64) (*Account, error) {
+	acc, err := r.AccountRepository.GetByID(ctx, id)
+	if err != nil || acc == nil || id != 49001 {
+		return acc, err
+	}
+	r.reads++
+	moved := *acc
+	if r.reads > 1 {
+		moved.GroupIDs = []int64{100}
+		moved.AccountGroups = []AccountGroup{{AccountID: 49001, GroupID: 100}}
+	}
+	return &moved, nil
+}
+
+// 令牌目标组的续链不享受显式账号的跨组豁免：账号在两次读取之间离开目标组 99 时，
+// hydrate 仍按目标组校验，不能借"账号自己的组"放行。
+func TestOpenAIIntentRouteKey_ContinuationMovedOutOfTargetGroupIsRefused(t *testing.T) {
+	ctx := context.Background()
+	svc, groupID := newIntentRouteKeyOpenAIFixture(t)
+	isoCfg := simpleIsolationConfig(svc.cfg)
+	isoCfg.Gateway.OpenAIWS.Enabled = true
+	isoCfg.Gateway.OpenAIWS.OAuthEnabled = true
+	isoCfg.Gateway.OpenAIWS.APIKeyEnabled = true
+	svc.cfg = isoCfg
+	svc.rateLimitService = newOpenAIAdvancedSchedulerRateLimitService("true")
+	moving := &movingGroupAccountRepo{AccountRepository: svc.accountRepo}
+	svc.accountRepo = moving
+	svc.schedulerSnapshot = &SchedulerSnapshotService{accountRepo: moving, cfg: isoCfg}
+	require.NoError(t, svc.getOpenAIWSStateStore().BindResponseAccount(ctx, *groupID, "resp_key", 49001, time.Hour))
+
+	route := &IntentRouteDecision{GroupID: 10, ScopeGroupIDs: []int64{99}}
+	selection, _, _ := svc.SelectAccountWithScheduler(WithIntentRouteDecision(ctx, route), groupID, "resp_key", "", "gpt-5.1", nil, OpenAIUpstreamTransportAny, false)
+	require.Greater(t, moving.reads, 1, "precondition: the account was read again after the target group was settled")
+	if selection != nil && selection.Account != nil {
+		require.NotEqual(t, int64(49001), selection.Account.ID, "an account that left the API-key rule's group must not be served under it")
+		if selection.ReleaseFunc != nil {
+			selection.ReleaseFunc()
+		}
+	}
+	require.NotEqual(t, int64(49001), route.SelectedAccountID())
 }

@@ -144,7 +144,14 @@ func (s *OpenAIGatewayService) selectIntentRoutedAccount(
 			// Busy: try the next target rather than queueing on this one.
 			continue
 		}
-		result, err := s.newSelectionResult(ctx, intentRouteHydrationGroup(account, policyGroupID), account, true, acquired.ReleaseFunc, nil)
+		// Only accounts the rules name explicitly are exempt from the group check;
+		// a continuation reached through an API-key rule's group stays bound to
+		// that group, so an account moved out of it in the meantime is refused.
+		hydrationGroup := policyGroupID
+		if route.inScope(account.ID) {
+			hydrationGroup = intentRouteHydrationGroup(account, policyGroupID)
+		}
+		result, err := s.newSelectionResult(ctx, hydrationGroup, account, true, acquired.ReleaseFunc, nil)
 		if err != nil || result == nil {
 			acquired.ReleaseFunc()
 			continue
