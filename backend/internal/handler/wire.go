@@ -127,6 +127,7 @@ func ProvideGatewayHandler(
 	coordinator *securityaudit.Coordinator,
 	geminiCachedContentService *service.GeminiCachedContentService,
 	anthropicCacheFillService *service.AnthropicCacheFillService,
+	openAIHandler *OpenAIGatewayHandler,
 ) *GatewayHandler {
 	h := NewGatewayHandler(gatewayService, openAIGatewayService, geminiCompatService, antigravityGatewayService,
 		userService, concurrencyService, billingCacheService, usageService, apiKeyService, usageRecordWorkerPool,
@@ -134,6 +135,7 @@ func ProvideGatewayHandler(
 	h.securityAuditCoordinator = coordinator
 	h.geminiCachedContentService = geminiCachedContentService
 	h.anthropicCacheFillService = anthropicCacheFillService
+	h.openAIHandler = openAIHandler
 	return h
 }
 
@@ -238,29 +240,29 @@ func ProvideHandlers(
 	return &Handlers{
 		BodyBufferObservation: bodyBufferObservation,
 		RequestBodySpill:      requestBodySpill,
-		Auth:             authHandler,
-		User:             userHandler,
-		MCPOAuth:         mcpOAuthHandler,
-		APIKey:           apiKeyHandler,
-		Usage:            usageHandler,
-		Redeem:           redeemHandler,
-		Subscription:     subscriptionHandler,
-		Announcement:     announcementHandler,
-		ChannelMonitor:   channelMonitorUserHandler,
-		IQShowcase:       iqShowcaseUserHandler,
-		ChannelMonitorV2: channelMonitorV2Handler,
-		Admin:            adminHandlers,
-		Gateway:          gatewayHandler,
-		OpenAIGateway:    openaiGatewayHandler,
-		Setting:          settingHandler,
-		Totp:             totpHandler,
-		Passkey:          passkeyHandler,
-		Payment:          paymentHandler,
-		PaymentWebhook:   paymentWebhookHandler,
-		AvailableChannel: availableChannelHandler,
-		ModelPlaza:       modelPlazaHandler,
-		AsyncImage:       asyncImageHandler,
-		BatchImage:       batchImageHandler,
+		Auth:                  authHandler,
+		User:                  userHandler,
+		MCPOAuth:              mcpOAuthHandler,
+		APIKey:                apiKeyHandler,
+		Usage:                 usageHandler,
+		Redeem:                redeemHandler,
+		Subscription:          subscriptionHandler,
+		Announcement:          announcementHandler,
+		ChannelMonitor:        channelMonitorUserHandler,
+		IQShowcase:            iqShowcaseUserHandler,
+		ChannelMonitorV2:      channelMonitorV2Handler,
+		Admin:                 adminHandlers,
+		Gateway:               gatewayHandler,
+		OpenAIGateway:         openaiGatewayHandler,
+		Setting:               settingHandler,
+		Totp:                  totpHandler,
+		Passkey:               passkeyHandler,
+		Payment:               paymentHandler,
+		PaymentWebhook:        paymentWebhookHandler,
+		AvailableChannel:      availableChannelHandler,
+		ModelPlaza:            modelPlazaHandler,
+		AsyncImage:            asyncImageHandler,
+		BatchImage:            batchImageHandler,
 	}
 }
 

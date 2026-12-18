@@ -6,12 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
-	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,16 +34,12 @@ func seedSampleBodies() []string {
 	}
 }
 
-func TestDeriveOpenAIContentSessionSeed_CacheAndMemoMatchBaseline(t *testing.T) {
+func TestDeriveOpenAIContentSessionSeed_CacheMatchesBaseline(t *testing.T) {
 	for _, sample := range seedSampleBodies() {
 		body := []byte(sample)
 		want := referenceSeed(body)
 		for round := 0; round < 2; round++ { // 第二轮命中进程缓存
 			require.Equal(t, want, deriveOpenAIContentSessionSeed(body), "body prefix: %.80q", body)
-		}
-		memo := &openAISessionSeedMemo{}
-		for round := 0; round < 2; round++ { // 第二轮命中 memo
-			require.Equal(t, want, deriveOpenAIContentSessionSeedWith(body, memo.normalize), "body prefix: %.80q", body)
 		}
 	}
 }
@@ -58,8 +51,6 @@ func FuzzSessionSeedMatchesBaseline(f *testing.F) {
 	f.Fuzz(func(t *testing.T, body []byte) {
 		want := referenceSeed(body)
 		require.Equal(t, want, deriveOpenAIContentSessionSeed(body))
-		memo := &openAISessionSeedMemo{}
-		require.Equal(t, want, deriveOpenAIContentSessionSeedWith(body, memo.normalize))
 	})
 }
 
@@ -120,62 +111,4 @@ func TestCompatSeedLRU_ConcurrentUse(t *testing.T) {
 	for g := 0; g < 8; g++ {
 		<-done
 	}
-}
-
-func TestOpenAISessionSeedMemo_Budget(t *testing.T) {
-	small := `{"a":1}`
-	memo := &openAISessionSeedMemo{}
-	memo.normalize(small)
-	require.Empty(t, memo.entries, "放得进进程缓存的片段不进 memo")
-
-	spaced := "[" + strings.Repeat(" ", compatSeedCacheMaxEntryBytes) + "1]"
-	require.Equal(t, "[1]", memo.normalize(spaced))
-	require.Len(t, memo.entries, 1)
-	require.Equal(t, 3, memo.valueBytes, "预算只算 value，key 是请求体视图")
-
-	for i := 0; i < openAISessionSeedMemoMaxEntries+4; i++ {
-		memo.normalize(fmt.Sprintf(`["%d",%s1]`, i, strings.Repeat(" ", compatSeedCacheMaxEntryBytes)))
-	}
-	require.Len(t, memo.entries, openAISessionSeedMemoMaxEntries)
-}
-
-func TestOpenAISessionSeedMemo_ValueBudgetSkipsLargeValues(t *testing.T) {
-	memo := &openAISessionSeedMemo{valueBytes: openAISessionSeedMemoMaxValues - 1}
-	raw := `"` + strings.Repeat("x", compatSeedCacheMaxEntryBytes) + `"`
-	require.Equal(t, raw, memo.normalize(raw))
-	require.Empty(t, memo.entries)
-}
-
-func TestOpenAISessionSeedMemo_HitDoesNotRenormalizeOrAllocateKey(t *testing.T) {
-	raw := `"` + strings.Repeat("x", 1<<20) + `"`
-	memo := &openAISessionSeedMemo{}
-	want := memo.normalize(raw)
-	allocs := testing.AllocsPerRun(10, func() {
-		require.Equal(t, want, memo.normalize(raw))
-	})
-	require.Less(t, allocs, 3.0)
-}
-
-func TestOpenAISessionSeedMemo_Lifecycle(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-	body := []byte(fmt.Sprintf(`{"model":"m","input":"hi","tools":["%s"]}`, strings.Repeat("x", 100<<10)))
-	svc := &OpenAIGatewayService{}
-
-	require.Nil(t, takeOpenAISessionSeedMemo(c), "未开启时没有 memo")
-	withoutMemo := svc.GenerateSessionHash(c, body)
-
-	EnableOpenAISessionSeedMemo(c)
-	withMemo := svc.GenerateSessionHash(c, body)
-	require.Equal(t, withoutMemo, withMemo)
-	memo := takeOpenAISessionSeedMemo(c)
-	require.NotNil(t, memo)
-	require.Len(t, memo.entries, 1)
-
-	require.Nil(t, openAISessionSeedMemoFromContext(c), "取走后 context 不再持有")
-	require.Nil(t, takeOpenAISessionSeedMemo(c), "换号重入拿不到 memo")
-	require.Equal(t, withoutMemo, svc.GenerateSessionHash(c, body))
-	require.Len(t, memo.entries, 1, "取走后不再填充")
-	require.Equal(t, withoutMemo, svc.generateSessionHashWithMemo(c, body, memo))
 }

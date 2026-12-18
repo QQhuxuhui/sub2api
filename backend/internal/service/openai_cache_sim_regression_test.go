@@ -143,7 +143,7 @@ func TestOpenAICacheSim_TypedImageAndAudioStayRawAfterConversion(t *testing.T) {
 			rewrite := anthropicUsageResponseRewrite(c, account)
 			body := fmt.Sprintf(`{"id":"cc1","choices":[],"usage":{"prompt_tokens":10000,"prompt_tokens_details":{"cached_tokens":2000,"%s":1000},"completion_tokens":7}}`, field)
 			svc := newRewriteTestService()
-			cc, _, err := svc.readCCUpstreamJSONResponse(c, newRewriteTestUpstreamResponse("application/json", body), writeAnthropicError)
+			cc, _, err := svc.readCCUpstreamJSONResponse(c, newRewriteTestUpstreamResponse("application/json", body), nil, "", writeAnthropicError)
 			require.NoError(t, err)
 			cc.Usage = rewrite.applyChatUsage(cc.Usage)
 			response := apicompat.ChatCompletionsResponseToAnthropic(cc, "gpt-5.4")
@@ -261,13 +261,13 @@ func TestOpenAICacheSim_ChatTopLevelCreationBudget(t *testing.T) {
 				svc := newRewriteTestService()
 				cached := 0
 				if stream {
-					scan := svc.scanCCStream(c, newRewriteTestUpstreamResponse("text/event-stream", "data: "+body+"\n\ndata: [DONE]\n\n"), "test", "cc1", time.Now(), func(chunk *apicompat.ChatCompletionsChunk) {
+					scan := svc.scanCCStream(c, newRewriteTestUpstreamResponse("text/event-stream", "data: "+body+"\n\ndata: [DONE]\n\n"), nil, "", "test", "cc1", time.Now(), func(chunk *apicompat.ChatCompletionsChunk) {
 						cached = rw.applyChatUsage(chunk.Usage).PromptTokensDetails.CachedTokens
 					})
 					require.NoError(t, scan.Err)
 					require.Equal(t, 5000, scan.Usage.CacheCreationInputTokens)
 				} else {
-					cc, usage, err := svc.readCCUpstreamJSONResponse(c, newRewriteTestUpstreamResponse("application/json", body), writeAnthropicError)
+					cc, usage, err := svc.readCCUpstreamJSONResponse(c, newRewriteTestUpstreamResponse("application/json", body), nil, "", writeAnthropicError)
 					require.NoError(t, err)
 					require.Equal(t, 5000, usage.CacheCreationInputTokens)
 					cached = rw.applyChatUsage(cc.Usage).PromptTokensDetails.CachedTokens

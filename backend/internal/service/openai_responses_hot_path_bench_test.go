@@ -59,10 +59,8 @@ func hotPathBaseline(body []byte) {
 }
 
 func hotPathOptimized(c *gin.Context, svc *OpenAIGatewayService, body []byte) {
-	EnableOpenAISessionSeedMemo(c)
 	_ = svc.GenerateSessionHash(c, body)
-	memo := takeOpenAISessionSeedMemo(c)
-	_ = svc.generateSessionHashWithMemo(c, body, memo)
+	_ = svc.GenerateSessionHash(c, body)
 	for i := 0; i < 3; i++ {
 		_ = HasCompactionTriggerInInput(body)
 	}

@@ -300,20 +300,12 @@ func (s *PaymentService) toPaid(ctx context.Context, o *dbent.PaymentOrder, trad
 	}
 	previousStatus := o.Status
 	now := time.Now()
-	grace := now.Add(-paymentGraceMinutes * time.Minute)
-	if resolvingReview {
-		grace = time.Time{}
-	}
+	// 上游 #9258：已验签的成功回调说明钱已到账，过期订单不论过期多久都照常恢复
+	// 入账（与已取消订单一致）。二开只对 Epusdt 无链上哈希回调保留宽限，判定见
+	// payment_fulfillment_grace.go。入账仍走 HEAD 的结算事务 client（协议 240）。
 	paidUpdate := client.PaymentOrder.Update().Where(
 		paymentorder.IDEQ(o.ID),
-		paymentorder.Or(
-			paymentorder.StatusEQ(OrderStatusPending),
-			paymentorder.StatusEQ(OrderStatusCancelled),
-			paymentorder.And(
-				paymentorder.StatusEQ(OrderStatusExpired),
-				paymentorder.UpdatedAtGTE(grace),
-			),
-		),
+		paidTransitionStatusPredicate(o, pk, txHash, resolvingReview, now),
 	).SetStatus(OrderStatusPaid).SetPayAmount(paid).SetPaymentTradeNo(tradeNo).SetPaidAt(now).ClearFailedAt().ClearFailedReason()
 	if orderUSDTQuote(o) != nil {
 		paidUpdate.SetProviderSnapshot(snapshotWithGatewayAmount(o))
@@ -397,18 +389,6 @@ func (s *PaymentService) alreadyProcessed(ctx context.Context, o *dbent.PaymentO
 		return nil
 	case OrderStatusFailed, OrderStatusPaid, OrderStatusRecharging:
 		return s.executeFulfillment(ctx, o.ID)
-	case OrderStatusExpired:
-		slog.Warn("webhook payment success for expired order beyond grace period",
-			"orderID", o.ID,
-			"status", cur.Status,
-			"updatedAt", cur.UpdatedAt,
-		)
-		s.writeAuditLog(ctx, o.ID, "PAYMENT_AFTER_EXPIRY", "system", map[string]any{
-			"status":    cur.Status,
-			"updatedAt": cur.UpdatedAt,
-			"reason":    "payment arrived after expiry grace period",
-		})
-		return nil
 	default:
 		return nil
 	}

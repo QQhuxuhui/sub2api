@@ -160,7 +160,7 @@ func TestOpenAIWSHTTPBridge_RestoresTurnClientTools(t *testing.T) {
 	payload := []byte(`{"type":"response.create","model":"public","input":"hi","tools":` + echoTestClientTools + `}`)
 	ctx := withOpenAIClientResponsesToolsRaw(context.Background(), openAIWSClientFrameTools(payload))
 	var writes [][]byte
-	_, err := svc.proxyOpenAIWSHTTPBridgeTurn(ctx, c, account, "sk-test", payload, len(payload), "public", "", "", "", "", 1, func(b []byte) error { writes = append(writes, b); return nil })
+	_, err := svc.proxyOpenAIWSHTTPBridgeTurn(ctx, c, account, "sk-test", payload, len(payload), "public", "", "", "", "", 1, nil, func(b []byte) error { writes = append(writes, b); return nil })
 	require.NoError(t, err)
 	require.NotEmpty(t, writes)
 	last := writes[len(writes)-1]

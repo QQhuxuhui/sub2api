@@ -41,7 +41,8 @@ func codexBootstrapFilterSamples() []string {
 // 过滤后的入口必须与未过滤的 normalizeCodexCallOutputBootstrap 完全一致。
 func assertCodexBootstrapFilterMatches(t *testing.T, body []byte) {
 	t.Helper()
-	wantBody, wantChanged := normalizeCodexCallOutputBootstrap(body, isCodexAutomationCandidate, false)
+	// v0.2.30 (#9200)：automation bootstrap 也允许带历史（第三个参数改为 true）。
+	wantBody, wantChanged := normalizeCodexCallOutputBootstrap(body, isCodexAutomationCandidate, true)
 	gotBody, gotChanged := normalizeCodexAutomationBootstrap(body)
 	require.Equal(t, wantChanged, gotChanged, "automation: %q", body)
 	require.Equal(t, wantBody, gotBody, "automation: %q", body)

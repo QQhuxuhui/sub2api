@@ -4,6 +4,7 @@ import (
 	"context"
 	"unsafe"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -14,40 +15,74 @@ type inflightReservationEstimator interface {
 	EstimateInflightReservation(ctx context.Context, apiKey *service.APIKey, req service.InflightEstimateRequest) (float64, bool)
 }
 
-// requestMaxOutputTokens 从请求体中提取输出 token 上限（兼容 Anthropic / OpenAI Chat / Responses / Gemini）。
-//
-// 大请求体在热路径上不能按字段各扫一遍，这里只遍历一次顶层字段。
+// requestMaxOutputTokens 从请求体中提取输出 token 上限（兼容 Anthropic / OpenAI Chat / Responses / Gemini），
+// 单遍零拷贝遍历顶层键，保持 max_tokens → max_completion_tokens → max_output_tokens → generationConfig.maxOutputTokens → generation_config.max_output_tokens 优先级。
 func requestMaxOutputTokens(body []byte) int {
-	var maxTokens, maxCompletionTokens, maxOutputTokens, camelConfig, snakeConfig gjson.Result
 	if len(body) == 0 {
 		return 0
 	}
-	// 只读视图，不复制请求体；返回值只取数字，不会在调用后引用 body。
-	gjson.Parse(unsafe.String(unsafe.SliceData(body), len(body))).ForEach(func(key, value gjson.Result) bool {
+	const (
+		maxTokensBit uint8 = 1 << iota
+		maxCompletionTokensBit
+		maxOutputTokensBit
+		genConfigCamelBit
+		genConfigSnakeBit
+		allMaxTokenBits = maxTokensBit | maxCompletionTokensBit | maxOutputTokensBit | genConfigCamelBit | genConfigSnakeBit
+	)
+	var seen uint8
+	var vals [5]int
+	root := gjson.Parse(unsafe.String(unsafe.SliceData(body), len(body)))
+	if !root.IsObject() {
+		return 0
+	}
+	root.ForEach(func(key, value gjson.Result) bool {
 		switch key.Str {
 		case "max_tokens":
-			maxTokens = value
+			if seen&maxTokensBit == 0 {
+				seen |= maxTokensBit
+				if value.Type == gjson.Number && value.Int() > 0 {
+					vals[0] = int(value.Int())
+					return false
+				}
+			}
 		case "max_completion_tokens":
-			maxCompletionTokens = value
+			if seen&maxCompletionTokensBit == 0 {
+				seen |= maxCompletionTokensBit
+				if value.Type == gjson.Number && value.Int() > 0 {
+					vals[1] = int(value.Int())
+				}
+			}
 		case "max_output_tokens":
-			maxOutputTokens = value
+			if seen&maxOutputTokensBit == 0 {
+				seen |= maxOutputTokensBit
+				if value.Type == gjson.Number && value.Int() > 0 {
+					vals[2] = int(value.Int())
+				}
+			}
 		case "generationConfig":
-			camelConfig = value
+			if seen&genConfigCamelBit == 0 {
+				if v := value.Get("maxOutputTokens"); v.Exists() {
+					seen |= genConfigCamelBit
+					if v.Type == gjson.Number && v.Int() > 0 {
+						vals[3] = int(v.Int())
+					}
+				}
+			}
 		case "generation_config":
-			snakeConfig = value
+			if seen&genConfigSnakeBit == 0 {
+				if v := value.Get("max_output_tokens"); v.Exists() {
+					seen |= genConfigSnakeBit
+					if v.Type == gjson.Number && v.Int() > 0 {
+						vals[4] = int(v.Int())
+					}
+				}
+			}
 		}
-		return true
+		return seen != allMaxTokenBits
 	})
-	candidates := [...]gjson.Result{
-		maxTokens,
-		maxCompletionTokens,
-		maxOutputTokens,
-		camelConfig.Get("maxOutputTokens"),
-		snakeConfig.Get("max_output_tokens"),
-	}
-	for _, v := range candidates {
-		if v.Exists() && v.Type == gjson.Number && v.Int() > 0 {
-			return int(v.Int())
+	for _, v := range vals {
+		if v > 0 {
+			return v
 		}
 	}
 	return 0
@@ -60,6 +95,28 @@ func tokenInflightEstimate(model string, body []byte) service.InflightEstimateRe
 		BodyBytes: len(body),
 		MaxTokens: requestMaxOutputTokens(body),
 		Kind:      service.InflightEstimateToken,
+	}
+}
+
+// videoReadInflightEstimate 为服务端多轮 video_read 循环估算在途预留输入（最多 5 轮 + 16 MiB 抽帧预算）。
+// Codex OAuth 转换在每轮转发前都会剥离客户端传入的 max_output_tokens，因此忽略客户端输出上限，统一按配置的默认输出估算。
+func videoReadInflightEstimate(model string, body []byte) service.InflightEstimateRequest {
+	var serviceTier, reasoningEffort string
+	if len(body) > 0 {
+		serviceTier = gjson.GetBytes(body, "service_tier").String()
+		if effort := service.CanonicalRequestedReasoningEffort(body, model); effort != nil {
+			reasoningEffort = *effort
+		}
+	}
+	return service.InflightEstimateRequest{
+		Model:              model,
+		BodyBytes:          len(body),
+		MaxTokens:          0,
+		Kind:               service.InflightEstimateToken,
+		Turns:              openaivideo.MaxInferenceTurns,
+		ExtraTurnBodyBytes: openaivideo.DefaultMaxTurnFrameBytes,
+		ServiceTier:        serviceTier,
+		ReasoningEffort:    reasoningEffort,
 	}
 }
 

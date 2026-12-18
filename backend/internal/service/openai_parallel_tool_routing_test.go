@@ -248,7 +248,8 @@ func TestSelectAccountWithScheduler_ParallelToolPrefersHealthyProxyOverQuarantin
 				quarantineTTL:    10 * time.Minute,
 				maxEntries:       16,
 			})
-			svc.openaiProxyStreamCircuit.recordFailure(quarantinedProxy, time.Now())
+			// v0.2.30：熔断按 (账号, 代理) 划分，隔离的是 plain 在该代理上的组合。
+			svc.openaiProxyStreamCircuit.recordFailure(openAIProxyStreamCircuitKey{accountID: plain.ID, proxyID: quarantinedProxy}, time.Now())
 
 			require.Equal(t, flagged.ID, selectOpenAIParallelToolTestAccount(t, svc, marked, 94003, ""), "a flagged account on a healthy proxy beats the quarantine fail-open")
 		})

@@ -173,13 +173,14 @@ func TestBodyBufferHookPlacement(t *testing.T) {
 		adjacent [][2]string
 	}{
 		{"openai_gateway_handler.go", 2, 2, [][2]string{
-			{attempt, "return h.gatewayService.Forward(forwardCtx, c, account, takeBytes(&attemptBody))"},
-			{attempt, "return h.gatewayService.ForwardAsAnthropic("},
+			// v0.2.30 合并后：NoteAttempt 之后先以 park 后的 ctx 叠加池平台/video lease 再 Forward。
+			{attempt, "// forwardCtx 以 park 返回的 ctx（携带落盘尝试对象）为底"},
+			{attempt, "// 池请求的 attempt 局部 ctx 携带选中平台：forward 内渠道定价作用域与"},
 			{outcome, `reqLog.Debug("openai.request_completed",`},
 			{outcome, `reqLog.Debug("openai_messages.request_completed",`},
 		}},
 		{"openai_chat_completions.go", 1, 1, [][2]string{
-			{attempt, "return h.gatewayService.ForwardAsChatCompletions("},
+			{attempt, "// 池请求的 attempt 局部 ctx 携带选中平台：forward 内渠道定价作用域与"},
 			{outcome, `reqLog.Debug("openai_chat_completions.request_completed",`},
 		}},
 		{"openai_images.go", 1, 1, [][2]string{
@@ -190,11 +191,13 @@ func TestBodyBufferHookPlacement(t *testing.T) {
 			{attempt, "result, err := func() (*service.OpenAIForwardResult, error) {"},
 			{outcome, `reqLog.Debug("grok_media.request_completed",`},
 		}},
-		{"gateway_handler_responses.go", 2, 1, [][2]string{
+		// v0.2.30 合并：池委派分支（openAIGatewayService.Forward）也记一次尝试。
+		{"gateway_handler_responses.go", 3, 1, [][2]string{
 			{attempt, "result, err = h.antigravityGatewayService.ForwardAsResponses("},
+			{attempt, "openAIResult, delegateErr := h.openAIGatewayService.Forward(attemptCtx, c, account, forwardBody)"},
 			{attempt, "result, err = h.gatewayService.ForwardAsResponses("},
 		}},
-		{"gateway_handler_chat_completions.go", 3, 1, [][2]string{
+		{"gateway_handler_chat_completions.go", 4, 1, [][2]string{
 			{attempt, "result, err = h.geminiCompatService.ForwardAsChatCompletions("},
 			{attempt, "result, err = h.antigravityGatewayService.ForwardAsChatCompletions("},
 			{attempt, "result, err = h.gatewayService.ForwardAsChatCompletions("},

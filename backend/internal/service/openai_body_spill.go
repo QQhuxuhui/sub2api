@@ -527,8 +527,7 @@ func (s *OpenAIBodySpill) sessionHintLocked() []byte {
 // bodySpillArm 由 Forward 在原生 HTTP 分支每次构造完上游请求、发送之前调用。
 // sent 是将要发给上游的正文，lineage 与 view 是尝试内还可能读到的正文；三者都
 // 与原文不再共用内存时，这次尝试才可以释放原文。originalBody、canonicalBody、
-// memo 是 Forward 里发送之后不再使用、但仍指向原文的局部变量，在这里置空。
-func bodySpillArm(ctx context.Context, c *gin.Context, sent, lineage, view []byte, originalBody, canonicalBody *[]byte, memo **openAISessionSeedMemo) {
+func bodySpillArm(ctx context.Context, c *gin.Context, sent, lineage, view []byte, originalBody, canonicalBody *[]byte) {
 	attempt, _ := ctx.Value(bodySpillAttemptKey{}).(*bodySpillAttempt)
 	if attempt == nil {
 		return
@@ -563,9 +562,6 @@ func bodySpillArm(ctx context.Context, c *gin.Context, sent, lineage, view []byt
 	}
 	if canonicalBody != nil {
 		*canonicalBody = nil
-	}
-	if memo != nil {
-		*memo = nil
 	}
 	if c != nil {
 		// 尝试内重建上游请求时仍要从这个键取会话提示：换成只含提示字段的小 JSON。

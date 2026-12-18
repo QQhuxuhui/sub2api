@@ -52,7 +52,7 @@ func (s *GatewayService) selectIntentRoutedAccount(
 		return nil, nil
 	}
 
-	platform, hasForcePlatform, err := s.resolvePlatform(ctx, groupID, group, requestedModel)
+	_, platform, hasForcePlatform, err := s.resolvePlatform(ctx, groupID, group, requestedModel)
 	if err != nil {
 		return nil, nil
 	}
@@ -87,9 +87,9 @@ func (s *GatewayService) selectIntentRoutedAccount(
 			acquired.ReleaseFunc()
 			continue
 		}
-		result, err := s.newSelectionResult(ctx, account, true, acquired.ReleaseFunc, nil)
+		// newSelectionResult releases the slot itself when hydration fails.
+		result, err := s.newSelectionResult(ctx, intentRouteHydrationGroup(account, groupID), account, true, acquired.ReleaseFunc, nil)
 		if err != nil || result == nil {
-			acquired.ReleaseFunc()
 			continue
 		}
 		decision.markSelected(account.ID)
@@ -141,6 +141,7 @@ func (s *GatewayService) selectIntentRoutedGroupAccount(
 		}
 		return logUnavailable(reason)
 	}
+	result = detachIntentRouteNestedSelection(result)
 	decision.markSelectedViaGroup(result.Account.ID)
 	slog.Debug("intent_route.selected",
 		"group_id", derefGroupID(groupID), "intent", decision.Intent, "account_id", result.Account.ID,

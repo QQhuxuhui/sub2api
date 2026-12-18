@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -655,7 +656,9 @@ func TestPatchedBodyNotWrappedWithoutBudget(t *testing.T) {
 
 func TestPatchedBodyReplayRetiredWhenAttemptFails(t *testing.T) {
 	setOpenAIPatchedBodyEarlyReleaseForTest(t, true)
-	upstream := &bodyReleaseUpstream{err: io.ErrUnexpectedEOF}
+	// v0.2.30 (#9198) 会对首输出前的连接重置（如 io.ErrUnexpectedEOF）同号重放一次，
+	// 这里要的是"一次失败就结束"，改用不可重放的传输错误。
+	upstream := &bodyReleaseUpstream{err: errors.New("dial tcp: connection refused")}
 	run := startBodyReleaseForward(t, "/openai/v1/responses", upstream, 1<<20, true)
 	require.Error(t, run.finish(t))
 	require.True(t, isWrappedUpstreamBody(upstream.req.Body))

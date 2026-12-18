@@ -468,10 +468,15 @@ func TestBodySpillHookPlacement(t *testing.T) {
 	handler := read("openai_gateway_handler.go")
 	forward := indexOf(handler, "return h.gatewayService.Forward(forwardCtx, c, account, takeBytes(&attemptBody))", 0)
 	require.Positive(t, forward)
-	park := indexOf(handler, "forwardCtx := h.parkResponsesBodySpill(c, bodySpill, apiKey.ID, &body, &sessionHashBody, &forwardBody, &callIDShortener)", 0)
+	park := indexOf(handler, "parkCtx := h.parkResponsesBodySpill(c, bodySpill, apiKey.ID, &body, &sessionHashBody, &forwardBody, &callIDShortener)", 0)
 	require.Positive(t, park)
 	require.Less(t, park, forward)
-	require.Less(t, forward-park, 12, "Park sits right before the Forward call")
+	require.Less(t, forward-park, 30, "Park sits right before the Forward call")
+	// Forward 的 ctx 以 park 返回的 ctx 为底（池平台、video lease 叠加其上），不能被别的 ctx 覆盖。
+	base := indexOf(handler, "forwardCtx := parkCtx", park)
+	require.Positive(t, base)
+	require.Less(t, base, forward)
+	require.Equal(t, -1, indexOf(handler[base+1:forward], "forwardCtx := c.Request.Context()", 0))
 	require.Equal(t, "bodySpill.EndAttempt()", handler[forward+2], "EndAttempt follows the Forward call")
 
 	restore := "if !h.restoreResponsesBodySpill(c, bodySpill, streamStarted, &body, &sessionHashBody, &forwardBody) {"
@@ -494,9 +499,10 @@ func TestBodySpillHookPlacement(t *testing.T) {
 	require.Equal(t, 2, count, "both final ops records pass through the cleanup")
 
 	forwardFile := read("../service/openai_gateway_forward.go")
-	arm := indexOf(forwardFile, "bodySpillArm(ctx, c, body, lineageEntryBody, requestView.body, &originalBody, &canonicalImageIntentBody, &sessionSeedMemo)", 0)
-	require.Positive(t, arm)
-	require.Equal(t, "upstreamWait := bodyobs.BeginUpstreamWait(&upstreamReq)", forwardFile[arm+1])
+	arm := indexOf(forwardFile, "bodySpillArm(ctx, c, body, lineageEntryBody, requestView.body, &originalBody, &canonicalImageIntentBody)", 0)
+	require.Positive(t, arm, "the spill is armed right after the request is built, with no extra references kept")
+	wait := indexOf(forwardFile, "upstreamWait := bodyobs.BeginUpstreamWait(&upstreamReq)", arm)
+	require.Positive(t, wait, "the upstream wait starts after the spill is armed")
 }
 
 // 上一个账号的错误命中免监控规则时，本地读回故障的记录仍然要留下。

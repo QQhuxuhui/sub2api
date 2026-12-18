@@ -355,7 +355,7 @@ func (r *spillRequest) park() {
 
 // arm 模拟 Forward 在发送之前调用挂点；sent 是与原文无关的改写副本。
 func (r *spillRequest) arm() {
-	bodySpillArm(r.attempt, nil, []byte("patched copy"), nil, nil, nil, nil, nil)
+	bodySpillArm(r.attempt, nil, []byte("patched copy"), nil, nil, nil, nil)
 }
 
 func (r *spillRequest) inMemory() bool {
@@ -475,7 +475,7 @@ func TestBodySpillInertRequest(t *testing.T) {
 	require.Equal(t, "computed", s.UsageHash(func() string { return "computed" }))
 	_, has := s.CyberBlock()
 	require.False(t, has)
-	bodySpillArm(ctx, nil, []byte("x"), nil, nil, nil, nil, nil)
+	bodySpillArm(ctx, nil, []byte("x"), nil, nil, nil, nil)
 }
 
 // ---- 释放 ----
@@ -642,9 +642,9 @@ func TestBodySpillNotReleasedReasons(t *testing.T) {
 
 	t.Run("body still shares memory with the original", func(t *testing.T) {
 		for name, arm := range map[string]func(r *spillRequest){
-			"sent":    func(r *spillRequest) { bodySpillArm(r.attempt, nil, r.body[10:20], nil, nil, nil, nil, nil) },
-			"lineage": func(r *spillRequest) { bodySpillArm(r.attempt, nil, []byte("x"), r.body, nil, nil, nil, nil) },
-			"view":    func(r *spillRequest) { bodySpillArm(r.attempt, nil, []byte("x"), nil, r.body[:1], nil, nil, nil) },
+			"sent":    func(r *spillRequest) { bodySpillArm(r.attempt, nil, r.body[10:20], nil, nil, nil, nil) },
+			"lineage": func(r *spillRequest) { bodySpillArm(r.attempt, nil, []byte("x"), r.body, nil, nil, nil) },
+			"view":    func(r *spillRequest) { bodySpillArm(r.attempt, nil, []byte("x"), nil, r.body[:1], nil, nil) },
 		} {
 			fx := newSpillFixture(t)
 			r := fx.request(1000)
@@ -1200,7 +1200,7 @@ func TestBodySpillArmKeepsOpenCodeSessionHint(t *testing.T) {
 
 	r.park()
 	original, canonical := r.body, r.body
-	bodySpillArm(r.attempt, c, []byte("patched"), nil, nil, &original, &canonical, nil)
+	bodySpillArm(r.attempt, c, []byte("patched"), nil, nil, &original, &canonical)
 	require.Nil(t, original)
 	require.Nil(t, canonical)
 	kept := openCodeInboundBodies(c)

@@ -224,7 +224,13 @@ func assertCompactionFiltersMatchReference(t *testing.T, body []byte) {
 	wantBody, wantChanged, wantErr := referenceNormalizeCompactionTrigger(body)
 	gotBody, gotChanged, gotErr := NormalizeCompactionTriggerInputOrder(body)
 	require.Equal(t, wantChanged, gotChanged, "changed: %q", body)
-	require.Equal(t, wantBody, gotBody, "body: %q", body)
+	if wantChanged && wantErr == nil && gotErr == nil {
+		// v0.2.30 重排时复用原始条目字节（保留转义写法），与完整解码再编码在
+		// JSON 语义上等价，字节可以不同。
+		require.JSONEq(t, string(wantBody), string(gotBody), "body: %q", body)
+	} else {
+		require.Equal(t, wantBody, gotBody, "body: %q", body)
+	}
 	if wantErr == nil {
 		require.NoError(t, gotErr, "err: %q", body)
 	} else {
@@ -263,7 +269,7 @@ func FuzzEmptyBase64FilterMatchesBaseline(f *testing.F) {
 }
 
 // 基线放行、结构扫描为假的请求（普通带图请求）应该被字节过滤挡住，这是优化本身。
-func TestOpenAIRequestBodyMayHaveEmptyBase64Token_SkipsOrdinaryImages(t *testing.T) {
+func TestOpenAIRequestBodyMayContainEmptyBase64DataURI_SkipsOrdinaryImages(t *testing.T) {
 	body := []byte(`{"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AAAA"},{"type":"input_text","text":"中文"}]}]}`)
-	require.False(t, openAIRequestBodyMayHaveEmptyBase64Token(body))
+	require.False(t, openAIRequestBodyMayContainEmptyBase64DataURI(body))
 }

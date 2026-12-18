@@ -144,7 +144,7 @@ func (s *OpenAIGatewayService) selectIntentRoutedAccount(
 			// Busy: try the next target rather than queueing on this one.
 			continue
 		}
-		result, err := s.newSelectionResult(ctx, account, true, acquired.ReleaseFunc, nil)
+		result, err := s.newSelectionResult(ctx, intentRouteHydrationGroup(account, policyGroupID), account, true, acquired.ReleaseFunc, nil)
 		if err != nil || result == nil {
 			acquired.ReleaseFunc()
 			continue

@@ -41,7 +41,7 @@ func TestErrorIdentityHTTPBridgeWireAndAudit(t *testing.T) {
 		c.Request = httptest.NewRequest("GET", "/v1/responses", nil)
 		payload := []byte(`{"type":"response.create","model":"` + model + `","input":"hi"}`)
 		var writes [][]byte
-		_, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, "sk-test", payload, len(payload), model, "", "", "", "", 1, func(b []byte) error { writes = append(writes, b); return nil })
+		_, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, "sk-test", payload, len(payload), model, "", "", "", "", 1, nil, func(b []byte) error { writes = append(writes, b); return nil })
 		require.NoError(t, err)
 		require.Len(t, writes, 1)
 		assertIdentityEvent(t, writes[0], model)
