@@ -216,6 +216,10 @@ func openAIClientVisibleModel(c *gin.Context, account *Account, fallback string)
 func newOpenAIResponseModelRewrite(c *gin.Context, account *Account, originalModel, upstreamModel string) openAIResponseModelRewrite {
 	r := newOpenAIResponseModelRewriteBase(c, account, originalModel, upstreamModel)
 	r.clientInstructions = openAIFilledInstructionsOriginal(c, account)
+	if r.clientInstructions == nil {
+		// gptniubi 二开：文件透传钉号请求还原上游回显的内部提示词（openai_file_passthrough.go）。
+		r.clientInstructions = openAIFilePassthroughInstructionsOriginal(c, account)
+	}
 	return r
 }
 

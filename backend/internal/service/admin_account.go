@@ -478,6 +478,12 @@ func normalizeOpenAILongContextBillingUpdateExtra(account *Account, input *Updat
 			normalized[AccountExtraOpenAINoParallelToolCalls] = current
 		}
 	}
+	// 「支持视频文件」同理（gptniubi 二开，openai_file_passthrough.go）。
+	if _, provided := input.Extra[AccountExtraOpenAIFilesPassthrough]; !provided {
+		if current, ok := account.Extra[AccountExtraOpenAIFilesPassthrough].(bool); ok {
+			normalized[AccountExtraOpenAIFilesPassthrough] = current
+		}
+	}
 	return normalized, nil
 }
 

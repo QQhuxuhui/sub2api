@@ -518,6 +518,7 @@ type OpenAIGatewayService struct {
 	openaiModelTransient           *openAIAccountModelTransientState
 	openaiVideoStore               *openaivideo.Store
 	openaiVideoOptInCache          openAIVideoGroupOptInCache
+	openaiFilePassthrough          openAIFilePassthroughState // gptniubi 二开：文件透传（openai_file_passthrough.go）
 	openaiProxyStreamCircuit       *openAIProxyStreamCircuit
 	openaiProxyStreamFailOpenLogAt atomic.Int64
 

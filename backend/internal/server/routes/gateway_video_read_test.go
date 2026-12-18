@@ -155,6 +155,22 @@ func (r *videoRouteAccountRepo) GetByID(_ context.Context, id int64) (*service.A
 	return nil, nil
 }
 
+// ListByGroup 供 gptniubi 文件透传的组开关查询（openai_file_passthrough.go）。
+func (r *videoRouteAccountRepo) ListByGroup(_ context.Context, groupID int64) ([]service.Account, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []service.Account
+	for _, acc := range r.cloneAccounts(r.accounts) {
+		for _, gid := range acc.GroupIDs {
+			if gid == groupID {
+				out = append(out, acc)
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
 func (r *videoRouteAccountRepo) GetByIDs(_ context.Context, ids []int64) ([]*service.Account, error) {
 	out := make([]*service.Account, 0, len(ids))
 	for _, id := range ids {

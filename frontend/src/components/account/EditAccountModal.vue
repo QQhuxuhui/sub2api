@@ -2354,6 +2354,35 @@
         <OpenAIImageSizeTiersField v-model="openAIImageSizeTiers" />
       </div>
 
+      <!-- OpenAI API Key: 支持视频文件（/v1/files 转发到此账号） -->
+      <div
+        v-if="account?.platform === 'openai' && account?.type === 'apikey'"
+        class="flex items-center justify-between gap-4 border-t border-gray-200 pt-4 dark:border-dark-600"
+      >
+        <div>
+          <label class="input-label mb-0">{{ t('admin.accounts.openai.filesPassthrough') }}</label>
+          <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+            {{ t('admin.accounts.openai.filesPassthroughDesc') }}
+          </p>
+        </div>
+        <button
+          type="button"
+          data-testid="edit-openai-files-passthrough-toggle"
+          @click="openaiFilesPassthrough = !openaiFilesPassthrough"
+          :class="[
+            'relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2',
+            openaiFilesPassthrough ? 'bg-primary-600' : 'bg-gray-200 dark:bg-dark-600'
+          ]"
+        >
+          <span
+            :class="[
+              'pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out',
+              openaiFilesPassthrough ? 'translate-x-5' : 'translate-x-0'
+            ]"
+          />
+        </button>
+      </div>
+
       <!-- OpenAI: 不支持并行工具调用（多工具请求软排除） -->
       <div
         v-if="account?.platform === 'openai'"
@@ -4577,6 +4606,7 @@ const openAIResponsesMode = ref<OpenAIResponsesMode>('auto')
 const openAIImagesUrlToB64JsonEnabled = ref(false)
 const openAIImageSizeTiers = ref<OpenAIImageSizeTier[]>([...OPENAI_IMAGE_SIZE_TIERS])
 const openaiNoParallelToolCalls = ref(false)
+const openaiFilesPassthrough = ref(false)
 const openAIEndpointCapabilities = ref<OpenAIEndpointCapability[]>(['chat_completions', 'embeddings'])
 const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
@@ -5128,6 +5158,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
 	openAIImagesUrlToB64JsonEnabled.value = extra?.images_url_to_b64_json === true
 	openAIImageSizeTiers.value = readOpenAIImageSizeTiers(extra)
 	openaiNoParallelToolCalls.value = extra?.openai_no_parallel_tool_calls === true
+	openaiFilesPassthrough.value = extra?.openai_files_passthrough === true
 	autoPause5hThreshold.value = typeof extra?.auto_pause_5h_threshold === 'number' ? extra.auto_pause_5h_threshold * 100 : null
 	autoPause7dThreshold.value = typeof extra?.auto_pause_7d_threshold === 'number' ? extra.auto_pause_7d_threshold * 100 : null
 	autoPause5hDisabled.value = extra?.auto_pause_5h_disabled === true
@@ -6870,6 +6901,9 @@ const handleSubmit = async () => {
 		applyOpenAIImageSizeTiersToExtra(newExtra, openAIImageSizeTiers.value)
 		// 显式写 true/false：后端缺键时保留原值，关闭必须带 false。
 		newExtra.openai_no_parallel_tool_calls = openaiNoParallelToolCalls.value
+		if (props.account?.type === 'apikey') {
+			newExtra.openai_files_passthrough = openaiFilesPassthrough.value
+		}
 		if (autoPause5hThreshold.value != null && autoPause5hThreshold.value > 0) {
 			newExtra.auto_pause_5h_threshold = autoPause5hThreshold.value / 100
 		} else {

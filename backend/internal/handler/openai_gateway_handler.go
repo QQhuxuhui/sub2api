@@ -697,7 +697,21 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 	requestPlatform := openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
 
-	videoRead, videoRelease, videoHandled := h.prepareResponsesVideoRead(c, reqLog, apiKey, subject, body, reqModel, legacyCompact, nativeV2, requestPlatform)
+	// gptniubi 二开：引用本站透传文件号的请求钉到归属账号，不进 OAuth 桥接（openai_file_passthrough.go）。
+	filePin, filePinHandled, filePinFinish := h.prepareResponsesFilePassthrough(c, reqLog, apiKey, subject, body, previousResponseID, &forwardBody)
+	if filePinFinish != nil {
+		defer filePinFinish()
+	}
+	if filePinHandled {
+		return
+	}
+	var (
+		videoRead, videoHandled bool
+		videoRelease            func()
+	)
+	if !filePin {
+		videoRead, videoRelease, videoHandled = h.prepareResponsesVideoRead(c, reqLog, apiKey, subject, body, reqModel, legacyCompact, nativeV2, requestPlatform)
+	}
 	if videoRelease != nil {
 		defer videoRelease()
 	}
@@ -747,7 +761,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// 余额模式在途预留：防止并发请求在预检时看到同一份余额而集体透支。
 	var inflightEstimate service.InflightEstimateRequest
 	if h.billingCacheService != nil && h.billingCacheService.InflightReservationEnabled() {
-		if videoRead {
+		if videoRead || filePin {
 			inflightEstimate = videoReadInflightEstimate(reqModel, body)
 		} else {
 			inflightEstimate = tokenInflightEstimate(reqModel, body)
@@ -776,6 +790,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	requireCompact := legacyCompact
 
 	maxAccountSwitches := h.maxAccountSwitches
+	if filePin {
+		maxAccountSwitches = 0 // gptniubi 二开：文件只在归属账号上，不换号
+	}
 	switchCount := 0
 	firstOutputTimeoutSwitchCount := 0
 	profitVetoCount := 0
@@ -871,6 +888,11 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				zap.Error(openAICompatibleSelectionErrorForLog(err, requestPlatform)),
 				zap.Int("excluded_account_count", len(failedAccountIDs)),
 			)
+			if filePin {
+				status, errType, message := h.gatewayService.OpenAIFilePinUnavailableReply(selectionCtx, forwardModel, requiredCapability)
+				h.handleStreamingAwareError(c, status, errType, message, streamStarted)
+				return
+			}
 			if isIntentRouteUnavailable(err) {
 				status, errType, message := intentRouteUnavailableReply(err)
 				h.handleStreamingAwareError(c, status, errType, message, streamStarted)
@@ -1081,6 +1103,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		}
 		if slotResult == openAISlotAcquireBusy {
 			slotBusyErr = openAISlotBusyErrorFrom(c)
+			if filePin {
+				h.handleStreamingAwareErrorWithCode(c, slotBusyErr.status, slotBusyErr.errType, slotBusyErr.code, slotBusyErr.message, streamStarted, false)
+				return
+			}
 			failedAccountIDs[account.ID] = struct{}{}
 			if failoverTrack.recordSlotSwitch(account.ID) > failoverPolicy.MaxSlotSwitches() {
 				h.handleStreamingAwareErrorWithCode(c, slotBusyErr.status, slotBusyErr.errType, slotBusyErr.code, slotBusyErr.message, streamStarted, false)
@@ -1090,6 +1116,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			continue
 		}
 		if slotResult != openAISlotAcquireOK {
+			return
+		}
+		if filePin && !h.recheckResponsesFilePin(c, &account, selection, accountReleaseFunc, forwardModel, requiredCapability, streamStarted) {
 			return
 		}
 

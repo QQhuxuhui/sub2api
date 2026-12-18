@@ -1739,6 +1739,8 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		service.AccountExtraOpenAIImageSizeTiers,
 		// 「不支持并行工具调用」软排除在候选过滤阶段按本投影判定，裁掉后开关不生效。
 		service.AccountExtraOpenAINoParallelToolCalls,
+		// 「支持视频文件」文件透传在候选过滤阶段按本投影判定（gptniubi 二开）。
+		service.AccountExtraOpenAIFilesPassthrough,
 		// ollama_cloud 空 mapping 的出站白名单必须进投影：候选过滤的
 		// Account.IsModelSupported 以它为白名单（无清单即 deny-all）。
 		// 裁掉它，白名单账号会在选号阶段被整体误判为 model_not_supported，

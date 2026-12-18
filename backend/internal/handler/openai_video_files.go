@@ -41,6 +41,9 @@ func (h *OpenAIGatewayHandler) UploadVideoFile(c *gin.Context) {
 		h.errorResponse(c, http.StatusUnauthorized, "authentication_error", "Invalid API key")
 		return
 	}
+	if h.handleOpenAIFilePassthroughUpload(c, apiKey) { // gptniubi 二开：文件透传
+		return
+	}
 	if h == nil || h.gatewayService == nil || !h.gatewayService.IsCodexVideoReadBridgeEnabledForAPIKey(c.Request.Context(), apiKey) {
 		openaivideo.RejectUnread(c)
 		service.MarkOpsClientBusinessLimited(c, service.OpsClientBusinessLimitedReasonLocalFeatureGate)
@@ -62,6 +65,9 @@ func (h *OpenAIGatewayHandler) DeleteVideoFile(c *gin.Context) {
 	subject, hasSubject := middleware2.GetAuthSubjectFromContext(c)
 	if !hasAPIKey || !hasSubject {
 		h.errorResponse(c, http.StatusUnauthorized, "authentication_error", "Invalid API key")
+		return
+	}
+	if h.handleOpenAIFilePassthroughDelete(c, apiKey) { // gptniubi 二开：文件透传
 		return
 	}
 	if h == nil || h.gatewayService == nil {

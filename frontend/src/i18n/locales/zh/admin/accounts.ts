@@ -862,6 +862,8 @@ export default {
         imageSizeTiersDesc:
           '限制本账号承接的生图尺寸档位，档位与计费一致：最长边 ≤1024 为 1K，≤2048 为 2K，更大为 4K（2560x1440 属于 4K）。指定了尺寸的请求只会调度到允许该档位的账号；未传尺寸或 auto 的请求优先调度到不限档位的账号，没有时依次选允许 4K、2K、1K 的账号。全选即不限，对 Images 接口与 Responses 生图工具生效。',
         imageSizeTiersAtLeastOne: '至少保留一个档位',
+        filesPassthrough: '支持视频文件',
+        filesPassthroughDesc: '上传的视频文件转发到此账号',
         noParallelToolCalls: '不支持并行工具调用',
         noParallelToolCallsDesc: '多工具请求优先用其他账号，无可用时仍用此号；Codex 客户端不受影响',
         endpointCapabilities: '端点能力',

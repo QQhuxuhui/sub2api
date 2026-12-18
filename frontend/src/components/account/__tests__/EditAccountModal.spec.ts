@@ -398,6 +398,24 @@ describe('EditAccountModal', () => {
     wrapper.unmount()
   })
 
+  it('loads the files-passthrough switch and saves it explicitly', async () => {
+    const account = buildAccount()
+    account.extra = { openai_files_passthrough: true }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+
+    const toggle = wrapper.get('[data-testid="edit-openai-files-passthrough-toggle"]')
+    expect(toggle.classes()).toContain('bg-primary-600')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai_files_passthrough).toBe(true)
+
+    await toggle.trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[1]?.[1]?.extra?.openai_files_passthrough).toBe(false)
+    wrapper.unmount()
+  })
+
   it('loads the no-parallel-tool-calls switch and saves it explicitly', async () => {
     const account = buildAccount()
     account.extra = { openai_no_parallel_tool_calls: true }

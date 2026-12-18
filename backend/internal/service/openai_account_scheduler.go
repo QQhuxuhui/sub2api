@@ -1906,6 +1906,10 @@ func (s *defaultOpenAIAccountScheduler) isAccountRequestCompatibleReason(ctx con
 	if vetoed, reason := openAIParallelToolVetoReason(ctx, account); vetoed {
 		return false, reason
 	}
+	// gptniubi 二开：文件透传只允许打标记/钉号账号（openai_file_passthrough.go）。
+	if vetoed, reason := openAIFileAccountFilterVeto(ctx, account); vetoed {
+		return false, reason
+	}
 	// 分组利润控制：不合格账号在候选过滤与抢槽后终检阶段即被排除，
 	// 排序/评分/粘性/熔断只在合格账号之间工作；named reason 进入 filter stats。
 	if vetoed, reason := openAIProfitControlVetoReason(ctx, account); vetoed {
@@ -2262,12 +2266,15 @@ func (s *OpenAIGatewayService) selectAccountWithScheduler(
 	// 都选不上就返回 ErrIntentRouteUnavailable（按路由配置的状态码报给客户端），不回落本组。
 	// gptniubi 二开：三处选号各自对多工具请求做并行工具软排除两轮（openai_parallel_tool_routing.go），
 	// 顺序为健康代理 > 并行偏好 > 代理隔离解除。
-	if routed, routedDecision, ok, err := selectWithOpenAIParallelToolPassesRouted(ctx, groupID, requestedModel, func(passCtx context.Context) (*AccountSelectionResult, OpenAIAccountScheduleDecision, bool, error) {
-		return s.selectIntentRoutedAccount(withIntentRouteImageSizeTier(passCtx), groupID, previousResponseID, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, sessionHash, previousResponseCanMove, useUpstreamTokenCost)
-	}); err != nil {
-		return nil, routedDecision, err
-	} else if ok {
-		return routed, routedDecision, nil
+	// gptniubi 二开：文件透传（上传选号/钉号）跳过意图路由，只在文件过滤允许的账号里选（openai_file_passthrough.go）。
+	if !openAIFileAccountFilterActive(ctx) {
+		if routed, routedDecision, ok, err := selectWithOpenAIParallelToolPassesRouted(ctx, groupID, requestedModel, func(passCtx context.Context) (*AccountSelectionResult, OpenAIAccountScheduleDecision, bool, error) {
+			return s.selectIntentRoutedAccount(withIntentRouteImageSizeTier(passCtx), groupID, previousResponseID, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, sessionHash, previousResponseCanMove, useUpstreamTokenCost)
+		}); err != nil {
+			return nil, routedDecision, err
+		} else if ok {
+			return routed, routedDecision, nil
+		}
 	}
 	selection, decision, err := selectWithOpenAIParallelToolPasses(ctx, groupID, requestedModel, func(passCtx context.Context) (*AccountSelectionResult, OpenAIAccountScheduleDecision, error) {
 		return s.selectAccountWithSchedulerBySize(passCtx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)

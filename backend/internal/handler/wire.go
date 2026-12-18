@@ -156,8 +156,10 @@ func ProvideOpenAIGatewayHandler(
 	cacheSimUserStore service.OpenAICacheSimUserStore,
 	failoverPolicy *service.OpenAIFailoverPolicyService,
 	compositeResolver *service.CompositeRouteResolver,
+	filePassthroughStore service.OpenAIFilePassthroughStore,
 ) *OpenAIGatewayHandler {
 	gatewayService.SetPluginManager(pluginManager)
+	gatewayService.SetOpenAIFilePassthroughStore(filePassthroughStore)
 	gatewayService.SetOpenAICacheSimWindowStore(cacheSimStore)
 	service.SetOpenAICacheSimUserStore(cacheSimUserStore)
 	if p, ok := cacheSimUserStore.(interface {

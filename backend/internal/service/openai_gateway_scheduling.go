@@ -555,6 +555,10 @@ func openAICompatibleAccountEligibilityFailureReasonBeforeProfit(ctx context.Con
 	if vetoed, reason := openAIParallelToolVetoReason(ctx, account); vetoed {
 		return reason
 	}
+	// gptniubi 二开：文件透传只允许打标记/钉号账号（openai_file_passthrough.go）。
+	if vetoed, reason := openAIFileAccountFilterVeto(ctx, account); vetoed {
+		return reason
+	}
 	return ""
 }
 

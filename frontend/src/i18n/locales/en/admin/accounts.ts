@@ -740,6 +740,8 @@ export default {
         imageSizeTiersDesc:
           'Limits the image size tiers this account serves, using the billing tiers: longest edge ≤1024 is 1K, ≤2048 is 2K, larger is 4K (2560x1440 is 4K). Requests with an explicit size are only scheduled to accounts allowing that tier; requests without a size or with auto prefer accounts without a tier limit, then accounts allowing 4K, 2K and 1K in that order. Selecting all tiers means no limit. Applies to the Images API and the Responses image generation tool.',
         imageSizeTiersAtLeastOne: 'Keep at least one tier',
+        filesPassthrough: 'Video files',
+        filesPassthroughDesc: 'Forward uploaded video files to this account',
         noParallelToolCalls: 'No parallel tool calls',
         noParallelToolCallsDesc: 'Multi-tool requests prefer other accounts and fall back to this one; Codex clients are unaffected',
         endpointCapabilities: 'Endpoint capabilities',
