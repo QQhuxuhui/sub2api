@@ -194,7 +194,7 @@ const blankForm = (): FormState => ({
   jevBalanceText: '',
 })
 function blankJev(): IntentJevConfig {
-  return { enabled: false, rule: '', threshold: 0.5, max_turns: 3, timeout_ms: 1000, model: 'jev-latest', scope: 'all', user_ids: [], api_keys: [], sample_percent: 100, health_enabled: false, health_threshold: 0.7, health_rule: '', timely_enabled: false, timely_threshold: 0.9, timely_rule: '', confirm_keywords: [], confirm_threshold: 0.5, low_balance_usd: 1, balance_usd: 0 }
+  return { enabled: false, rule: '', threshold: 0.5, max_turns: 3, timeout_ms: 1000, model: 'jev-latest', scope: 'all', user_ids: [], api_keys: [], sample_percent: 100, health_enabled: false, health_threshold: 0.7, health_rule: '', timely_enabled: false, timely_threshold: 0.9, timely_rule: '', anim_enabled: false, anim_threshold: 0.8, anim_rule: '', confirm_keywords: [], confirm_threshold: 0.5, low_balance_usd: 1, balance_usd: 0 }
 }
 const form = reactive<FormState>(blankForm())
 // The blank form counts as saved until a group is loaded into it.
@@ -252,6 +252,7 @@ function toInput(): IntentRouterInput {
       sample_percent: Number(form.jev.sample_percent) || 0,
       health_threshold: Number(form.jev.health_threshold) || 0,
       timely_threshold: Number(form.jev.timely_threshold) || 0,
+      anim_threshold: Number(form.jev.anim_threshold) || 0,
       confirm_keywords: [...(form.jev.confirm_keywords ?? [])],
       confirm_threshold: Number(form.jev.confirm_threshold) || 0,
       low_balance_usd: Number(form.jev.low_balance_usd) || 0,

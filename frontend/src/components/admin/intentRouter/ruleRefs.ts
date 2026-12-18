@@ -14,7 +14,7 @@ import type { FormState } from './ruleUtils'
 //   is empty mid-edit;
 // - the bound rule is removed: unbind and leave the reference as it is.
 
-export const ruleRefRoles = ['rule', 'health_rule', 'timely_rule'] as const
+export const ruleRefRoles = ['rule', 'health_rule', 'timely_rule', 'anim_rule'] as const
 export type RuleRefRole = (typeof ruleRefRoles)[number]
 
 export interface NamedRule {
@@ -76,7 +76,7 @@ export function useRuleRefsFollowRenames(form: FormState, formGeneration: Ref<nu
   resetRuleRefs(state, form.jev, names())
   watch(formGeneration, () => resetRuleRefs(state, form.jev, names()), { flush: 'sync' })
   watch(
-    () => [names(), form.jev.rule, form.jev.health_rule, form.jev.timely_rule] as const,
+    () => [names(), form.jev.rule, form.jev.health_rule, form.jev.timely_rule, form.jev.anim_rule] as const,
     ([rules]) => syncRuleRefs(state, form.jev, rules),
     { flush: 'sync' },
   )

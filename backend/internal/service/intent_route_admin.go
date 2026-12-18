@@ -182,6 +182,10 @@ type IntentClassifyTestResult struct {
 	// is on; Timely reports the text was routed for it.
 	TimelyProbability *float64 `json:"timely_probability,omitempty"`
 	Timely            bool     `json:"timely,omitempty"`
+	// AnimProbability is Jev's animation answer, when that question is on;
+	// Anim reports the text was routed for it.
+	AnimProbability *float64 `json:"anim_probability,omitempty"`
+	Anim            bool     `json:"anim,omitempty"`
 	// JevLatencyMS is the Jev call's latency when the classifier decided
 	// after it (LatencyMS is then the classifier's).
 	JevLatencyMS int64 `json:"jev_latency_ms,omitempty"`
@@ -492,8 +496,10 @@ func (s *IntentRouterService) normalizeIntentRouterInput(ctx context.Context, in
 	jevRule := strings.ToLower(strings.TrimSpace(in.Jev.Rule))
 	healthRule := strings.ToLower(strings.TrimSpace(in.Jev.HealthRule))
 	timelyRule := strings.ToLower(strings.TrimSpace(in.Jev.TimelyRule))
+	animRule := strings.ToLower(strings.TrimSpace(in.Jev.AnimRule))
 	jevTarget := func(name string) bool {
-		return name == jevRule || (healthRule != "" && name == healthRule) || (timelyRule != "" && name == timelyRule)
+		return name == jevRule || (healthRule != "" && name == healthRule) || (timelyRule != "" && name == timelyRule) ||
+			(animRule != "" && name == animRule)
 	}
 
 	if len(in.Rules) > intentRouteMaxRules {
@@ -674,6 +680,9 @@ func normalizeIntentJev(jev *domain.IntentJevConfig, stored domain.IntentJevConf
 	}
 	if jev.Enabled && jev.TimelyEnabled && jev.TimelyRule == "" {
 		return bad("INTENT_JEV_TIMELY_RULE_REQUIRED", "choose the rule time-sensitive requests go to")
+	}
+	if err := normalizeIntentJevAnim(jev, rules); err != nil {
+		return err
 	}
 	if jev.MaxTurns < 1 || jev.MaxTurns > intentJevMaxTurnsLimit {
 		return bad("INTENT_JEV_INVALID_MAX_TURNS", fmt.Sprintf("jev max turns must be 1-%d", intentJevMaxTurnsLimit))
@@ -1053,7 +1062,7 @@ func (s *IntentRouterService) testClassify(ctx context.Context, groupID int64, t
 	if cfg.Jev.APIKey != "" && s.judge != nil {
 		started := s.now()
 		judgeCtx, cancel := context.WithTimeout(ctx, cfg.Jev.Timeout)
-		answer, err := s.judge.ProbeProbability(judgeCtx, cfg.Jev.APIKey, cfg.Jev.Model, text, intentJevQuestions{Health: cfg.Jev.HealthEnabled, Timely: cfg.Jev.TimelyEnabled})
+		answer, err := s.judge.ProbeProbability(judgeCtx, cfg.Jev.APIKey, cfg.Jev.Model, text, intentJevQuestions{Health: cfg.Jev.HealthEnabled, Timely: cfg.Jev.TimelyEnabled, Anim: cfg.Jev.AnimEnabled})
 		cancel()
 		latency := s.now().Sub(started).Milliseconds()
 		if err != nil {
@@ -1064,7 +1073,7 @@ func (s *IntentRouterService) testClassify(ctx context.Context, groupID int64, t
 			return nil, nil, infraerrors.BadRequest("INTENT_JEV_FAILED", "jev call failed: "+truncateRunes(err.Error(), 300)).WithMetadata(meta)
 		}
 		p := answer.P
-		jevResult = &IntentClassifyTestResult{MatchedBy: "jev", Answer: fmt.Sprintf("p=%.2f", p), Understood: true, LatencyMS: latency, ProbeProbability: &p, HealthProbability: answer.Health, TimelyProbability: answer.Timely, AccountIDs: []int64{}}
+		jevResult = &IntentClassifyTestResult{MatchedBy: "jev", Answer: fmt.Sprintf("p=%.2f", p), Understood: true, LatencyMS: latency, ProbeProbability: &p, HealthProbability: answer.Health, TimelyProbability: answer.Timely, AnimProbability: answer.Anim, AccountIDs: []int64{}}
 		if answer.Health != nil && *answer.Health >= cfg.Jev.HealthThreshold {
 			// A health check: its own rule, or ordinary scheduling.
 			jevResult.HealthCheck = true
@@ -1077,7 +1086,15 @@ func (s *IntentRouterService) testClassify(ctx context.Context, groupID int64, t
 			jevResult.Intent, jevResult.AccountIDs = rule.Name, rule.AccountIDs
 			return withManual(jevResult), cfg, nil
 		}
-		// Time sensitivity decides only what health checks and probes leave.
+		// Animation, then time sensitivity, decide only what health checks
+		// and probes leave.
+		if cfg.Jev.AnimEnabled && answer.Anim != nil && *answer.Anim >= cfg.Jev.AnimThreshold {
+			if rule, ok := cfg.rule(cfg.Jev.AnimRule); ok {
+				jevResult.Anim = true
+				jevResult.Intent, jevResult.AccountIDs = rule.Name, rule.AccountIDs
+				return withManual(jevResult), cfg, nil
+			}
+		}
 		if cfg.Jev.TimelyEnabled && answer.Timely != nil && *answer.Timely >= cfg.Jev.TimelyThreshold {
 			if rule, ok := cfg.rule(cfg.Jev.TimelyRule); ok {
 				jevResult.Timely = true
@@ -1093,7 +1110,7 @@ func (s *IntentRouterService) testClassify(ctx context.Context, groupID int64, t
 		}
 		if !cfg.classifierReady() {
 			for _, rule := range cfg.activeRules() {
-				if len(rule.Keywords) == 0 && rule.Name != cfg.Jev.Rule && rule.Name != cfg.Jev.TimelyRule && (!cfg.Jev.HealthEnabled || rule.Name != cfg.Jev.HealthRule) {
+				if len(rule.Keywords) == 0 && rule.Name != cfg.Jev.Rule && rule.Name != cfg.Jev.TimelyRule && rule.Name != cfg.Jev.AnimRule && (!cfg.Jev.HealthEnabled || rule.Name != cfg.Jev.HealthRule) {
 					return nil, nil, infraerrors.BadRequest("INTENT_CLASSIFIER_INCOMPLETE", "set the classifier model and API key first")
 				}
 			}
@@ -1114,6 +1131,7 @@ func (s *IntentRouterService) testClassify(ctx context.Context, groupID int64, t
 	if jevResult != nil {
 		// Keep what Jev said before the classifier decided.
 		result.ProbeProbability, result.HealthProbability, result.TimelyProbability = jevResult.ProbeProbability, jevResult.HealthProbability, jevResult.TimelyProbability
+		result.AnimProbability = jevResult.AnimProbability
 		result.JevLatencyMS = jevResult.LatencyMS
 	}
 	result.Intent, result.Understood = matchIntentLabel(answer, rules)

@@ -87,6 +87,8 @@ type intentJevAnswer struct {
 	P      float64
 	Health *float64
 	Timely *float64
+	// Anim is the animation probability, nil when not asked or not usable.
+	Anim   *float64
 	Tokens int64
 }
 
@@ -95,6 +97,10 @@ type intentJevAnswer struct {
 type intentJevQuestions struct {
 	Health bool
 	Timely bool
+	Anim   bool
+	// AnimOnly asks the animation question alone, without the probe question;
+	// the answer's P is then 0 and a missing animation answer is an error.
+	AnimOnly bool
 }
 
 // intentJevStatusError is a non-200 answer from Jev.
@@ -137,9 +143,16 @@ func newHTTPIntentProbeJudge() *httpIntentProbeJudge {
 }
 
 func (j *httpIntentProbeJudge) ProbeProbability(ctx context.Context, apiKey, model, text string, ask intentJevQuestions) (intentJevAnswer, error) {
+	if ask.AnimOnly {
+		ask = intentJevQuestions{Anim: true, AnimOnly: true}
+	}
 	askHealth := ask.Health
-	questions := map[string]any{
-		"is_probe": map[string]any{"type": "noul", "instructions": intentJevProbeQuestion},
+	questions := map[string]any{}
+	if !ask.AnimOnly {
+		questions["is_probe"] = map[string]any{"type": "noul", "instructions": intentJevProbeQuestion}
+	}
+	if ask.Anim {
+		questions[intentJevAnimAnswerKey] = map[string]any{"type": "noul", "instructions": intentJevAnimQuestion}
 	}
 	if askHealth {
 		questions["is_health"] = map[string]any{"type": "noul", "instructions": intentJevHealthQuestion}
@@ -189,6 +202,13 @@ func (j *httpIntentProbeJudge) ProbeProbability(ctx context.Context, apiKey, mod
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return intentJevAnswer{}, fmt.Errorf("jev answer is not json: %w", err)
 	}
+	if ask.AnimOnly {
+		anim := parseIntentJevAnim(raw)
+		if anim == nil {
+			return intentJevAnswer{}, fmt.Errorf("jev answer has no animation probability: %s", truncateRunes(string(raw), 200))
+		}
+		return intentJevAnswer{Anim: anim, Tokens: parsed.Usage.InputTokens}, nil
+	}
 	p := parsed.Answers.IsProbe.Noul
 	if p == nil || *p < 0 || *p > 1 {
 		return intentJevAnswer{}, fmt.Errorf("jev answer has no probability: %s", truncateRunes(string(raw), 200))
@@ -204,6 +224,9 @@ func (j *httpIntentProbeJudge) ProbeProbability(ctx context.Context, apiKey, mod
 	if ask.Timely {
 		answer.Timely = parseIntentJevTimely(raw)
 	}
+	if ask.Anim {
+		answer.Anim = parseIntentJevAnim(raw)
+	}
 	return answer, nil
 }
 
@@ -211,6 +234,12 @@ func (j *httpIntentProbeJudge) ProbeProbability(ctx context.Context, apiKey, mod
 // probe and health answers: a missing, mistyped or out-of-range value drops
 // only the time-sensitivity verdict and never fails the call.
 func parseIntentJevTimely(raw []byte) *float64 {
+	return parseIntentJevOptional(raw, "is_timely")
+}
+
+// parseIntentJevOptional reads answers.<key>.noul of an optional question:
+// a missing, null, mistyped or out-of-range value is nil.
+func parseIntentJevOptional(raw []byte, key string) *float64 {
 	var envelope struct {
 		Answers map[string]json.RawMessage `json:"answers"`
 	}
@@ -220,7 +249,7 @@ func parseIntentJevTimely(raw []byte) *float64 {
 	var answer struct {
 		Noul json.RawMessage `json:"noul"`
 	}
-	if json.Unmarshal(envelope.Answers["is_timely"], &answer) != nil {
+	if json.Unmarshal(envelope.Answers[key], &answer) != nil {
 		return nil
 	}
 	// json.Unmarshal reads null into a float64 as 0 without an error.
@@ -263,6 +292,12 @@ type intentJevConfig struct {
 	// lower-cased keywords.
 	ConfirmKeywords  map[string]struct{}
 	ConfirmThreshold float64
+
+	// Animation: asked only when AnimEnabled, routed to AnimRule
+	// (intent_route_jev_anim.go).
+	AnimEnabled   bool
+	AnimThreshold float64
+	AnimRule      string
 }
 
 func newIntentJevConfig(apiKey string, in domain.IntentJevConfig) intentJevConfig {
@@ -283,6 +318,9 @@ func newIntentJevConfig(apiKey string, in domain.IntentJevConfig) intentJevConfi
 		TimelyEnabled:   in.TimelyEnabled,
 		TimelyThreshold: in.TimelyThreshold,
 		TimelyRule:      strings.TrimSpace(in.TimelyRule),
+		AnimEnabled:     in.AnimEnabled,
+		AnimThreshold:   in.AnimThreshold,
+		AnimRule:        strings.TrimSpace(in.AnimRule),
 		AllUsers:        in.Scope != domain.IntentJevScopeListed,
 		UserIDs:         make(map[int64]struct{}, len(in.UserIDs)),
 		UserKeys:        make(map[int64]map[int64]struct{}),
@@ -326,6 +364,9 @@ func intentJevWithDefaults(jev domain.IntentJevConfig) domain.IntentJevConfig {
 	}
 	if jev.TimelyThreshold == 0 {
 		jev.TimelyThreshold = intentJevDefaultTimelyThres
+	}
+	if jev.AnimThreshold == 0 {
+		jev.AnimThreshold = intentJevDefaultAnimThres
 	}
 	if jev.LowBalanceUSD == nil {
 		low := intentJevDefaultLowBalance
@@ -536,8 +577,18 @@ type intentJevVerdict struct {
 // measure whether the channel is up, not how smart the model is.
 func (s *IntentRouterService) judgeProbe(ctx context.Context, cfg *intentRouterConfig, in IntentRouteInput, view intentRequestView, text string) intentJevVerdict {
 	rule, ok := cfg.jevRule()
-	if !ok || s.judge == nil || text == "" || !cfg.Jev.covers(in.UserID, in.APIKeyID) || len(view.turns()) > cfg.Jev.MaxTurns {
+	if !ok || s.judge == nil || text == "" || !cfg.Jev.covers(in.UserID, in.APIKeyID) {
 		return intentJevVerdict{}
+	}
+	// A conversation longer than the turn limit is only judged when it is
+	// the opening request and the animation question is on: then that
+	// question alone is asked (intent_route_jev_anim.go).
+	animOnly := false
+	if len(view.turns()) > cfg.Jev.MaxTurns {
+		if !cfg.animUsable() || !view.isFirstRequest() {
+			return intentJevVerdict{}
+		}
+		animOnly = true
 	}
 	if !s.jevAvailable(in.GroupID, cfg.Jev.Revision) {
 		return intentJevVerdict{}
@@ -548,7 +599,11 @@ func (s *IntentRouterService) judgeProbe(ctx context.Context, cfg *intentRouterC
 	}
 	started := s.now()
 	judgeCtx, cancel := context.WithTimeout(ctx, cfg.Jev.Timeout)
-	answer, err := s.judge.ProbeProbability(judgeCtx, cfg.Jev.APIKey, cfg.Jev.Model, text, intentJevQuestions{Health: cfg.Jev.HealthEnabled, Timely: cfg.Jev.TimelyEnabled})
+	ask := intentJevQuestions{Health: cfg.Jev.HealthEnabled, Timely: cfg.Jev.TimelyEnabled, Anim: cfg.Jev.AnimEnabled}
+	if animOnly {
+		ask = intentJevQuestions{Anim: true, AnimOnly: true}
+	}
+	answer, err := s.judge.ProbeProbability(judgeCtx, cfg.Jev.APIKey, cfg.Jev.Model, text, ask)
 	cancel()
 	latency := s.now().Sub(started).Milliseconds()
 	s.jevCount(in.GroupID, intentJevStatCalls, 1)
@@ -558,6 +613,10 @@ func (s *IntentRouterService) judgeProbe(ctx context.Context, cfg *intentRouterC
 	}
 	s.jevSuccess(in.GroupID)
 	s.jevSpend(in.GroupID, answer.Tokens)
+	if animOnly {
+		return s.judgeAnimOnly(cfg, in, answer, latency)
+	}
+	animHit := s.animHit(cfg, in.GroupID, answer.Anim)
 	answered := intentJevVerdict{Answered: true, P: answer.P, Health: answer.Health, Concl: intentJevConclLow}
 	switch {
 	case answer.Health != nil && *answer.Health >= cfg.Jev.HealthThreshold:
@@ -589,7 +648,13 @@ func (s *IntentRouterService) judgeProbe(ctx context.Context, cfg *intentRouterC
 		return withScores(verdict)
 	}
 	if answer.P < cfg.Jev.Threshold {
-		// Time sensitivity only decides what health checks and probes leave.
+		// Animation, then time sensitivity, decide only what health checks
+		// and probes leave.
+		if animHit {
+			if verdict, ok := s.animVerdict(cfg, in.GroupID, latency, *answer.Anim, answer.P); ok {
+				return withScores(verdict)
+			}
+		}
 		if timelyHit {
 			if timelyRule, ok := cfg.rule(cfg.Jev.TimelyRule); ok {
 				s.jevCount(in.GroupID, intentJevStatTimelyRouted, 1)
@@ -762,6 +827,10 @@ type IntentJevDayStats struct {
 	TimelyAnswered int64 `json:"timely_answered"`
 	TimelyHits     int64 `json:"timely_hits"`
 	TimelyRouted   int64 `json:"timely_routed"`
+
+	AnimAnswered int64 `json:"anim_answered"`
+	AnimHits     int64 `json:"anim_hits"`
+	AnimRouted   int64 `json:"anim_routed"`
 }
 
 type IntentJevBalance struct {
@@ -823,6 +892,7 @@ func (s *IntentRouterService) JevStatus(ctx context.Context, groupID int64) (*In
 				Probes: counts[intentJevStatProbes], Health: counts[intentJevStatHealth], Errors: counts[intentJevStatErrors],
 				Tokens: counts[intentJevStatTokens], CostUSD: intentJevCostUSD(counts[intentJevStatTokens]),
 				TimelyAnswered: counts[intentJevStatTimelyAnswered], TimelyHits: counts[intentJevStatTimelyHits], TimelyRouted: counts[intentJevStatTimelyRouted],
+				AnimAnswered: counts[intentJevStatAnimAnswered], AnimHits: counts[intentJevStatAnimHits], AnimRouted: counts[intentJevStatAnimRouted],
 			})
 		}
 	}

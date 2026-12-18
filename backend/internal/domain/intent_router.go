@@ -94,6 +94,15 @@ type IntentJevConfig struct {
 	TimelyThreshold float64 `json:"timely_threshold"`
 	TimelyRule      string  `json:"timely_rule"`
 
+	// AnimEnabled asks Jev, on the same call, whether the message asks for a
+	// standalone code-made animation or video showcase. Requests at or above
+	// AnimThreshold go to AnimRule; health checks and probes are decided
+	// first. A conversation's opening request is asked this question alone
+	// even when it is longer than MaxTurns.
+	AnimEnabled   bool    `json:"anim_enabled"`
+	AnimThreshold float64 `json:"anim_threshold"`
+	AnimRule      string  `json:"anim_rule"`
+
 	// ConfirmKeywords are rule keywords that only route when Jev rates the
 	// message at or above ConfirmThreshold: short words such as "svg" that
 	// also turn up in real work. With Jev failing or off they route as usual.

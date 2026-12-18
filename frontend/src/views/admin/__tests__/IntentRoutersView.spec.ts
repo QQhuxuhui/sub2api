@@ -407,7 +407,7 @@ describe('IntentRoutersView', () => {
     await wrapper.get('[data-test="intent-save"]').trigger('click')
     await flushPromises()
     const [, input] = api.save.mock.calls[0]
-    expect(input.jev).toEqual({ enabled: false, rule: '', threshold: 0.5, max_turns: 3, timeout_ms: 1000, model: 'jev-latest', scope: 'all', user_ids: [], api_keys: [], sample_percent: 100, health_enabled: false, health_threshold: 0.7, health_rule: '', timely_enabled: false, timely_threshold: 0.9, timely_rule: '', confirm_keywords: [], confirm_threshold: 0.5, low_balance_usd: 1, balance_usd: 0 })
+    expect(input.jev).toEqual({ enabled: false, rule: '', threshold: 0.5, max_turns: 3, timeout_ms: 1000, model: 'jev-latest', scope: 'all', user_ids: [], api_keys: [], sample_percent: 100, health_enabled: false, health_threshold: 0.7, health_rule: '', timely_enabled: false, timely_threshold: 0.9, timely_rule: '', anim_enabled: false, anim_threshold: 0.8, anim_rule: '', confirm_keywords: [], confirm_threshold: 0.5, low_balance_usd: 1, balance_usd: 0 })
     expect(input.jev_api_key).toBe('')
     expect(input).not.toHaveProperty('jev_set_balance_usd') // an empty balance field changes nothing
   })
@@ -641,6 +641,19 @@ describe('IntentRoutersView', () => {
     expect(api.save.mock.calls[0][1].jev).toMatchObject({ timely_enabled: true, timely_threshold: 0.85, timely_rule: 'coding', health_enabled: false, threshold: 0.5 })
   })
 
+  it('edits the Jev code-animation settings', async () => {
+    api.save.mockImplementation(async (_id: number, input: Record<string, unknown>) => ({ data: { ...savedRouter, ...input } }))
+    const wrapper = await mountView()
+    expect(wrapper.find('[data-test="intent-jev-anim-threshold"]').exists()).toBe(false)
+    await wrapper.get('[data-test="intent-jev-anim-enabled"]').setValue(true)
+    expect((wrapper.get('[data-test="intent-jev-anim-threshold"]').element as HTMLInputElement).value).toBe('0.8')
+    await wrapper.get('[data-test="intent-jev-anim-threshold"]').setValue('0.75')
+    await wrapper.get('[data-test="intent-jev-anim-rule"]').setValue('coding')
+    await wrapper.get('[data-test="intent-save"]').trigger('click')
+    await flushPromises()
+    expect(api.save.mock.calls[0][1].jev).toMatchObject({ anim_enabled: true, anim_threshold: 0.75, anim_rule: 'coding', timely_enabled: false, threshold: 0.5 })
+  })
+
   it('marks keywords that wait for Jev by clicking their chips', async () => {
     const router = { ...savedRouter, rules: [{ ...savedRouter.rules[0], keywords: ['鹈鹕', 'SVG', 'draw a'] }],
       jev: { enabled: true, rule: 'coding', confirm_keywords: ['svg'], confirm_threshold: 0.5 } }
@@ -683,7 +696,7 @@ describe('IntentRoutersView', () => {
   it('carries Jev rule references along when a rule is renamed, even through an emptied name', async () => {
     const router = { ...savedRouter, rules: [...savedRouter.rules, { name: 'health', description: '', account_ids: [21], enabled: true }],
       jev: { enabled: false, rule: 'coding', threshold: 0.5, max_turns: 3, timeout_ms: 1000, model: 'jev-latest', scope: 'all', user_ids: [], api_keys: [], sample_percent: 100,
-        health_enabled: true, health_threshold: 0.7, health_rule: 'health', timely_enabled: false, timely_threshold: 0.9, timely_rule: 'health', low_balance_usd: 1, balance_usd: 0 } }
+        health_enabled: true, health_threshold: 0.7, health_rule: 'health', timely_enabled: false, timely_threshold: 0.9, timely_rule: 'health', anim_enabled: false, anim_threshold: 0.8, anim_rule: 'health', low_balance_usd: 1, balance_usd: 0 } }
     api.list.mockResolvedValue({ data: [router] })
     api.save.mockImplementation(async (_id: number, input: Record<string, unknown>) => ({ data: { ...router, ...input } }))
     const wrapper = await mountView()
@@ -693,7 +706,7 @@ describe('IntentRoutersView', () => {
     await names[0].setValue('code')
     await wrapper.get('[data-test="intent-save"]').trigger('click')
     await flushPromises()
-    expect(api.save.mock.calls[0][1].jev).toMatchObject({ rule: 'code', health_rule: 'probe-check', timely_rule: 'probe-check' })
+    expect(api.save.mock.calls[0][1].jev).toMatchObject({ rule: 'code', health_rule: 'probe-check', timely_rule: 'probe-check', anim_rule: 'probe-check' })
   })
 
   it('keeps a Jev rule reference the admin cleared, when the rule is renamed afterwards', async () => {
@@ -730,14 +743,24 @@ describe('IntentRoutersView', () => {
     expect(wrapper.get('[data-test="intent-test-timely"]').text()).toBe('intentRouter.test.byJevTimelyHit:{"p":"0.93"}')
   })
 
+  it('shows the code-animation answer of a try-it result', async () => {
+    api.test.mockResolvedValue({ data: { matched_by: 'jev', answer: 'p=0.18', intent: 'coding', understood: true, account_ids: [21], latency_ms: 70, probe_probability: 0.18, anim_probability: 0.904, anim: true } })
+    const wrapper = await mountView()
+    await wrapper.get('[data-test="intent-test-text"]').setValue('制作一纸江南水墨宣纸风代码动画')
+    await wrapper.get('[data-test="intent-test-run"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-test="intent-test-anim"]').text()).toBe('intentRouter.test.byJevAnimHit:{"p":"0.90"}')
+  })
+
   it('keeps the Jev answers when the classifier decided', async () => {
-    api.test.mockResolvedValue({ data: { matched_by: 'classifier', answer: 'coding', intent: 'coding', understood: true, account_ids: [21], latency_ms: 300, probe_probability: 0.1, timely_probability: 0.2, jev_latency_ms: 60 } })
+    api.test.mockResolvedValue({ data: { matched_by: 'classifier', answer: 'coding', intent: 'coding', understood: true, account_ids: [21], latency_ms: 300, probe_probability: 0.1, timely_probability: 0.2, anim_probability: 0.3, jev_latency_ms: 60 } })
     const wrapper = await mountView()
     await wrapper.get('[data-test="intent-test-text"]').setValue('帮我重构这个函数')
     await wrapper.get('[data-test="intent-test-run"]').trigger('click')
     await flushPromises()
     const before = wrapper.get('[data-test="intent-test-jev-before"]').text()
     expect(before).toContain('intentRouter.test.byJevTimely:{"p":"0.20"}')
+    expect(before).toContain('intentRouter.test.byJevAnim:{"p":"0.30"}')
     expect(before).toContain('intentRouter.test.latency:{"ms":60}')
   })
 

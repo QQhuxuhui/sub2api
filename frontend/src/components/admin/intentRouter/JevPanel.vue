@@ -63,6 +63,7 @@
                 <th class="py-1 pr-4">{{ t('intentRouter.jev.status.probes') }}</th>
                 <th class="py-1 pr-4">{{ t('intentRouter.jev.status.health') }}</th>
                 <th class="py-1 pr-4" :title="t('intentRouter.jev.status.timelyTitle')">{{ t('intentRouter.jev.status.timely') }}</th>
+                <th class="py-1 pr-4" :title="t('intentRouter.jev.status.animTitle')">{{ t('intentRouter.jev.status.anim') }}</th>
                 <th class="py-1 pr-4">{{ t('intentRouter.jev.status.errors') }}</th>
                 <th class="py-1 pr-4">{{ t('intentRouter.jev.status.tokens') }}</th>
                 <th class="py-1">{{ t('intentRouter.jev.status.cost') }}</th>
@@ -76,6 +77,7 @@
                 <td class="py-1 pr-4">{{ day.probes }}</td>
                 <td class="py-1 pr-4">{{ day.health ?? 0 }}</td>
                 <td class="py-1 pr-4">{{ day.timely_routed ?? 0 }} / {{ day.timely_hits ?? 0 }} / {{ day.timely_answered ?? 0 }}</td>
+                <td class="py-1 pr-4" data-test="intent-jev-day-anim">{{ day.anim_routed ?? 0 }} / {{ day.anim_hits ?? 0 }} / {{ day.anim_answered ?? 0 }}</td>
                 <td class="py-1 pr-4">{{ day.errors }}</td>
                 <td class="py-1 pr-4">{{ day.tokens }}</td>
                 <td class="py-1">{{ formatUSD(day.cost_usd) }} / {{ formatCNY(day.cost_usd) }}</td>
@@ -156,6 +158,26 @@
             <label class="input-label">{{ t('intentRouter.jev.timely.rule') }}</label>
             <select v-model="form.jev.timely_rule" data-test="intent-jev-timely-rule" class="input">
               <option value="">{{ t('intentRouter.jev.timely.ruleNone') }}</option>
+              <option v-for="name in ruleNames" :key="name" :value="name">{{ name }}</option>
+            </select>
+          </div>
+        </div>
+      </div>
+      <div class="space-y-3 rounded-xl border border-gray-200 p-3 dark:border-dark-600" data-test="intent-jev-anim">
+        <label class="flex items-center gap-2.5">
+          <input v-model="form.jev.anim_enabled" data-test="intent-jev-anim-enabled" type="checkbox" class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500" />
+          <span class="text-sm font-medium text-gray-900 dark:text-white">{{ t('intentRouter.jev.anim.enabled') }}</span>
+          <InfoTip :text="t('intentRouter.jev.anim.enabledHint')" :label="t('intentRouter.jev.anim.enabled')" />
+        </label>
+        <div v-if="form.jev.anim_enabled" class="grid grid-cols-[7rem_minmax(0,1fr)] gap-3">
+          <div>
+            <label class="input-label flex items-center gap-1">{{ t('intentRouter.jev.anim.threshold') }} <InfoTip :text="t('intentRouter.jev.anim.thresholdHint')" :label="t('intentRouter.jev.anim.threshold')" /></label>
+            <input v-model.number="form.jev.anim_threshold" data-test="intent-jev-anim-threshold" type="number" min="0.01" max="1" step="0.05" class="input" />
+          </div>
+          <div>
+            <label class="input-label">{{ t('intentRouter.jev.anim.rule') }}</label>
+            <select v-model="form.jev.anim_rule" data-test="intent-jev-anim-rule" class="input">
+              <option value="">{{ t('intentRouter.jev.anim.ruleNone') }}</option>
               <option v-for="name in ruleNames" :key="name" :value="name">{{ name }}</option>
             </select>
           </div>

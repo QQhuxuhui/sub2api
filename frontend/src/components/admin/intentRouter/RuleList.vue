@@ -193,6 +193,7 @@ function roles(rule: RuleForm) {
   if (form.jev.rule === name) out.push(t('intentRouter.rules.roleProbe'))
   if (form.jev.health_enabled && form.jev.health_rule === name) out.push(t('intentRouter.rules.roleHealth'))
   if (form.jev.timely_enabled && form.jev.timely_rule === name) out.push(t('intentRouter.rules.roleTimely'))
+  if (form.jev.anim_enabled && form.jev.anim_rule === name) out.push(t('intentRouter.rules.roleAnim'))
   return out
 }
 function targetSummary(rule: RuleForm) {

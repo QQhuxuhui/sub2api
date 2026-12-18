@@ -26,6 +26,8 @@ type scriptedProbeJudge struct {
 	p           float64
 	health      *float64 // answered only when asked
 	timely      *float64 // answered only when asked
+	anim        *float64 // answered only when asked
+	asks        []intentJevQuestions
 	asked       []bool
 	askedTimely []bool
 	tokens      int64
@@ -44,7 +46,22 @@ func (j *scriptedProbeJudge) ProbeProbability(_ context.Context, apiKey, _ strin
 	j.keys = append(j.keys, apiKey)
 	j.asked = append(j.asked, askHealth)
 	j.askedTimely = append(j.askedTimely, ask.Timely)
+	j.asks = append(j.asks, ask)
+	if ask.AnimOnly {
+		if j.err != nil {
+			return intentJevAnswer{}, j.err
+		}
+		if j.anim == nil {
+			return intentJevAnswer{}, errors.New("no animation answer")
+		}
+		v := *j.anim
+		return intentJevAnswer{Anim: &v, Tokens: j.tokens}, nil
+	}
 	answer := intentJevAnswer{P: j.p, Tokens: j.tokens}
+	if ask.Anim && j.anim != nil {
+		v := *j.anim
+		answer.Anim = &v
+	}
 	if ask.Timely && j.timely != nil {
 		v := *j.timely
 		answer.Timely = &v

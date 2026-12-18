@@ -55,6 +55,12 @@ export interface IntentJevConfig {
   timely_threshold: number
   /** Rule time-sensitive requests go to; required while timely_enabled is on. */
   timely_rule: string
+  /** Also ask Jev whether the message asks for a standalone code-made animation/video showcase; a conversation's opening request is then judged even past max_turns. */
+  anim_enabled: boolean
+  /** Animation probability (0-1) at or above which a request is routed to anim_rule. */
+  anim_threshold: number
+  /** Rule animation requests go to; required while anim_enabled is on. */
+  anim_rule: string
   /** Rule keywords that only route when Jev rates the message at or above confirm_threshold. */
   confirm_keywords: string[]
   confirm_threshold: number
@@ -84,6 +90,12 @@ export interface IntentJevDayStats {
   timely_hits?: number
   /** Actually routed to the time-sensitivity rule. */
   timely_routed?: number
+  /** Calls that carried a usable animation answer. */
+  anim_answered?: number
+  /** At or above the animation threshold (also when a health check or probe took the request). */
+  anim_hits?: number
+  /** Actually routed to the animation rule. */
+  anim_routed?: number
 }
 
 export interface IntentJevStatus {
@@ -183,6 +195,9 @@ export interface IntentClassifyTestResult {
   /** Jev's time-sensitivity answer, when that question is on; timely: routed for it. */
   timely_probability?: number
   timely?: boolean
+  /** Jev's animation answer, when that question is on; anim: routed for it. */
+  anim_probability?: number
+  anim?: boolean
   /** Jev's latency when the classifier decided after it. */
   jev_latency_ms?: number
   /** Admin judgement of the text's template, when there is one. */

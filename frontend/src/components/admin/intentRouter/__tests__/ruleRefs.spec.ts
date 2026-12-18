@@ -3,7 +3,7 @@ import { newRuleRefState, resetRuleRefs, syncRuleRefs } from '../ruleRefs'
 import type { NamedRule } from '../ruleRefs'
 
 function setup(rules: NamedRule[], health_rule: string) {
-  const jev = { rule: '', health_rule, timely_rule: '' }
+  const jev = { rule: '', health_rule, timely_rule: '', anim_rule: '' }
   const state = newRuleRefState()
   resetRuleRefs(state, jev, rules)
   const step = (next: NamedRule[]) => {
@@ -66,10 +66,10 @@ describe('ruleRefs', () => {
   })
 
   it('tracks each role on its own', () => {
-    const jev = { rule: 'coding', health_rule: 'health', timely_rule: 'health' }
+    const jev = { rule: 'coding', health_rule: 'health', timely_rule: 'health', anim_rule: 'coding' }
     const state = newRuleRefState()
     resetRuleRefs(state, jev, [{ uid: 1, name: 'coding' }, { uid: 2, name: 'health' }])
     syncRuleRefs(state, jev, [{ uid: 1, name: 'code' }, { uid: 2, name: 'check' }])
-    expect(jev).toEqual({ rule: 'code', health_rule: 'check', timely_rule: 'check' })
+    expect(jev).toEqual({ rule: 'code', health_rule: 'check', timely_rule: 'check', anim_rule: 'code' })
   })
 })
