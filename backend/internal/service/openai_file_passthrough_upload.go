@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"sync/atomic"
 	"time"
 
@@ -192,11 +193,11 @@ func (s *OpenAIGatewayService) UploadOpenAIFilePassthrough(ctx context.Context, 
 			slog.Info("openai_file_passthrough.upload_timeout", logFields...)
 			return http.StatusRequestTimeout, openAIFilePassthroughErrorBody("invalid_request_error", "Upload timed out"), true
 		}
-		if errors.Is(err, errOpenAIFilePassthroughTooLarge) {
+		if isOpenAIFilePassthroughTooLarge(err) {
 			slog.Info("openai_file_passthrough.upload_too_large", logFields...)
 			return http.StatusRequestEntityTooLarge, openAIFilePassthroughErrorBody("invalid_request_error", "File too large"), true
 		}
-		slog.Warn("openai_file_passthrough.upload_failed", append(logFields, "error", err)...)
+		slog.Warn("openai_file_passthrough.upload_failed", append(logFields, "error", openAIFilePassthroughLogErr(err))...)
 		return http.StatusBadGateway, openAIFilePassthroughErrorBody("upstream_error", "File upload failed"), true
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -214,6 +215,9 @@ func (s *OpenAIGatewayService) UploadOpenAIFilePassthrough(ctx context.Context, 
 		slog.Warn("openai_file_passthrough.upload_incomplete", logFields...)
 		if id := gjson.GetBytes(respBody, "id"); id.Type == gjson.String && validOpenAIUpstreamFileID(id.Str) {
 			s.deleteOpenAIUpstreamFile(ctx, account, target, id.Str)
+		}
+		if isOpenAIFilePassthroughTooLarge(reader.firstErr()) {
+			return http.StatusRequestEntityTooLarge, openAIFilePassthroughErrorBody("invalid_request_error", "File too large"), true
 		}
 		return http.StatusBadGateway, openAIFilePassthroughErrorBody("upstream_error", "File upload failed"), true
 	}
@@ -279,7 +283,7 @@ func (s *OpenAIGatewayService) deleteOpenAIUpstreamFile(ctx context.Context, acc
 	req.Header.Set("Authorization", "Bearer "+target.apiKey)
 	resp, err := s.httpUpstream.Do(req, openAIFilePassthroughProxyURL(account), account.ID, account.Concurrency)
 	if err != nil {
-		slog.Warn("openai_file_passthrough.delete_failed", "account_id", account.ID, "error", err)
+		slog.Warn("openai_file_passthrough.delete_failed", "account_id", account.ID, "error", openAIFilePassthroughLogErr(err))
 		return 0
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
@@ -342,4 +346,25 @@ func (s *OpenAIGatewayService) DeleteOpenAIFilePassthrough(ctx context.Context, 
 	default:
 		return http.StatusBadGateway, openAIFilePassthroughErrorBody("upstream_error", "File deletion failed"), true
 	}
+}
+
+// isOpenAIFilePassthroughTooLarge 本层上限与网关 RequestBodyLimit（*http.MaxBytesError）都算 413。
+func isOpenAIFilePassthroughTooLarge(err error) bool {
+	if err == nil {
+		return false
+	}
+	var mbe *http.MaxBytesError
+	return errors.Is(err, errOpenAIFilePassthroughTooLarge) || errors.As(err, &mbe)
+}
+
+// openAIFilePassthroughLogErr 去掉 *url.Error 里的请求 URL（base_url 的 query 可能带凭据），只留操作与底层错误。
+func openAIFilePassthroughLogErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	var uerr *url.Error
+	if errors.As(err, &uerr) && uerr.Err != nil {
+		return uerr.Op + ": " + openAIFilePassthroughLogErr(uerr.Err)
+	}
+	return err.Error()
 }

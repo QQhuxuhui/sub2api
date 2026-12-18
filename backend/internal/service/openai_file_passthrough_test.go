@@ -1,11 +1,15 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -771,4 +775,53 @@ func TestUploadOpenAIFilePassthrough_EarlySuccessBeforeBodyCompletes(t *testing.
 	r := strings.NewReader(full)
 	status, _, _ = svc.UploadOpenAIFilePassthrough(context.Background(), apiKey, "", r, "multipart/form-data; boundary=b", int64(len(full)), "")
 	require.Equal(t, http.StatusBadGateway, status, "the stub did not read the body, so it is still incomplete")
+}
+
+func TestUploadOpenAIFilePassthrough_GatewayBodyLimitIs413(t *testing.T) {
+	for _, contentLength := range []int64{5000, -1} {
+		x := &fakeXiong{files: map[string]string{}}
+		srv := httptest.NewServer(x.handler(t))
+		svc, _, _ := newFilePassthroughTestService([]Account{newFilePassthroughTestAccount(1, 0, srv.URL, "k", true)})
+		svc.httpUpstream = redirectAwareUpstream{}
+		// 与 RequestBodyLimit 中间件相同：网关上限小于本层 33MiB。
+		body := http.MaxBytesReader(nil, io.NopCloser(strings.NewReader(strings.Repeat("x", 5000))), 1000)
+		status, _, handled := svc.UploadOpenAIFilePassthrough(context.Background(), filePassthroughTestAPIKey(), "", body, "multipart/form-data; boundary=b", contentLength, "")
+		require.True(t, handled)
+		require.Equal(t, http.StatusRequestEntityTooLarge, status, "content-length %d", contentLength)
+		srv.Close()
+	}
+}
+
+func TestOpenAIFilePassthroughNetworkErrorLogsDropURLQuery(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	defer slog.SetDefault(prev)
+
+	dead := httptest.NewServer(http.NotFoundHandler())
+	base := dead.URL + "/?sig=SECRETQ"
+	dead.Close()
+	ctx := context.Background()
+	apiKey := filePassthroughTestAPIKey()
+	acc := newFilePassthroughTestAccount(1, 0, base, "k", true)
+	svc, _, _ := newFilePassthroughTestService([]Account{acc})
+	svc.httpUpstream = redirectAwareUpstream{}
+
+	status, _, _ := uploadTestVideo(t, svc, apiKey)
+	require.Equal(t, http.StatusBadGateway, status)
+	fp, _ := svc.OpenAIFilePassthroughFingerprint(&acc)
+	id, _ := NewOpenAIFilePassthroughID()
+	require.NoError(t, svc.openAIFilePassthroughStore().Put(ctx, apiKey.ID, id, OpenAIFilePassthroughRecord{AccountID: 1, UpstreamFileID: "file-sub2-0123456789abcdef01234567", GroupID: filePassthroughTestGroup, UpstreamFP: fp}, time.Hour))
+	status, _, _ = svc.DeleteOpenAIFilePassthrough(ctx, apiKey, id)
+	require.Equal(t, http.StatusBadGateway, status)
+
+	logs := buf.String()
+	require.Contains(t, logs, "upload_failed")
+	require.Contains(t, logs, "delete_failed")
+	require.NotContains(t, logs, "SECRETQ")
+	require.NotContains(t, logs, "/v1/files", "no request URL")
+
+	raw := &url.Error{Op: "Post", URL: "https://u:p@h/v1/files?sig=SECRETQ", Err: errors.New("dial tcp: refused")}
+	require.Contains(t, raw.Error(), "SECRETQ")
+	require.Equal(t, "Post: dial tcp: refused", openAIFilePassthroughLogErr(fmt.Errorf("wrap: %w", raw)))
 }
