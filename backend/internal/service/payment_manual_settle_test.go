@@ -747,16 +747,30 @@ func TestPaymentMigratedLegacyClaimPreventsCallbackReuse(t *testing.T) {
 	require.Zero(t, f.userRepo.getByIDUser.Balance)
 }
 
-func TestPaymentOldExpiredCallbackLeavesHashForManualSettlement(t *testing.T) {
+// Upstream #9258 (D5): a signed callback carrying the chain hash recovers an
+// order however long it has been expired, and its claim keeps the hash from
+// being credited again. The hashless past-grace case, which is still left to
+// manual settlement, is covered by
+// TestPaymentGraceEpusdtHashlessCallbackPastGraceLeftForManualSettle.
+func TestPaymentOldExpiredCallbackWithChainHashCreditsAndClaimsHash(t *testing.T) {
 	ctx := context.Background()
 	f := newManualSettleFixture(t, OrderStatusExpired, "4.48")
+	second := newSecondSettlementOrder(t, f)
 	_, err := f.client.PaymentOrder.UpdateOneID(f.order.ID).SetUpdatedAt(time.Now().Add(-time.Hour)).Save(ctx)
 	require.NoError(t, err)
 	err = f.svc.confirmPayment(ctx, f.order.ID, f.order.PaymentTradeNo, 30, payment.TypeEpusdt,
 		map[string]string{"block_transaction_id": manualSettleTxHash})
 	require.NoError(t, err)
-	require.Zero(t, f.userRepo.getByIDUser.Balance)
-	_, err = f.svc.AdminSettleOrderByTxHash(ctx, f.order.ID, ManualSettleRequest{TxHash: manualSettleTxHash})
+	require.Equal(t, 30.0, f.userRepo.getByIDUser.Balance)
+	usedBy, err := f.svc.orderUsingTxHash(ctx, strings.TrimPrefix(manualSettleTxHash, "0x"))
 	require.NoError(t, err)
+	require.Equal(t, strconv.FormatInt(f.order.ID, 10), usedBy)
+
+	require.NoError(t, f.svc.confirmPayment(ctx, f.order.ID, f.order.PaymentTradeNo, 30, payment.TypeEpusdt,
+		map[string]string{"block_transaction_id": manualSettleTxHash}))
+	_, err = f.svc.AdminSettleOrderByTxHash(ctx, f.order.ID, ManualSettleRequest{TxHash: manualSettleTxHash})
+	requireManualSettleReason(t, err, "INVALID_STATUS")
+	_, err = f.svc.AdminSettleOrderByTxHash(ctx, second.ID, ManualSettleRequest{TxHash: manualSettleTxHash})
+	requireManualSettleReason(t, err, "TX_ALREADY_USED")
 	require.Equal(t, 30.0, f.userRepo.getByIDUser.Balance)
 }

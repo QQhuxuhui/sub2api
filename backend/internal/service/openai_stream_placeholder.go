@@ -21,8 +21,11 @@ const openAIStreamPlaceholderMarker = "sub2api_placeholder"
 // The marker covers the relays that tag their filler; the blank-text check
 // covers any other filler made of whitespace or zero-width characters. Real
 // output that merely starts with whitespace is only held until its next
-// non-blank event, and a stream that ends blank is still committed by its
-// terminal event.
+// non-blank event. A stream that ends blank while still uncommitted (filler
+// only, then a response.completed/response.done with no visible output) is an
+// empty response: it fails over to another account and nothing reaches the
+// client (#9224). The staged filler is committed only together with real
+// output, or with a terminal event that carries a visible product.
 func openAIStreamEventIsPlaceholder(data, eventType string) bool {
 	eventType = strings.TrimSpace(eventType)
 	if eventType == "" {

@@ -230,3 +230,79 @@ func TestOpenAIStreamingOverloadAfterRealOutputStaysDelivered(t *testing.T) {
 	require.False(t, errors.As(err, &failoverErr), "the stream cannot be replayed once output went out")
 	require.Contains(t, rec.Body.String(), "hello")
 }
+
+// #9224 + 占位暂存（spec 设计 3 第 7 条 / T5）：只有占位/空白填充、以空白
+// response.completed 收尾、尚未向客户端提交的流是空响应，判空换号且不提交；
+// 只有出现真实输出（或终态带可见产物）的流才正常提交。
+const (
+	openAIBlankCompletedEvent = "event: response.completed\n" +
+		`data: {"type":"response.completed","sequence_number":8,"response":{"id":"resp_ft_1","status":"completed","output":[{"content":[{"text":" ","type":"output_text"}],"id":"item_1","role":"assistant","status":"completed","type":"message"}],"usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}}` + "\n\n"
+	openAIBlankCompletedNoOutputEvent = "event: response.completed\n" +
+		`data: {"type":"response.completed","sequence_number":8,"response":{"id":"resp_ft_1","status":"completed","output":[]}}` + "\n\n"
+)
+
+func TestOpenAIStreamingPlaceholderThenBlankCompletedFailsOverUncommitted(t *testing.T) {
+	untagged := strings.ReplaceAll(openAITaggedPlaceholderEvents, `,"sub2api_placeholder":true`, "")
+	untagged = strings.ReplaceAll(untagged, `" "`, `"\n"`)
+	for name, stream := range map[string]string{
+		"tagged filler, blank message output":  openAITaggedPlaceholderEvents + openAIBlankCompletedEvent,
+		"tagged filler, empty output no usage": openAITaggedPlaceholderEvents + openAIBlankCompletedNoOutputEvent,
+		"untagged blank filler, blank output":  untagged + openAIBlankCompletedEvent,
+		"created only, blank terminal":         openAICreatedEvent + openAIBlankCompletedEvent,
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc, c, rec, resp := newPlaceholderStreamTest(t, stream)
+
+			_, err := svc.handleStreamingResponse(context.Background(), resp, c, &Account{ID: 98, Platform: PlatformOpenAI, Name: "tntapi"}, time.Now(), "model", "model")
+
+			var failoverErr *UpstreamFailoverError
+			require.ErrorAs(t, err, &failoverErr, "a filler-only stream ending blank is an empty response and goes to another account")
+			require.Equal(t, http.StatusBadGateway, failoverErr.StatusCode)
+			require.False(t, c.Writer.Written(), "nothing is committed to the client")
+			require.Empty(t, rec.Body.String(), "neither the filler nor the blank terminal leaks")
+		})
+	}
+}
+
+func TestOpenAIStreamingPassthroughPlaceholderThenBlankCompletedFailsOver(t *testing.T) {
+	svc, c, rec, resp := newPlaceholderStreamTest(t, openAITaggedPlaceholderEvents+openAIBlankCompletedEvent)
+
+	_, err := svc.handleStreamingResponsePassthrough(context.Background(), resp, c, &Account{ID: 98, Platform: PlatformOpenAI, Name: "tntapi"}, time.Now(), "model", "model")
+
+	var failoverErr *UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.Empty(t, rec.Body.String())
+}
+
+func TestOpenAIStreamingPlaceholderThenRealOutputCommitsDespiteBlankTerminal(t *testing.T) {
+	// 真实 delta 出现后，即使终态本身看起来是空的（output 为空、无 usage），也已有
+	// 语义输出，不能再判空换号：占位随真实输出按序提交。
+	const answer = "event: response.output_text.delta\n" +
+		`data: {"type":"response.output_text.delta","item_id":"msg_2","output_index":1,"content_index":0,"delta":"Hi"}` + "\n\n" +
+		openAIBlankCompletedNoOutputEvent
+	svc, c, rec, resp := newPlaceholderStreamTest(t, openAITaggedPlaceholderEvents+answer)
+
+	result, err := svc.handleStreamingResponse(context.Background(), resp, c, &Account{ID: 98, Platform: PlatformOpenAI, Name: "tntapi"}, time.Now(), "model", "model")
+
+	require.NoError(t, err)
+	body := rec.Body.String()
+	filler, output, done := strings.Index(body, `"delta":" "`), strings.Index(body, `"delta":"Hi"`), strings.Index(body, "response.completed")
+	require.GreaterOrEqual(t, filler, 0, "staged filler is released with the real output")
+	require.Greater(t, output, filler)
+	require.Greater(t, done, output)
+	require.NotNil(t, result.firstTokenMs)
+}
+
+func TestOpenAIStreamingPlaceholderThenVisibleTerminalCommits(t *testing.T) {
+	// 没有 delta、只在终态里带可见文本：不是空响应，照常提交而不是换号。
+	const completed = "event: response.completed\n" +
+		`data: {"type":"response.completed","response":{"id":"resp_ft_1","status":"completed","output":[{"content":[{"text":"final answer","type":"output_text"}],"id":"msg_2","role":"assistant","status":"completed","type":"message"}],"usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}}` + "\n\n"
+	svc, c, rec, resp := newPlaceholderStreamTest(t, openAITaggedPlaceholderEvents+completed)
+
+	_, err := svc.handleStreamingResponse(context.Background(), resp, c, &Account{ID: 98, Platform: PlatformOpenAI, Name: "tntapi"}, time.Now(), "model", "model")
+
+	require.NoError(t, err)
+	body := rec.Body.String()
+	require.Contains(t, body, `"sub2api_placeholder":true`)
+	require.Contains(t, body, "final answer")
+}

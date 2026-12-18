@@ -304,3 +304,95 @@ func TestPaymentSettlementFenceAllowsEasyPayCustomUSDTPostgres(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, n)
 }
+
+// newPostgresGraceFixture moves the manual-settle fixture onto PostgreSQL with
+// migration 240 applied, its order expired long past the callback grace.
+func newPostgresGraceFixture(t *testing.T) *manualSettleFixture {
+	t.Helper()
+	c := settlementPostgresClient(t, true)
+	f := newManualSettleFixture(t, OrderStatusPending, "4.48")
+	ctx := context.Background()
+	user, err := c.User.Create().SetEmail(f.order.UserEmail).SetUsername(f.order.UserName).SetPasswordHash("test").Save(ctx)
+	require.NoError(t, err)
+	f.userRepo.getByIDUser.ID = user.ID
+	o, err := c.PaymentOrder.Create().SetUserID(user.ID).SetUserEmail(f.order.UserEmail).SetUserName(f.order.UserName).
+		SetAmount(30).SetPayAmount(30).SetFeeRate(0).SetRechargeCode(f.order.RechargeCode).SetOutTradeNo(f.order.OutTradeNo).
+		SetPaymentType(payment.TypeUSDT).SetPaymentTradeNo(f.order.PaymentTradeNo).SetOrderType(payment.OrderTypeBalance).
+		SetStatus(OrderStatusExpired).SetExpiresAt(time.Now().Add(-time.Hour)).SetUpdatedAt(time.Now().Add(-time.Hour)).
+		SetClientIP("127.0.0.1").SetSrcHost("test").Save(ctx)
+	require.NoError(t, err)
+	f.client, f.svc.entClient, f.order = c, c, o
+	return f
+}
+
+func TestPaymentExpiredCallbackGracePostgres(t *testing.T) {
+	t.Run("chain_hash_credits_past_grace", func(t *testing.T) {
+		f := newPostgresGraceFixture(t)
+		ctx := context.Background()
+		withHash := map[string]string{"block_transaction_id": manualSettleTxHash}
+		for i := 0; i < 2; i++ {
+			require.NoError(t, f.svc.confirmPayment(ctx, f.order.ID, f.order.PaymentTradeNo, 30, payment.TypeEpusdt, withHash))
+		}
+		require.Equal(t, 30.0, f.userRepo.getByIDUser.Balance)
+		requireGraceOrderStatus(t, f.client, f.order.ID, OrderStatusCompleted)
+		claim, err := f.client.PaymentTransactionClaim.Query().Only(ctx)
+		require.NoError(t, err)
+		require.Equal(t, f.order.ID, claim.OrderID)
+		require.Equal(t, claimSourceGateway, claim.Source)
+		second := newSecondSettlementOrder(t, f)
+		_, err = f.svc.AdminSettleOrderByTxHash(ctx, second.ID, ManualSettleRequest{TxHash: manualSettleTxHash})
+		require.Equal(t, "TX_ALREADY_USED", infraerrors.Reason(err))
+		require.Equal(t, 30.0, f.userRepo.getByIDUser.Balance)
+	})
+	t.Run("hashless_past_grace_rolls_back", func(t *testing.T) {
+		f := newPostgresGraceFixture(t)
+		ctx := context.Background()
+		require.NoError(t, f.svc.confirmPayment(ctx, f.order.ID, f.order.PaymentTradeNo, 30, payment.TypeEpusdt, nil))
+		require.Zero(t, f.userRepo.getByIDUser.Balance)
+		requireGraceOrderStatus(t, f.client, f.order.ID, OrderStatusExpired)
+		n, err := f.client.PaymentTransactionClaim.Query().Count(ctx)
+		require.NoError(t, err)
+		require.Zero(t, n, "the unaccepted trade claim is rolled back")
+		_, err = f.svc.AdminSettleOrderByTxHash(ctx, f.order.ID, ManualSettleRequest{TxHash: manualSettleTxHash})
+		require.NoError(t, err)
+		require.NoError(t, f.svc.confirmPayment(ctx, f.order.ID, f.order.PaymentTradeNo, 30, payment.TypeEpusdt, nil))
+		require.Equal(t, 30.0, f.userRepo.getByIDUser.Balance)
+		requireGraceOrderStatus(t, f.client, f.order.ID, OrderStatusCompleted)
+	})
+	t.Run("review_resolution_ignores_grace", func(t *testing.T) {
+		f := newPostgresGraceFixture(t)
+		ctx := context.Background()
+		_, err := f.client.PaymentOrder.UpdateOneID(f.order.ID).SetStatus(OrderStatusPending).SetExpiresAt(time.Now().Add(time.Hour)).Save(ctx)
+		require.NoError(t, err)
+		second := newSecondSettlementOrder(t, f)
+		_, err = f.svc.AdminSettleOrderByTxHash(ctx, f.order.ID, ManualSettleRequest{TxHash: manualSettleTxHash})
+		require.NoError(t, err)
+		err = f.svc.confirmPayment(ctx, second.ID, second.PaymentTradeNo, 30, payment.TypeEpusdt, nil)
+		require.Equal(t, "PAYMENT_REVIEW_REQUIRED", infraerrors.Reason(err))
+		ageExpiredOrder(t, f.client, second.ID, time.Hour)
+		// Claims are fenced by protocol 240, so the test's own write goes through it too.
+		tx, finish, err := beginPaymentSettlement(ctx, f.client)
+		require.NoError(t, err)
+		defer finish()
+		_, err = tx.Client().PaymentTransactionClaim.Update().Where(paymenttransactionclaim.OrderIDEQ(f.order.ID)).
+			SetTransferTime(second.ExpiresAt.Add(time.Hour)).Save(ctx)
+		require.NoError(t, err)
+		require.NoError(t, tx.Commit())
+		finish()
+		require.NoError(t, f.svc.confirmPayment(ctx, second.ID, second.PaymentTradeNo, 30, payment.TypeEpusdt, nil))
+		require.Equal(t, 60.0, f.userRepo.getByIDUser.Balance)
+		requireGraceOrderStatus(t, f.client, second.ID, OrderStatusCompleted)
+		n, err := f.client.PaymentTransactionClaim.Query().Where(paymenttransactionclaim.ReviewPendingEQ(true)).Count(ctx)
+		require.NoError(t, err)
+		require.Zero(t, n)
+	})
+	t.Run("usdt_named_easypay_past_grace_passes_fence", func(t *testing.T) {
+		f := newPostgresGraceFixture(t)
+		ctx := context.Background()
+		_, err := f.client.PaymentOrder.UpdateOneID(f.order.ID).SetProviderSnapshot(map[string]any{"provider_key": payment.TypeEasyPay}).Save(ctx)
+		require.NoError(t, err)
+		require.NoError(t, f.svc.confirmPayment(ctx, f.order.ID, f.order.PaymentTradeNo, 30, payment.TypeEasyPay, nil))
+		require.Equal(t, 30.0, f.userRepo.getByIDUser.Balance)
+		requireGraceOrderStatus(t, f.client, f.order.ID, OrderStatusCompleted)
+	})
+}
