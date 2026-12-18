@@ -608,3 +608,88 @@ func TestFilePassthroughInstructionsRestore(t *testing.T) {
 	out = r.applyJSON([]byte(`{"instructions":"keep","model":"m"}`))
 	require.Equal(t, "keep", gjson.GetBytes(out, "instructions").String(), "only the pinned account is restored")
 }
+
+func TestRewriteOpenAIFilePassthroughBody_MultipleAndDuplicate(t *testing.T) {
+	body := []byte(`{"model":"m","input":[ {"role":"system","content":"x"},
+	  {"role":"user","content":[{"type":"input_text","text":"a \"q\" file-A"},{"type":"input_video_reference","file_id" : "file-A","execution":"server"}]},
+	  {"role":"user","content":[{"file_id":"file-A","type":"input_video_reference"},{"type":"input_video_reference","file_id":"file-B"}]}]}`)
+	out, err := RewriteOpenAIFilePassthroughBody(body, map[string]string{"file-A": "file-sub2-up-a", "file-B": "file-sub2-up-b"})
+	require.NoError(t, err)
+	require.True(t, gjson.ValidBytes(out))
+	require.Equal(t, "file-sub2-up-a", gjson.GetBytes(out, "input.1.content.1.file_id").String())
+	require.Equal(t, "file-sub2-up-a", gjson.GetBytes(out, "input.2.content.0.file_id").String())
+	require.Equal(t, "file-sub2-up-b", gjson.GetBytes(out, "input.2.content.1.file_id").String())
+	require.Equal(t, `a "q" file-A`, gjson.GetBytes(out, "input.1.content.0.text").String(), "text untouched")
+
+	// 大量重复引用：改写只线性复制一遍
+	var b strings.Builder
+	b.WriteString(`{"input":[{"role":"user","content":[`)
+	for i := 0; i < 5000; i++ {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		b.WriteString(`{"type":"input_video_reference","file_id":"file-A"}`)
+	}
+	b.WriteString(`]}]}`)
+	big := []byte(b.String())
+	start := time.Now()
+	out, err = RewriteOpenAIFilePassthroughBody(big, map[string]string{"file-A": "file-sub2-up-a"})
+	require.NoError(t, err)
+	require.Less(t, time.Since(start), 2*time.Second)
+	require.Equal(t, 5000, strings.Count(string(out), "file-sub2-up-a"))
+}
+
+func TestResolveOpenAIFilePassthroughRefs_EveryRecordFingerprintChecked(t *testing.T) {
+	ctx := context.Background()
+	apiKey := filePassthroughTestAPIKey()
+	oldAcc := newFilePassthroughTestAccount(1, 0, "https://x.example", "old", true)
+	newAcc := newFilePassthroughTestAccount(1, 0, "https://x.example", "new", true)
+	svc, _, _ := newFilePassthroughTestService([]Account{newAcc})
+	put := func(acc Account, upstream string) string {
+		fp, _ := svc.OpenAIFilePassthroughFingerprint(&acc)
+		id, _ := NewOpenAIFilePassthroughID()
+		require.NoError(t, svc.openAIFilePassthroughStore().Put(ctx, apiKey.ID, id, OpenAIFilePassthroughRecord{AccountID: 1, UpstreamFileID: upstream, GroupID: filePassthroughTestGroup, UpstreamFP: fp}, time.Hour))
+		return id
+	}
+	n1 := put(newAcc, "file-sub2-111111111111111111111111")
+	o := put(oldAcc, "file-sub2-222222222222222222222222")
+	n2 := put(newAcc, "file-sub2-333333333333333333333333")
+	none := func(string) bool { return false }
+	for _, order := range [][]string{{n1, o, n2}, {o, n1}, {n1, o}} {
+		require.Equal(t, http.StatusNotFound, svc.ResolveOpenAIFilePassthroughRefs(ctx, apiKey, order, none).Status)
+	}
+	require.True(t, svc.ResolveOpenAIFilePassthroughRefs(ctx, apiKey, []string{n1, n2}, none).Pinned)
+}
+
+func TestOpenAIFilePinUnavailableReplyDefaults503(t *testing.T) {
+	owner := newFilePassthroughTestAccount(1, 0, "https://x.example", "k", true)
+	svc, _, _ := newFilePassthroughTestService([]Account{owner})
+	fp, _ := svc.OpenAIFilePassthroughFingerprint(&owner)
+	gid := filePassthroughTestGroup
+	ctx := svc.WithOpenAIFilePassthroughPin(context.Background(), &gid, owner.ID, fp)
+	status, _, _ := svc.OpenAIFilePinUnavailableReply(ctx, "gpt-5.4", "")
+	require.Equal(t, http.StatusServiceUnavailable, status, "an otherwise healthy account rejected by channel/profit rules is not a rate limit")
+}
+
+func TestUploadOpenAIFilePassthrough_EarlyUpstreamResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusRequestEntityTooLarge) // 不读请求体就回
+	}))
+	defer srv.Close()
+	svc, _, _ := newFilePassthroughTestService([]Account{newFilePassthroughTestAccount(1, 0, srv.URL, "k", true)})
+	pr, pw := io.Pipe()
+	go func() {
+		chunk := make([]byte, 32<<10)
+		for i := 0; i < 64; i++ {
+			if _, err := pw.Write(chunk); err != nil {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		_ = pw.Close()
+	}()
+	status, _, handled := svc.UploadOpenAIFilePassthrough(context.Background(), filePassthroughTestAPIKey(), "", pr, "multipart/form-data; boundary=b", -1, "")
+	_ = pr.Close()
+	require.True(t, handled)
+	require.Equal(t, http.StatusRequestEntityTooLarge, status)
+}

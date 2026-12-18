@@ -47,12 +47,12 @@ func (a *Account) OpenAIFilesPassthroughEnabled() bool {
 }
 
 const (
-	openAIFilePassthroughMaxUploadBytes int64 = 33 << 20
-	openAIFilePassthroughUploadTimeout        = 2 * time.Minute
-	openAIFilePassthroughDefaultTTL           = time.Hour
-	openAIFilePassthroughMaxTTL               = 24 * time.Hour
-	openAIFilePassthroughGroupCacheTTL        = 30 * time.Second
-	openAIFilePassthroughInstructionsMax      = 64 << 10
+	openAIFilePassthroughMaxUploadBytes  int64 = 33 << 20
+	openAIFilePassthroughUploadTimeout         = 2 * time.Minute
+	openAIFilePassthroughDefaultTTL            = time.Hour
+	openAIFilePassthroughMaxTTL                = 24 * time.Hour
+	openAIFilePassthroughGroupCacheTTL         = 30 * time.Second
+	openAIFilePassthroughInstructionsMax       = 64 << 10
 
 	openAIFilePassthroughUnavailableMessage = "Files API is temporarily unavailable"
 	openAIFilePinUnavailableMessage         = "Video file is temporarily unavailable"

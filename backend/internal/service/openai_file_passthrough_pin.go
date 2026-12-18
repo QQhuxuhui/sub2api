@@ -2,14 +2,15 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
 // 文件透传：/v1/responses 引用已登记文件号时钉到归属账号（见 openai_file_passthrough.go）。
@@ -35,6 +36,31 @@ func openAIFilePinResolutionError(status int, message string) OpenAIFilePassthro
 		errType = "rate_limit_error"
 	}
 	return OpenAIFilePassthroughResolution{Status: status, ErrType: errType, Message: message}
+}
+
+// forEachOpenAIVideoReferenceResult 与 forEachOpenAIVideoReference 相同，但回调拿到 file_id 的
+// gjson 结果（含原文字节位置 Index）。
+func forEachOpenAIVideoReferenceResult(body []byte, fn func(fileID string, raw gjson.Result)) {
+	input := gjson.GetBytes(body, "input")
+	if !input.IsArray() {
+		return
+	}
+	input.ForEach(func(_, item gjson.Result) bool {
+		content := item.Get("content")
+		if !content.IsArray() {
+			return true
+		}
+		content.ForEach(func(_, part gjson.Result) bool {
+			if part.Get("type").String() != "input_video_reference" {
+				return true
+			}
+			if id := part.Get("file_id"); id.Type == gjson.String {
+				fn(id.Str, id)
+			}
+			return true
+		})
+		return true
+	})
 }
 
 // forEachOpenAIVideoReference 遍历 input[*].content[*] 中 type 为 input_video_reference 的片段，
@@ -77,22 +103,48 @@ func OpenAIVideoReferenceFileIDs(body []byte) []string {
 }
 
 // RewriteOpenAIFilePassthroughBody 把请求体里的本站文件号换成上游文件号，只改 file_id 字段。
+// 按 gjson 给出的原文字节区间一次拼出新请求体，重复引用也只线性复制一遍。
 func RewriteOpenAIFilePassthroughBody(body []byte, swaps map[string]string) ([]byte, error) {
-	type edit struct{ path, value string }
-	var edits []edit
-	forEachOpenAIVideoReference(body, func(id, path string) {
-		if upstream, ok := swaps[id]; ok {
-			edits = append(edits, edit{path: path, value: upstream})
-		}
-	})
-	out := body
-	for _, e := range edits {
-		next, err := sjson.SetBytes(out, e.path, e.value)
-		if err != nil {
-			return nil, err
-		}
-		out = next
+	type span struct {
+		start, end int
+		value      []byte
 	}
+	var spans []span
+	var bad bool
+	forEachOpenAIVideoReferenceResult(body, func(id string, raw gjson.Result) {
+		upstream, ok := swaps[id]
+		if !ok {
+			return
+		}
+		if raw.Index <= 0 || raw.Index+len(raw.Raw) > len(body) {
+			bad = true
+			return
+		}
+		quoted, err := json.Marshal(upstream)
+		if err != nil {
+			bad = true
+			return
+		}
+		spans = append(spans, span{start: raw.Index, end: raw.Index + len(raw.Raw), value: quoted})
+	})
+	if bad {
+		return nil, errors.New("openai file passthrough: cannot locate file_id")
+	}
+	if len(spans) == 0 {
+		return body, nil
+	}
+	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+	out := make([]byte, 0, len(body)+len(spans)*16)
+	prev := 0
+	for _, sp := range spans {
+		if sp.start < prev {
+			return nil, errors.New("openai file passthrough: overlapping file_id")
+		}
+		out = append(out, body[prev:sp.start]...)
+		out = append(out, sp.value...)
+		prev = sp.end
+	}
+	out = append(out, body[prev:]...)
 	return out, nil
 }
 
@@ -122,10 +174,12 @@ func (s *OpenAIGatewayService) ResolveOpenAIFilePassthroughRefs(ctx context.Cont
 		if rec == nil || rec.GroupID != groupID {
 			return openAIFilePinResolutionError(http.StatusNotFound, openAIFilePassthroughNotFoundMessage)
 		}
-		if pinned != nil && pinned.AccountID != rec.AccountID {
-			return openAIFilePinResolutionError(http.StatusNotFound, openAIFilePassthroughNotFoundMessage)
-		}
-		if pinned == nil {
+		if pinned != nil {
+			// 每条记录都要与已核验的归属账号和当前指纹一致（换 key 前上传的旧文件 404）。
+			if pinned.AccountID != rec.AccountID || rec.UpstreamFP != pinned.UpstreamFP {
+				return openAIFilePinResolutionError(http.StatusNotFound, openAIFilePassthroughNotFoundMessage)
+			}
+		} else {
 			account, err := s.accountRepo.GetByID(ctx, rec.AccountID)
 			if err != nil {
 				if errors.Is(err, ErrAccountNotFound) {
@@ -213,7 +267,7 @@ func classifyOpenAIFilePinAccount(ctx context.Context, filter *openAIFileAccount
 }
 
 // OpenAIFilePinUnavailableReply 钉号选号失败时决定返回码：读归属账号最新记录分类，
-// 账号本身可用（多半是槽位/等待）按 429。
+// 限流类回 429，其余（含账号自身可用但被渠道限制/利润门拒绝）回 503；槽忙由 handler 槽忙分支单独回。
 func (s *OpenAIGatewayService) OpenAIFilePinUnavailableReply(ctx context.Context, forwardModel string, capability OpenAIEndpointCapability) (int, string, string) {
 	filter := openAIFileAccountFilterFromContext(ctx)
 	status := http.StatusServiceUnavailable
@@ -222,7 +276,8 @@ func (s *OpenAIGatewayService) OpenAIFilePinUnavailableReply(ctx context.Context
 		if err == nil {
 			status = classifyOpenAIFilePinAccount(s.withOpenAIQuotaAutoPauseContext(ctx), filter, account, forwardModel, capability)
 			if status == 0 {
-				status = http.StatusTooManyRequests
+				// 账号自身可用却选不上：渠道限制、利润门等调度侧拒绝，不按限流处理。
+				status = http.StatusServiceUnavailable
 			}
 		}
 	}

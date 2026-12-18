@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/tidwall/gjson"
@@ -18,16 +19,16 @@ import (
 var errOpenAIFilePassthroughTooLarge = errors.New("openai file passthrough: upload too large")
 
 // openAIFilePassthroughLimitReader 计数并在超过上限时返回哨兵错误，由调用方映射为 413。
+// 计数用原子量：上游提前响应时，Transport 写请求体的 goroutine 可能仍在 Read。
 type openAIFilePassthroughLimitReader struct {
 	r     io.Reader
-	n     int64
+	n     atomic.Int64
 	limit int64
 }
 
 func (l *openAIFilePassthroughLimitReader) Read(p []byte) (int, error) {
 	n, err := l.r.Read(p)
-	l.n += int64(n)
-	if l.n > l.limit {
+	if l.n.Add(int64(n)) > l.limit {
 		return n, errOpenAIFilePassthroughTooLarge
 	}
 	return n, err
@@ -143,7 +144,7 @@ func (s *OpenAIGatewayService) UploadOpenAIFilePassthrough(ctx context.Context, 
 		req.Header.Set("User-Agent", userAgent)
 	}
 	resp, err := s.httpUpstream.Do(req, openAIFilePassthroughProxyURL(account), account.ID, account.Concurrency)
-	logFields := []any{"account_id", account.ID, "api_key_id", apiKey.ID, "bytes", reader.n, "elapsed_ms", time.Since(start).Milliseconds()}
+	logFields := []any{"account_id", account.ID, "api_key_id", apiKey.ID, "bytes", reader.n.Load(), "elapsed_ms", time.Since(start).Milliseconds()}
 	if err != nil {
 		if errors.Is(err, errOpenAIFilePassthroughTooLarge) {
 			slog.Info("openai_file_passthrough.upload_too_large", logFields...)
