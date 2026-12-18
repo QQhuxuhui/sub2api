@@ -155,6 +155,9 @@ func checkSelectedAccountModeration(c *gin.Context, accountID int64) *securityau
 	checkInput.AccountID = accountID
 	legacyDecision := runContentModerationWithInput(ctx, pending.reqLog, pending.svc, checkInput)
 	pending.checkedNonExcl = true
+	// gptniubi：结果已缓存，之后换号只复用缓存，不再需要正文。及时丢掉这份未入预算的
+	// 副本，否则请求体落盘/提前释放归还预算后它仍占着等大的堆内存。
+	pending.input.Body = nil
 	if legacyDecision == nil {
 		return nil
 	}

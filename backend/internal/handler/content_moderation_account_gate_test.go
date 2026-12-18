@@ -249,3 +249,32 @@ func TestSecurityAuditErrors_StreamingCommittedEmitsSSEEventsInsteadOfRawJSON(t 
 	require.Contains(t, anthOut, ": ping\n\ndata: {\"type\":\"error\"")
 	require.Contains(t, anthOut, "内容审计拦截测试")
 }
+
+// gptniubi（合并 v0.2.30）：普通账号审完后结果已缓存，待审正文副本必须丢掉，否则请求体落盘/
+// 提前释放归还预算后它仍占着等大的堆内存；排除账号不审时正文要保留给后续换号复审。
+func TestAccountModerationGate_DropsPendingBodyOnceAudited(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	modSvc, coord := newDeferredModerationTestSuite(t, nil)
+	groupID := int64(7)
+	apiKey := &service.APIKey{ID: 11, GroupID: &groupID, Group: &service.Group{ID: groupID, Platform: "openai"}}
+	subject := middleware2.AuthSubject{UserID: 99}
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	payload := []byte(`{"model":"gpt-5.4","input":"hello safe world"}`)
+	d := runSecurityAudit(c, nil, coord, modSvc, apiKey, subject, service.ContentModerationProtocolOpenAIResponses, "gpt-5.4", payload, "http")
+	require.NotNil(t, d)
+	require.True(t, d.AllowNextStage)
+	raw, ok := c.Get(pendingAccountModerationContextKey)
+	require.True(t, ok, "precondition: audit deferred until an account is chosen")
+	pending := raw.(*pendingAccountModeration)
+
+	require.Nil(t, checkSelectedAccountModeration(c, 101), "excluded account: not audited")
+	require.NotEmpty(t, pending.input.Body, "kept for a later failover to an ordinary account")
+
+	require.Nil(t, checkSelectedAccountModeration(c, 202))
+	require.Nil(t, pending.input.Body, "audited: the uncharged copy is dropped")
+	cached := checkSelectedAccountModeration(c, 203)
+	require.NotNil(t, cached, "later failovers reuse the cached verdict")
+	require.True(t, cached.AllowNextStage)
+}
