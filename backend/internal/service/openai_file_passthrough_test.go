@@ -707,3 +707,68 @@ func TestOpenAIFilePassthroughLimitReaderNeverPassesLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestDeleteOpenAIFilePassthrough_RedirectIsFailure(t *testing.T) {
+	for _, final := range []int{http.StatusOK, http.StatusNotFound} {
+		landing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(final) }))
+		redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, landing.URL+"/login", http.StatusFound)
+		}))
+		ctx := context.Background()
+		apiKey := filePassthroughTestAPIKey()
+		acc := newFilePassthroughTestAccount(1, 0, redir.URL, "k", true)
+		svc, _, _ := newFilePassthroughTestService([]Account{acc})
+		svc.httpUpstream = redirectAwareUpstream{}
+		fp, _ := svc.OpenAIFilePassthroughFingerprint(&acc)
+		id, _ := NewOpenAIFilePassthroughID()
+		require.NoError(t, svc.openAIFilePassthroughStore().Put(ctx, apiKey.ID, id, OpenAIFilePassthroughRecord{AccountID: 1, UpstreamFileID: "file-sub2-0123456789abcdef01234567", GroupID: filePassthroughTestGroup, UpstreamFP: fp}, time.Hour))
+		status, _, _ := svc.DeleteOpenAIFilePassthrough(ctx, apiKey, id)
+		require.Equal(t, http.StatusBadGateway, status, "a redirect is not a deletion (landing %d)", final)
+		rec, _ := svc.openAIFilePassthroughStore().Get(ctx, apiKey.ID, id)
+		require.NotNil(t, rec, "the record is kept for a retry")
+		redir.Close()
+		landing.Close()
+	}
+}
+
+// redirectAwareUpstream 按 ctx 上的禁止重定向标记决定是否跟随，与生产 HTTPUpstream 一致。
+type redirectAwareUpstream struct{ HTTPUpstream }
+
+func (redirectAwareUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	client := &http.Client{}
+	if HTTPUpstreamRedirectsDisabled(req.Context()) {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+	return client.Do(req)
+}
+
+// earlySuccessUpstream 不读请求体，直接回带合法 id 的 200（模拟 Transport 在体未发完时拿到响应）。
+type earlySuccessUpstream struct {
+	HTTPUpstream
+	deletes int
+}
+
+func (u *earlySuccessUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	if req.Method == http.MethodDelete {
+		u.deletes++
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
+	}
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"id":"file-sub2-0123456789abcdef01234567","object":"file"}`))}, nil
+}
+
+func TestUploadOpenAIFilePassthrough_EarlySuccessBeforeBodyCompletes(t *testing.T) {
+	svc, _, _ := newFilePassthroughTestService([]Account{newFilePassthroughTestAccount(1, 0, "https://x.example", "k", true)})
+	up := &earlySuccessUpstream{}
+	svc.httpUpstream = up
+	apiKey := filePassthroughTestAPIKey()
+
+	status, _, handled := svc.UploadOpenAIFilePassthrough(context.Background(), apiKey, "", strings.NewReader("--b\r\npartial"), "multipart/form-data; boundary=b", 100, "")
+	require.True(t, handled)
+	require.Equal(t, http.StatusBadGateway, status, "a success before the body finished is not registered")
+	require.Equal(t, 1, up.deletes, "the upstream file is cleaned up")
+
+	full := "--b\r\nfull\r\n--b--\r\n"
+	r := strings.NewReader(full)
+	status, _, _ = svc.UploadOpenAIFilePassthrough(context.Background(), apiKey, "", r, "multipart/form-data; boundary=b", int64(len(full)), "")
+	require.Equal(t, http.StatusBadGateway, status, "the stub did not read the body, so it is still incomplete")
+}

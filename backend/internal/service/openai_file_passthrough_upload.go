@@ -26,6 +26,15 @@ type openAIFilePassthroughLimitReader struct {
 	n       atomic.Int64
 	limit   int64
 	readErr atomic.Pointer[error] // 读客户端体时遇到的首个非 EOF 错误（Transport 不一定往外透传）
+	eof     atomic.Bool           // 已读到客户端体的正常结尾
+}
+
+// complete 报告客户端上传体是否已完整读完：读到正常 EOF，或已读满声明长度，且没有读取错误。
+func (l *openAIFilePassthroughLimitReader) complete(contentLength int64) bool {
+	if l.firstErr() != nil {
+		return false
+	}
+	return l.eof.Load() || (contentLength > 0 && l.n.Load() >= contentLength)
 }
 
 func (l *openAIFilePassthroughLimitReader) recordErr(err error) error {
@@ -58,6 +67,9 @@ func (l *openAIFilePassthroughLimitReader) Read(p []byte) (int, error) {
 		return int(remaining), l.recordErr(errOpenAIFilePassthroughTooLarge)
 	}
 	l.n.Add(int64(n))
+	if errors.Is(err, io.EOF) {
+		l.eof.Store(true)
+	}
 	return n, l.recordErr(err)
 }
 
@@ -155,7 +167,7 @@ func (s *OpenAIGatewayService) UploadOpenAIFilePassthrough(ctx context.Context, 
 	}
 
 	start := time.Now()
-	uploadCtx, cancel := context.WithTimeout(ctx, openAIFilePassthroughUploadTimeout)
+	uploadCtx, cancel := context.WithTimeout(WithHTTPUpstreamRedirectsDisabled(ctx), openAIFilePassthroughUploadTimeout)
 	defer cancel()
 	reader := &openAIFilePassthroughLimitReader{r: body, limit: openAIFilePassthroughMaxUploadBytes}
 	req, err := http.NewRequestWithContext(uploadCtx, http.MethodPost, target.filesURL, reader)
@@ -194,6 +206,14 @@ func (s *OpenAIGatewayService) UploadOpenAIFilePassthrough(ctx context.Context, 
 		switch resp.StatusCode {
 		case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
 			return resp.StatusCode, openAIFilePassthroughErrorBody("invalid_request_error", "Invalid file upload"), true
+		}
+		return http.StatusBadGateway, openAIFilePassthroughErrorBody("upstream_error", "File upload failed"), true
+	}
+	if !reader.complete(contentLength) {
+		// 上游在上传体还没传完时就回了成功：不登记，补偿删除。
+		slog.Warn("openai_file_passthrough.upload_incomplete", logFields...)
+		if id := gjson.GetBytes(respBody, "id"); id.Type == gjson.String && validOpenAIUpstreamFileID(id.Str) {
+			s.deleteOpenAIUpstreamFile(ctx, account, target, id.Str)
 		}
 		return http.StatusBadGateway, openAIFilePassthroughErrorBody("upstream_error", "File upload failed"), true
 	}
@@ -249,7 +269,8 @@ func (s *OpenAIGatewayService) UploadOpenAIFilePassthrough(ctx context.Context, 
 
 // deleteOpenAIUpstreamFile 尽力删除上游文件（补偿用），返回上游状态码；网络错误返回 0。
 func (s *OpenAIGatewayService) deleteOpenAIUpstreamFile(ctx context.Context, account *Account, target openAIFilePassthroughTarget, upstreamID string) int {
-	delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	// 禁止跟随重定向：302 会把 DELETE 改成 GET，误把登录页/404 页当成删除结果。
+	delCtx, cancel := context.WithTimeout(WithHTTPUpstreamRedirectsDisabled(context.WithoutCancel(ctx)), 30*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(delCtx, http.MethodDelete, target.fileURL(upstreamID), nil)
 	if err != nil {
