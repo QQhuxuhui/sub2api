@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -21,17 +22,43 @@ var errOpenAIFilePassthroughTooLarge = errors.New("openai file passthrough: uplo
 // openAIFilePassthroughLimitReader 计数并在超过上限时返回哨兵错误，由调用方映射为 413。
 // 计数用原子量：上游提前响应时，Transport 写请求体的 goroutine 可能仍在 Read。
 type openAIFilePassthroughLimitReader struct {
-	r     io.Reader
-	n     atomic.Int64
-	limit int64
+	r       io.Reader
+	n       atomic.Int64
+	limit   int64
+	readErr atomic.Pointer[error] // 读客户端体时遇到的首个非 EOF 错误（Transport 不一定往外透传）
 }
 
-func (l *openAIFilePassthroughLimitReader) Read(p []byte) (int, error) {
-	n, err := l.r.Read(p)
-	if l.n.Add(int64(n)) > l.limit {
-		return n, errOpenAIFilePassthroughTooLarge
+func (l *openAIFilePassthroughLimitReader) recordErr(err error) error {
+	if err != nil && !errors.Is(err, io.EOF) {
+		l.readErr.CompareAndSwap(nil, &err)
 	}
-	return n, err
+	return err
+}
+
+func (l *openAIFilePassthroughLimitReader) firstErr() error {
+	if p := l.readErr.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// Read 每次最多读剩余额度加 1 个探测字节；越界时只交出额度内的字节并报超限，
+// 超出上限的字节不会写给上游。
+func (l *openAIFilePassthroughLimitReader) Read(p []byte) (int, error) {
+	remaining := l.limit - l.n.Load()
+	if remaining < 0 {
+		return 0, l.recordErr(errOpenAIFilePassthroughTooLarge)
+	}
+	if int64(len(p)) > remaining+1 {
+		p = p[:remaining+1]
+	}
+	n, err := l.r.Read(p)
+	if int64(n) > remaining {
+		l.n.Add(remaining)
+		return int(remaining), l.recordErr(errOpenAIFilePassthroughTooLarge)
+	}
+	l.n.Add(int64(n))
+	return n, l.recordErr(err)
 }
 
 func openAIFilePassthroughErrorBody(errType, message string) []byte {
@@ -146,6 +173,13 @@ func (s *OpenAIGatewayService) UploadOpenAIFilePassthrough(ctx context.Context, 
 	resp, err := s.httpUpstream.Do(req, openAIFilePassthroughProxyURL(account), account.ID, account.Concurrency)
 	logFields := []any{"account_id", account.ID, "api_key_id", apiKey.ID, "bytes", reader.n.Load(), "elapsed_ms", time.Since(start).Milliseconds()}
 	if err != nil {
+		if bodyErr := reader.firstErr(); bodyErr != nil {
+			err = bodyErr
+		}
+		if openaivideo.IsUploadTimeout(err) {
+			slog.Info("openai_file_passthrough.upload_timeout", logFields...)
+			return http.StatusRequestTimeout, openAIFilePassthroughErrorBody("invalid_request_error", "Upload timed out"), true
+		}
 		if errors.Is(err, errOpenAIFilePassthroughTooLarge) {
 			slog.Info("openai_file_passthrough.upload_too_large", logFields...)
 			return http.StatusRequestEntityTooLarge, openAIFilePassthroughErrorBody("invalid_request_error", "File too large"), true

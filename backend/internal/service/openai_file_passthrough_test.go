@@ -693,3 +693,17 @@ func TestUploadOpenAIFilePassthrough_EarlyUpstreamResponse(t *testing.T) {
 	require.True(t, handled)
 	require.Equal(t, http.StatusRequestEntityTooLarge, status)
 }
+
+func TestOpenAIFilePassthroughLimitReaderNeverPassesLimit(t *testing.T) {
+	for _, size := range []int{100, 101, 5000} {
+		r := &openAIFilePassthroughLimitReader{r: strings.NewReader(strings.Repeat("x", size)), limit: 100}
+		var sink strings.Builder
+		_, err := io.CopyBuffer(&sink, r, make([]byte, 4096))
+		require.LessOrEqual(t, sink.Len(), 100, "size %d", size)
+		if size > 100 {
+			require.ErrorIs(t, err, errOpenAIFilePassthroughTooLarge)
+		} else {
+			require.NoError(t, err)
+		}
+	}
+}

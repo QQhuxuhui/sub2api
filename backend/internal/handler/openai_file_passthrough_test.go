@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -276,4 +277,54 @@ type plainHTTPUpstream struct{ service.HTTPUpstream }
 
 func (plainHTTPUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
 	return http.DefaultClient.Do(req)
+}
+
+func TestUploadVideoFilePassthroughStalledClientTimesOut(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	old := openAIFilePassthroughUploadTimeout
+	openAIFilePassthroughUploadTimeout = 300 * time.Millisecond
+	defer func() { openAIFilePassthroughUploadTimeout = old }()
+
+	upstreamGot := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		upstreamGot <- struct{}{}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	owner := filePinAccount(1, 0, "key-owner")
+	owner.Credentials["base_url"] = srv.URL
+	repo := &filePinHandlerRepo{accounts: []service.Account{owner}}
+	cfg := &config.Config{RunMode: config.RunModeSimple}
+	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
+	t.Cleanup(billing.Stop)
+	gateway := service.NewOpenAIGatewayService(repo, nil, nil, nil, nil, nil, nil, cfg,
+		nil, nil, service.NewBillingService(cfg, nil), nil, billing, plainHTTPUpstream{}, &service.DeferredService{},
+		nil, nil, nil, nil, nil, nil, nil)
+	h := NewOpenAIGatewayHandler(gateway, service.NewConcurrencyService(nil), billing,
+		service.NewAPIKeyService(nil, nil, nil, nil, nil, nil, cfg), nil, nil, nil, nil, cfg)
+	gid := int64(3132)
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set(string(middleware2.ContextKeyAPIKey), &service.APIKey{ID: 99, GroupID: &gid, Group: &service.Group{ID: gid, Platform: service.PlatformOpenAI}, User: &service.User{ID: 100}})
+		c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: 100})
+		c.Next()
+	})
+	router.POST("/v1/files", h.UploadVideoFile)
+	gw := httptest.NewServer(router)
+	defer gw.Close()
+
+	pr, pw := io.Pipe()
+	go func() { _, _ = pw.Write([]byte("--b\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\npartial")) }() // 之后停住不发
+	req, _ := http.NewRequest(http.MethodPost, gw.URL+"/v1/files", pr)
+	req.Header.Set("Content-Type", "multipart/form-data; boundary=b")
+	start := time.Now()
+	resp, err := http.DefaultClient.Do(req)
+	_ = pw.Close()
+	if err == nil {
+		_ = resp.Body.Close()
+		require.Equal(t, http.StatusRequestTimeout, resp.StatusCode)
+	}
+	require.Less(t, time.Since(start), 5*time.Second, "a stalled client upload is cut off by the overall deadline")
 }

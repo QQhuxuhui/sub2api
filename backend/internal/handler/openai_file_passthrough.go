@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"net/http"
 	"sort"
+	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -15,20 +16,27 @@ import (
 	"go.uber.org/zap"
 )
 
+var openAIFilePassthroughUploadTimeout = 2 * time.Minute // 测试可调短
+
 // handleOpenAIFilePassthroughUpload 在本组启用透传时接管 POST /v1/files；返回 false 走原逻辑。
 func (h *OpenAIGatewayHandler) handleOpenAIFilePassthroughUpload(c *gin.Context, apiKey *service.APIKey) bool {
 	if h == nil || h.gatewayService == nil || apiKey == nil {
 		return false
 	}
 	capability := openAIResponsesRequiredCapabilityForRequest(false, false, service.PlatformOpenAI)
+	// 整体读取截止时间：客户端传一半停住时打断阻塞读取，尽快释放账号槽位（与本站上传同机制）。
+	uploadBody, stopDeadline := openaivideo.NewUploadDeadlineReader(c.Writer, c.Request.Body, openAIFilePassthroughUploadTimeout)
 	status, body, handled := h.gatewayService.UploadOpenAIFilePassthrough(
-		c.Request.Context(), apiKey, capability, c.Request.Body,
+		c.Request.Context(), apiKey, capability, uploadBody,
 		c.GetHeader("Content-Type"), c.Request.ContentLength, c.GetHeader("User-Agent"),
 	)
+	stopDeadline()
 	if !handled {
 		return false
 	}
 	if status >= 400 {
+		// 请求体可能只读了一部分，连接不再复用。
+		c.Header("Connection", "close")
 		openaivideo.RejectUnread(c)
 	}
 	c.Data(status, "application/json", body)
