@@ -135,6 +135,13 @@ func filePinAccount(id int64, priority int, key string) service.Account {
 
 func runFilePinResponses(t *testing.T, answers ...*http.Response) (*astraProCapturedUpstream, *httptest.ResponseRecorder, string, *openAIWSUsageHandlerUsageLogRepoStub) {
 	t.Helper()
+	return runFilePinResponsesWithBody(t, func(ours string) string {
+		return `{"model":"gpt-6.3-astra","instructions":"be brief","tools":[{"type":"video_read"}],"input":[{"role":"user","content":[{"type":"input_text","text":"colors?"},{"type":"input_video_reference","execution":"server","file_id":"` + ours + `"}]}]}`
+	}, answers...)
+}
+
+func runFilePinResponsesWithBody(t *testing.T, bodyFor func(ours string) string, answers ...*http.Response) (*astraProCapturedUpstream, *httptest.ResponseRecorder, string, *openAIWSUsageHandlerUsageLogRepoStub) {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	owner := filePinAccount(1, 9, "key-owner")
 	better := filePinAccount(2, 0, "key-better") // 优先级更高，只有钉号能把它排除
@@ -157,8 +164,7 @@ func runFilePinResponses(t *testing.T, answers ...*http.Response) (*astraProCapt
 	// 用上传流程同一指纹口径登记一个本站文件号（上传本身在 service 测试覆盖）。
 	ours := registerFilePinRecord(t, gateway, store, owner)
 
-	body := `{"model":"gpt-6.3-astra","instructions":"be brief","tools":[{"type":"video_read"}],"input":[{"role":"user","content":[{"type":"input_text","text":"colors?"},{"type":"input_video_reference","execution":"server","file_id":"` + ours + `"}]}]}`
-	c, rec := newAstraProFailoverContext(t, body)
+	c, rec := newAstraProFailoverContext(t, bodyFor(ours))
 	h.Responses(c)
 	return upstream, rec, ours, usageRepo
 }
@@ -327,4 +333,44 @@ func TestUploadVideoFilePassthroughStalledClientTimesOut(t *testing.T) {
 		require.Equal(t, http.StatusRequestTimeout, resp.StatusCode)
 	}
 	require.Less(t, time.Since(start), 5*time.Second, "a stalled client upload is cut off by the overall deadline")
+}
+
+func TestResponsesFilePassthroughStreamRestoresMultilineInstructions(t *testing.T) {
+	protocol := `"[Server Video Inspection Protocol] call __sub2api_video_read"`
+	sse := "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-sol\",\"status\":\"in_progress\",\"instructions\":" + protocol + "}}\n\n" +
+		"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"red, blue\"}\n\n" +
+		"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-sol\",\"status\":\"completed\",\"instructions\":" + protocol +
+		",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"red, blue\"}]}],\"usage\":{\"input_tokens\":14220,\"output_tokens\":167,\"total_tokens\":14387}}}\n\n" +
+		"data: [DONE]\n\n"
+	answer := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(sse)),
+	}
+	instructions := "[\n  {\n    \"type\": \"input_text\",\n    \"text\": \"be brief\"\n  }\n]"
+	_, rec, _, _ := runFilePinResponsesWithBody(t, func(ours string) string {
+		return `{"model":"gpt-6.3-astra","stream":true,"instructions":` + instructions + `,"tools":[{"type":"video_read"}],"input":[{"role":"user","content":[{"type":"input_text","text":"colors?"},{"type":"input_video_reference","execution":"server","file_id":"` + ours + `"}]}]}`
+	}, answer)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	out := rec.Body.String()
+	require.NotContains(t, out, "__sub2api")
+
+	restored := 0
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, ":") || strings.HasPrefix(line, "event:") {
+			continue
+		}
+		require.True(t, strings.HasPrefix(line, "data:"), "every non-empty line stays an SSE field: %q", line)
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "[DONE]" {
+			continue
+		}
+		require.True(t, gjson.Valid(data), "event JSON is intact: %q", data)
+		if ins := gjson.Get(data, "response.instructions"); ins.Exists() {
+			require.JSONEq(t, instructions, ins.Raw)
+			restored++
+		}
+	}
+	require.Equal(t, 2, restored, "created and completed both carry the client's instructions")
 }

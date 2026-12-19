@@ -434,7 +434,8 @@ func MarkOpenAIFilePassthroughInstructions(c *gin.Context, accountID int64, body
 	}
 	raw := []byte("null")
 	if v := gjson.GetBytes(body, "instructions"); v.Exists() && v.Type != gjson.Null && v.Raw != "" && len(v.Raw) <= openAIFilePassthroughInstructionsMax {
-		raw = append([]byte(nil), v.Raw...)
+		// 压成单行：还原写进 SSE 事件时，原文里的格式换行会把 data 行截断。
+		raw = []byte(compactOpenAIResponsesInstructionsRaw(v.Raw))
 	}
 	c.Set(openAIFilePassthroughInstructionsKey, &openAIFilledInstructionsRecord{accountID: accountID, raw: raw})
 }
