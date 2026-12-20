@@ -102,13 +102,14 @@ type geminiInteractionsWatchdog struct {
 	idleLimit time.Duration // 0 表示不检查停顿
 	mu        sync.Mutex
 	lastData  time.Time
+	idleArmed bool // 停顿检查是否已开始（流式从发出请求起，非流式从收到响应头起）
 	reason    string
 	stop      chan struct{}
 	stopOnce  sync.Once
 }
 
-func newGeminiInteractionsWatchdog(clientCtx context.Context, cancel context.CancelFunc, idleLimit time.Duration) *geminiInteractionsWatchdog {
-	w := &geminiInteractionsWatchdog{cancel: cancel, clientCtx: clientCtx, idleLimit: idleLimit, lastData: time.Now(), stop: make(chan struct{})}
+func newGeminiInteractionsWatchdog(clientCtx context.Context, cancel context.CancelFunc, idleLimit time.Duration, armed bool) *geminiInteractionsWatchdog {
+	w := &geminiInteractionsWatchdog{cancel: cancel, clientCtx: clientCtx, idleLimit: idleLimit, lastData: time.Now(), idleArmed: armed, stop: make(chan struct{})}
 	go w.run()
 	return w
 }
@@ -126,13 +127,13 @@ func (w *geminiInteractionsWatchdog) run() {
 				clientGoneAt = now
 			}
 			w.mu.Lock()
-			last := w.lastData
+			last, armed := w.lastData, w.idleArmed
 			w.mu.Unlock()
 			switch {
 			case !clientGoneAt.IsZero() && now.Sub(clientGoneAt) >= geminiInteractionsClientGoneCap:
 				w.fire(geminiInteractionsWatchdogClientCap)
 				return
-			case w.idleLimit > 0 && now.Sub(last) >= w.idleLimit:
+			case armed && w.idleLimit > 0 && now.Sub(last) >= w.idleLimit:
 				w.fire(geminiInteractionsWatchdogIdle)
 				return
 			}
@@ -151,6 +152,28 @@ func (w *geminiInteractionsWatchdog) touch() {
 	w.mu.Lock()
 	w.lastData = time.Now()
 	w.mu.Unlock()
+}
+
+// arm 开始停顿检查（非流式收到响应头后调用）。
+func (w *geminiInteractionsWatchdog) arm() {
+	w.mu.Lock()
+	w.lastData = time.Now()
+	w.idleArmed = true
+	w.mu.Unlock()
+}
+
+// geminiInteractionsTouchReader 在每次读到数据时刷新看门狗，用于非流式响应体的停顿检查。
+type geminiInteractionsTouchReader struct {
+	r  io.Reader
+	wd *geminiInteractionsWatchdog
+}
+
+func (t geminiInteractionsTouchReader) Read(p []byte) (int, error) {
+	n, err := t.r.Read(p)
+	if n > 0 {
+		t.wd.touch()
+	}
+	return n, err
 }
 
 func (w *geminiInteractionsWatchdog) firedReason() string {
@@ -313,14 +336,12 @@ func (s *GeminiMessagesCompatService) ForwardInteractions(ctx context.Context, c
 		upCtx, cancelUp = context.WithCancel(base)
 	}
 	defer cancelUp()
-	idleLimit := time.Duration(0)
-	if in.Stream {
-		idleLimit = geminiInteractionsDefaultIdleLimit
-		if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
-			idleLimit = time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
-		}
+	// 停顿上限：流式从发出请求起检查；非流式要等整轮生成完才有响应头，所以收到响应头后才检查响应体停顿。
+	idleLimit := geminiInteractionsDefaultIdleLimit
+	if s.cfg != nil && s.cfg.Gateway.StreamDataIntervalTimeout > 0 {
+		idleLimit = time.Duration(s.cfg.Gateway.StreamDataIntervalTimeout) * time.Second
 	}
-	wd := newGeminiInteractionsWatchdog(ctx, cancelUp, idleLimit)
+	wd := newGeminiInteractionsWatchdog(ctx, cancelUp, idleLimit, in.Stream)
 	defer wd.close()
 
 	call := &geminiInteractionsCall{s: s, c: c, clientCtx: ctx, upCtx: upCtx, account: account, in: in, wd: wd, start: time.Now()}
@@ -353,6 +374,10 @@ func (s *GeminiMessagesCompatService) ForwardInteractions(ctx context.Context, c
 	maxAttempts := s.geminiMaxAttemptsPerAccount()
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		checkedPolicy = nil
+		if attempt > 1 && call.clientGone() {
+			// 客户端已离开：不再发起新的（可能计费的）上游请求。
+			return nil, errGeminiInteractionsResponseWritten
+		}
 		req, err := buildReq()
 		if err != nil {
 			return nil, s.writeGoogleError(c, http.StatusBadGateway, err.Error())
@@ -379,7 +404,11 @@ func (s *GeminiMessagesCompatService) ForwardInteractions(ctx context.Context, c
 			if attempt < maxAttempts {
 				call.appendUpstreamEvent(resp, respBody, "retry")
 				logger.LegacyPrintf("service.gemini_interactions", "Gemini account %d: interactions upstream status %d, retry %d/%d", account.ID, resp.StatusCode, attempt, maxAttempts)
-				sleepGeminiBackoff(attempt)
+				if !sleepGeminiInteractionsBackoff(ctx, attempt) {
+					// 客户端离开不写；网关超时则上一次是明确错误、未创建会话，写 504。
+					call.writeError(http.StatusGatewayTimeout, geminiInteractionsMsgTimedOut)
+					return nil, errGeminiInteractionsResponseWritten
+				}
 				continue
 			}
 			resp = &http.Response{StatusCode: resp.StatusCode, Header: resp.Header.Clone(), Body: io.NopCloser(bytes.NewReader(respBody))}
@@ -402,7 +431,28 @@ func (s *GeminiMessagesCompatService) ForwardInteractions(ctx context.Context, c
 	if in.Stream && in.Method != http.MethodGet {
 		return call.stream(resp)
 	}
+	wd.arm()
+	resp.Body = struct {
+		io.Reader
+		io.Closer
+	}{geminiInteractionsTouchReader{r: resp.Body, wd: wd}, resp.Body}
 	return call.nonStream(resp)
+}
+
+// sleepGeminiInteractionsBackoff 与 sleepGeminiBackoff 同样的退避时长，但客户端断开时立即返回 false。
+func sleepGeminiInteractionsBackoff(ctx context.Context, attempt int) bool {
+	delay := geminiRetryBaseDelay * time.Duration(1<<uint(attempt-1))
+	if delay > geminiRetryMaxDelay {
+		delay = geminiRetryMaxDelay
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func (call *geminiInteractionsCall) appendUpstreamEvent(resp *http.Response, respBody []byte, kind string) {

@@ -444,3 +444,74 @@ func TestParseGeminiInteractionsSSEEvent(t *testing.T) {
 	ev = parseGeminiInteractionsSSEEvent([]byte("event: error\ndata: not-json\n\n"))
 	require.True(t, ev.isError())
 }
+
+func TestForwardInteractionsNoRetryAfterClientLeavesDuringBackoff(t *testing.T) {
+	clientCtx, cancelClient := context.WithCancel(context.Background())
+	svc, up := newInteractionsTestService(func(req *http.Request, n int) (*http.Response, error) {
+		cancelClient()
+		return interactionsJSONResponse(http.StatusTooManyRequests, `{"error":{"code":429,"message":"slow"}}`), nil
+	})
+	c, _ := newInteractionsTestContext(clientCtx)
+	_, err := svc.ForwardInteractions(clientCtx, c, interactionsTestAccount(), GeminiInteractionsForwardInput{Method: http.MethodPost, Body: []byte(`{}`)})
+	require.ErrorIs(t, err, errGeminiInteractionsResponseWritten)
+	require.EqualValues(t, 1, up.calls.Load(), "no new paid request after the client left")
+}
+
+// interactionsStallingBody 先吐一段数据，然后阻塞到上游 ctx 被取消。
+type interactionsStallingBody struct {
+	ctx  context.Context
+	sent bool
+}
+
+func (b *interactionsStallingBody) Read(p []byte) (int, error) {
+	if !b.sent {
+		b.sent = true
+		return copy(p, `{"id":"int_`), nil
+	}
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func TestForwardInteractionsNonStreamBodyStallTimesOut(t *testing.T) {
+	oldTick := geminiInteractionsWatchdogTick
+	geminiInteractionsWatchdogTick = 10 * time.Millisecond
+	t.Cleanup(func() { geminiInteractionsWatchdogTick = oldTick })
+	for _, method := range []string{http.MethodPost, http.MethodGet} {
+		t.Run(method, func(t *testing.T) {
+			svc, _ := newInteractionsTestService(func(req *http.Request, _ int) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}},
+					Body: io.NopCloser(&interactionsStallingBody{ctx: req.Context()})}, nil
+			})
+			svc.cfg.Gateway.StreamDataIntervalTimeout = 1
+			c, rec := newInteractionsTestContext(context.Background())
+			done := make(chan error, 1)
+			go func() {
+				_, err := svc.ForwardInteractions(c.Request.Context(), c, interactionsTestAccount(), GeminiInteractionsForwardInput{Method: method, InteractionID: "int_x", Body: []byte(`{}`)})
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				require.Error(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("stalled body must not block forever")
+			}
+			require.Equal(t, http.StatusGatewayTimeout, rec.Code)
+			require.Contains(t, rec.Body.String(), geminiInteractionsMsgStalled)
+		})
+	}
+}
+
+func TestForwardInteractionsNonStreamSlowHeadersAreNotIdle(t *testing.T) {
+	oldTick := geminiInteractionsWatchdogTick
+	geminiInteractionsWatchdogTick = 10 * time.Millisecond
+	t.Cleanup(func() { geminiInteractionsWatchdogTick = oldTick })
+	svc, _ := newInteractionsTestService(func(req *http.Request, _ int) (*http.Response, error) {
+		time.Sleep(1500 * time.Millisecond) // 非流式整轮生成完才回响应头
+		return interactionsJSONResponse(http.StatusOK, interactionsOKBody), nil
+	})
+	svc.cfg.Gateway.StreamDataIntervalTimeout = 1
+	c, rec := newInteractionsTestContext(context.Background())
+	_, err := svc.ForwardInteractions(c.Request.Context(), c, interactionsTestAccount(), GeminiInteractionsForwardInput{Method: http.MethodPost, Body: []byte(`{}`)})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, rec.Code)
+}
