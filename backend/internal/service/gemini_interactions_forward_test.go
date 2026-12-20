@@ -617,3 +617,36 @@ func TestForwardInteractionsStreamNullErrorFieldIsNotRejection(t *testing.T) {
 		})
 	}
 }
+
+func TestForwardInteractionsStreamTruncatedErrorEventIsUnknownOutcome(t *testing.T) {
+	for name, body := range map[string]string{
+		"error name with half json": "event: error\ndata: {\"error\":",
+		"error name only":           "event: error\n",
+		"half error data":           "data: {\"error\":{\"code\":503,\"message\":\"x\"}}",
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc, up := newInteractionsTestService(func(req *http.Request, _ int) (*http.Response, error) {
+				return interactionsSSEResponse(strings.NewReader(body)), nil
+			})
+			c, rec := newInteractionsTestContext(context.Background())
+			_, err := svc.ForwardInteractions(c.Request.Context(), c, interactionsTestAccount(), GeminiInteractionsForwardInput{Method: http.MethodPost, Stream: true, Body: []byte(`{}`),
+				OnInteractionID: func(context.Context, string) error { return nil }})
+			var unknown *GeminiInteractionUnknownOutcomeError
+			require.ErrorAs(t, err, &unknown)
+			require.Equal(t, http.StatusBadGateway, rec.Code)
+			require.EqualValues(t, 1, up.calls.Load())
+		})
+	}
+}
+
+func TestForwardInteractionsStreamTrailingPartialAfterCommitIsPassedThrough(t *testing.T) {
+	body := "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_q\"}}\n\ndata: {\"event_type\":\"step.de"
+	svc, _ := newInteractionsTestService(func(req *http.Request, _ int) (*http.Response, error) {
+		return interactionsSSEResponse(strings.NewReader(body)), nil
+	})
+	c, rec := newInteractionsTestContext(context.Background())
+	_, err := svc.ForwardInteractions(c.Request.Context(), c, interactionsTestAccount(), GeminiInteractionsForwardInput{Method: http.MethodPost, Stream: true, Body: []byte(`{}`),
+		OnInteractionID: func(context.Context, string) error { return nil }})
+	require.NoError(t, err)
+	require.Equal(t, body, rec.Body.String())
+}
