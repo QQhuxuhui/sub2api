@@ -386,18 +386,30 @@ func (s *GeminiMessagesCompatService) ForwardInteractions(ctx context.Context, c
 		if err != nil {
 			return nil, call.transportError(err)
 		}
+		// 收到响应头后，任何读体（含错误体）都受停顿检查：按实际读到的字节刷新看门狗。
+		wd.arm()
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{geminiInteractionsTouchReader{r: resp.Body, wd: wd}, resp.Body}
 		if in.Method == http.MethodGet && resp.StatusCode == http.StatusNotFound {
 			break
 		}
 		checked, rebuilt := s.checkErrorPolicyInLoop(upCtx, account, resp, in.MappedModel)
 		resp = rebuilt
 		checkedPolicy = checked
+		if upCtx.Err() != nil {
+			return nil, call.cancelOutcome()
+		}
 		if checked != nil && *checked != ErrorPolicyNone {
 			break
 		}
 		if resp.StatusCode >= 400 && s.shouldRetryGeminiUpstreamError(account, resp.StatusCode) {
 			respBody := s.readUpstreamErrorBody(resp)
 			_ = resp.Body.Close()
+			if upCtx.Err() != nil {
+				return nil, call.cancelOutcome()
+			}
 			if resp.StatusCode == http.StatusTooManyRequests {
 				s.handleGeminiUpstreamError(upCtx, account, resp.StatusCode, resp.Header, respBody)
 			}
@@ -431,11 +443,6 @@ func (s *GeminiMessagesCompatService) ForwardInteractions(ctx context.Context, c
 	if in.Stream && in.Method != http.MethodGet {
 		return call.stream(resp)
 	}
-	wd.arm()
-	resp.Body = struct {
-		io.Reader
-		io.Closer
-	}{geminiInteractionsTouchReader{r: resp.Body, wd: wd}, resp.Body}
 	return call.nonStream(resp)
 }
 
@@ -508,6 +515,9 @@ func (call *geminiInteractionsCall) transportError(err error) error {
 func (call *geminiInteractionsCall) errorResponse(resp *http.Response, checkedPolicy *ErrorPolicyResult) error {
 	s, c, account := call.s, call.c, call.account
 	respBody := s.readUpstreamErrorBody(resp)
+	if call.upCtx.Err() != nil {
+		return call.cancelOutcome()
+	}
 	if call.in.Method == http.MethodGet && resp.StatusCode == http.StatusNotFound {
 		contentType := resp.Header.Get("Content-Type")
 		if contentType == "" {

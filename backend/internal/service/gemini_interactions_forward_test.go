@@ -515,3 +515,69 @@ func TestForwardInteractionsNonStreamSlowHeadersAreNotIdle(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, rec.Code)
 }
+
+func TestForwardInteractionsErrorBodyStallTimesOut(t *testing.T) {
+	oldTick := geminiInteractionsWatchdogTick
+	geminiInteractionsWatchdogTick = 10 * time.Millisecond
+	t.Cleanup(func() { geminiInteractionsWatchdogTick = oldTick })
+	for name, tc := range map[string]struct {
+		method string
+		status int
+	}{"post 500": {http.MethodPost, http.StatusInternalServerError}, "get 404": {http.MethodGet, http.StatusNotFound}, "post 400": {http.MethodPost, http.StatusBadRequest}} {
+		t.Run(name, func(t *testing.T) {
+			svc, up := newInteractionsTestService(func(req *http.Request, _ int) (*http.Response, error) {
+				return &http.Response{StatusCode: tc.status, Header: http.Header{"Content-Type": []string{"application/json"}},
+					Body: io.NopCloser(&interactionsStallingBody{ctx: req.Context()})}, nil
+			})
+			svc.cfg.Gateway.StreamDataIntervalTimeout = 1
+			c, rec := newInteractionsTestContext(context.Background())
+			done := make(chan error, 1)
+			go func() {
+				_, err := svc.ForwardInteractions(c.Request.Context(), c, interactionsTestAccount(), GeminiInteractionsForwardInput{Method: tc.method, InteractionID: "int_x", Body: []byte(`{}`)})
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				require.Error(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("stalled error body must not block forever")
+			}
+			require.Equal(t, http.StatusGatewayTimeout, rec.Code)
+			require.EqualValues(t, 1, up.calls.Load())
+		})
+	}
+}
+
+// trickleSSEBody 每 100ms 吐一小段同一行，整行耗时超过停顿上限也不算停顿。
+type trickleSSEBody struct {
+	chunks []string
+}
+
+func (b *trickleSSEBody) Read(p []byte) (int, error) {
+	if len(b.chunks) == 0 {
+		return 0, io.EOF
+	}
+	time.Sleep(100 * time.Millisecond)
+	n := copy(p, b.chunks[0])
+	b.chunks = b.chunks[1:]
+	return n, nil
+}
+
+func TestForwardInteractionsStreamTrickledLineIsNotIdle(t *testing.T) {
+	oldTick := geminiInteractionsWatchdogTick
+	geminiInteractionsWatchdogTick = 10 * time.Millisecond
+	t.Cleanup(func() { geminiInteractionsWatchdogTick = oldTick })
+	line := "data: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_t\"}}\n\n"
+	var chunks []string
+	for i := 0; i < len(line); i += 4 {
+		chunks = append(chunks, line[i:min(i+4, len(line))])
+	}
+	svc, _ := newInteractionsTestService(func(req *http.Request, _ int) (*http.Response, error) {
+		return interactionsSSEResponse(&trickleSSEBody{chunks: chunks}), nil
+	})
+	svc.cfg.Gateway.StreamDataIntervalTimeout = 1
+	c, rec := newInteractionsTestContext(context.Background())
+	_, err := svc.ForwardInteractions(c.Request.Context(), c, interactionsTestAccount(), GeminiInteractionsForwardInput{Method: http.MethodPost, Stream: true, Body: []byte(`{}`)})
+	require.NoError(t, err)
+	require.Equal(t, line, rec.Body.String())
+}
