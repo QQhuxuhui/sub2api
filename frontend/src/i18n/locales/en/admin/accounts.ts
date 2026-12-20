@@ -902,6 +902,8 @@ export default {
       poolModeRetryStatusCodesHint:
         'Comma-separated HTTP status codes (100-599) that trigger same-account retry in pool mode. Leave blank to use defaults ({default}).',
       explicitCacheUpstream: 'Upstream Supports Explicit Caching',
+      geminiInteractions: 'Interactions API',
+      geminiInteractionsHint: 'Enable when the upstream supports /v1beta/interactions; continued interactions stay on this account',
       explicitCacheUpstreamHint: 'Enable only when the upstream is this system with explicit caching support',
       explicitCacheUpstreamInfo:
         'When enabled, this account can create Gemini explicit caches (cachedContents). A cache is only used on this account and never fails over. The upstream must route each cache to the account that created it; account-pool gateways or upstreams without explicit caching support will make caches unreliable.',

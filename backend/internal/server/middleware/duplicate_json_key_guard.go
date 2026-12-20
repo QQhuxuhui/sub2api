@@ -241,7 +241,7 @@ func rejectDuplicateJSONKey(c *gin.Context, reason, jsonPath string, truncated b
 func writeDuplicateJSONKeyError(c *gin.Context, message, code string) {
 	route := c.FullPath()
 	switch {
-	case strings.HasPrefix(route, "/v1beta") || strings.HasPrefix(route, "/antigravity/v1beta"):
+	case IsGeminiNativePath(route):
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{
 			"code":    http.StatusBadRequest,
 			"message": message,

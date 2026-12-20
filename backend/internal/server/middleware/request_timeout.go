@@ -58,7 +58,7 @@ func timeoutErrorBody(path string, seconds int) gin.H {
 		seconds,
 	)
 	switch {
-	case strings.HasPrefix(path, "/v1beta/") || strings.HasPrefix(path, "/antigravity/v1beta/"):
+	case strings.HasPrefix(path, "/v1beta/") || strings.HasPrefix(path, "/antigravity/v1beta/") || IsGeminiInteractionsV1Path(path):
 		return gin.H{
 			"error": gin.H{
 				"code":    http.StatusGatewayTimeout,

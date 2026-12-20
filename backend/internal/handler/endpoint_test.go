@@ -461,3 +461,10 @@ func TestGetUpstreamEndpoint_FullFlow(t *testing.T) {
 	got := GetUpstreamEndpoint(c, service.PlatformOpenAI)
 	require.Equal(t, "/v1/responses/compact", got)
 }
+
+func TestNormalizeInboundEndpoint_GeminiInteractions(t *testing.T) {
+	for _, path := range []string{"/v1beta/interactions", "/v1beta/interactions/int_1", "/v1/interactions", "/v1/interactions/int_1"} {
+		require.Equal(t, EndpointGeminiInteractions, NormalizeInboundEndpoint(path), path)
+	}
+	require.Equal(t, EndpointGeminiInteractions, DeriveUpstreamEndpoint(EndpointGeminiInteractions, "", service.PlatformGemini))
+}

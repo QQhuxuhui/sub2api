@@ -54,6 +54,8 @@ type GatewayHandler struct {
 	securityAuditCoordinator  *securityaudit.Coordinator
 	// geminiCachedContentService 管理 Gemini 显式缓存；为 nil 时相关接口不可用。
 	geminiCachedContentService *service.GeminiCachedContentService
+	// geminiInteractionBindings 存储 Interactions 会话→账号绑定；为 nil 时 Interactions 接口不可用。
+	geminiInteractionBindings service.GeminiInteractionBindingCache
 	// anthropicFailoverPolicyService 提供分组的换号规则表与换号统计；为 nil 时等同全部分组未启用。
 	anthropicFailoverPolicyService *service.AnthropicFailoverPolicyService
 	concurrencyHelper              *ConcurrencyHelper

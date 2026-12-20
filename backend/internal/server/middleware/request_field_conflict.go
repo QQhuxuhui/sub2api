@@ -80,7 +80,7 @@ func writeGatewayInvalidRequest(c *gin.Context, status int, message string) {
 		path = c.Request.URL.Path
 	}
 	switch {
-	case strings.HasPrefix(path, "/v1beta") || strings.HasPrefix(path, "/antigravity/v1beta"):
+	case IsGeminiNativePath(path):
 		GoogleErrorWriter(c, status, message)
 	case strings.Contains(path, "/messages"):
 		c.JSON(status, gin.H{

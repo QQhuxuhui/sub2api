@@ -57,6 +57,8 @@ func TestEveryGatewayPOSTRouteIsClassifiedForPromptAuditCoverage(t *testing.T) {
 		"/images/batches/:id/cancel": "control-plane cancellation with no user prompt",
 		"/stt":                       "speech transcription is not a text-generation prompt",
 		"/custom-voices":             "voice profile management has no model prompt",
+		// Gemini 原生 Interactions 首版未接内容审核（tom 未启用审核，用户决策）；接入时移到 audited。
+		"/interactions": "gemini interactions passthrough: content audit not integrated in first version (user decision, tracked as follow-up)",
 	}
 
 	unclassified := make([]string, 0)

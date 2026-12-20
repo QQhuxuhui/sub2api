@@ -412,6 +412,27 @@ func RegisterGatewayRoutes(
 		gemini.GET("/cachedContents/:cacheID", h.Gateway.GeminiCachedContentsGet)
 		gemini.PATCH("/cachedContents/:cacheID", h.Gateway.GeminiCachedContentsPatch)
 		gemini.DELETE("/cachedContents/:cacheID", h.Gateway.GeminiCachedContentsDelete)
+		// 原生 Interactions：会话由网关绑定到创建它的账号，续接与查询只走该账号。
+		gemini.POST("/interactions", h.Gateway.GeminiInteractionsCreate)
+		gemini.GET("/interactions/:interactionID", h.Gateway.GeminiInteractionsGet)
+	}
+	// /v1 下的 Interactions 别名：与 /v1beta 逐条同链（测试核对两组一致），不继承 /v1 的 OpenAI/Anthropic 鉴权。
+	geminiInteractionsV1 := r.Group("/v1/interactions")
+	geminiInteractionsV1.Use(bodyLimit)
+	geminiInteractionsV1.Use(clientRequestID)
+	geminiInteractionsV1.Use(opsErrorLogger)
+	geminiInteractionsV1.Use(requestTimeout)
+	geminiInteractionsV1.Use(endpointNorm)
+	geminiInteractionsV1.Use(middleware.APIKeyAuthWithSubscriptionGoogle(apiKeyService, subscriptionService, cfg))
+	geminiInteractionsV1.Use(groupModelAllowlist)
+	geminiInteractionsV1.Use(rejectConflictingFields)
+	geminiInteractionsV1.Use(compositeGeminiTarget)
+	geminiInteractionsV1.Use(requireGroupGoogle)
+	geminiInteractionsV1.Use(requestTimeoutUserOverride)
+	geminiInteractionsV1.Use(requestTimeoutFinalizer)
+	{
+		geminiInteractionsV1.POST("", h.Gateway.GeminiInteractionsCreate)
+		geminiInteractionsV1.GET("/:interactionID", h.Gateway.GeminiInteractionsGet)
 	}
 
 	// OpenAI Responses API（不带v1前缀的别名）— auto-route based on group platform

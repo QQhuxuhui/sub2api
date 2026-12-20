@@ -635,6 +635,27 @@
           </div>
         </div>
 
+        <!-- Gemini Interactions 开关：仅 Gemini API Key 账号 -->
+        <div
+          v-if="account.platform === 'gemini' && account.type === 'apikey'"
+          class="border-t border-gray-200 pt-4 dark:border-dark-600"
+          data-testid="gemini-interactions-section"
+        >
+          <div class="flex items-center justify-between gap-4">
+            <div>
+              <label class="input-label mb-0">{{ t('admin.accounts.geminiInteractions') }}</label>
+              <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                {{ t('admin.accounts.geminiInteractionsHint') }}
+              </p>
+            </div>
+            <Toggle
+              v-model="geminiInteractionsEnabled"
+              data-testid="gemini-interactions-toggle"
+              :aria-label="t('admin.accounts.geminiInteractions')"
+            />
+          </div>
+        </div>
+
         <!-- Custom Error Codes Section -->
         <div class="border-t border-gray-200 pt-4 dark:border-dark-600">
           <div class="mb-3 flex items-center justify-between">
@@ -3898,6 +3919,7 @@ const DEFAULT_POOL_MODE_RETRY_STATUS_CODES = [401, 403, 429]
 const GROK_CLIENT_TOOL_CACHE_EXTRA_KEY = 'grok_client_tool_cache_enabled'
 const poolModeEnabled = ref(false)
 const explicitCacheUpstreamEnabled = ref(false)
+const geminiInteractionsEnabled = ref(false)
 const explicitCacheUpstreamMaxTTL = ref<string | number>('')
 const poolModeRetryCount = ref(DEFAULT_POOL_MODE_RETRY_COUNT)
 const poolModeRetryStatusCodesInput = ref('')
@@ -5065,6 +5087,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     poolModeRetryStatusCodesInput.value = formatPoolModeRetryStatusCodes(credentials.pool_mode_retry_status_codes)
 
     explicitCacheUpstreamEnabled.value = credentials.explicit_cache_upstream === true
+    geminiInteractionsEnabled.value = credentials.gemini_interactions_enabled === true
     explicitCacheUpstreamMaxTTL.value =
       normalizeExplicitCacheUpstreamMaxTTL(credentials.explicit_cache_upstream_max_ttl_seconds) ?? ''
 
@@ -5144,6 +5167,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     poolModeRetryStatusCodesInput.value = ''
     explicitCacheUpstreamEnabled.value = false
     explicitCacheUpstreamMaxTTL.value = ''
+    geminiInteractionsEnabled.value = false
     customErrorCodesEnabled.value = false
     selectedErrorCodes.value = []
   }
@@ -5905,6 +5929,12 @@ const handleSubmit = async () => {
         props.account.platform === 'gemini' && !isOfficialGeminiBaseUrl(editBaseUrl.value) && explicitCacheUpstreamEnabled.value,
         explicitCacheUpstreamMaxTTL.value
       )
+
+      if (props.account.platform === 'gemini' && props.account.type === 'apikey' && geminiInteractionsEnabled.value) {
+        newCredentials.gemini_interactions_enabled = true
+      } else {
+        delete newCredentials.gemini_interactions_enabled
+      }
 
       // Add custom error codes if enabled
       if (customErrorCodesEnabled.value) {

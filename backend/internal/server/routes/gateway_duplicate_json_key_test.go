@@ -28,7 +28,7 @@ func TestGatewayRoutesRejectDuplicateJSONKeysOnEveryBodyRoute(t *testing.T) {
 		}
 		// The Google API key groups authenticate through services this router
 		// does not wire; their mounting is asserted from source below.
-		if strings.HasPrefix(r.Path, "/v1beta") || strings.HasPrefix(r.Path, "/antigravity/v1beta") {
+		if strings.HasPrefix(r.Path, "/v1beta") || strings.HasPrefix(r.Path, "/antigravity/v1beta") || strings.HasPrefix(r.Path, "/v1/interactions") {
 			continue
 		}
 		path := concreteRoutePath(r.Path)
@@ -57,7 +57,7 @@ func TestGatewayRoutesDuplicateJSONKeyGuardMountedOnEveryChain(t *testing.T) {
 
 	require.Regexp(t, regexp.MustCompile(regexp.QuoteMeta(`requestTimeoutFinalizer := middleware.WithDuplicateJSONKeyGuard(middleware.RequestTimeoutFinalizer(),`)), source)
 
-	for _, group := range []string{"gateway", "gemini", "antigravityV1", "antigravityV1Beta"} {
+	for _, group := range []string{"gateway", "gemini", "geminiInteractionsV1", "antigravityV1", "antigravityV1Beta"} {
 		require.Containsf(t, source, group+".Use(requestTimeoutFinalizer)", "%s must mount the guarded finalizer", group)
 	}
 	require.Regexp(t, regexp.MustCompile(`codexDirect\.Use\([^\n]*\brequestTimeoutFinalizer\)`), source)

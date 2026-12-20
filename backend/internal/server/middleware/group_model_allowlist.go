@@ -149,7 +149,7 @@ func groupModelAllowlistErrorWriter(c *gin.Context) GatewayErrorWriter {
 		path = c.Request.URL.Path
 	}
 	switch {
-	case strings.HasPrefix(path, "/v1beta") || strings.HasPrefix(path, "/antigravity/v1beta"):
+	case IsGeminiNativePath(path):
 		return GoogleErrorWriter
 	case strings.Contains(path, "/messages"):
 		return AnthropicErrorWriter
