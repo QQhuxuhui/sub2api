@@ -154,6 +154,14 @@ func (w *geminiInteractionsWatchdog) touch() {
 	w.mu.Unlock()
 }
 
+// reset 为新一次上游请求重新计时：流式从发出起检查，非流式等到收到响应头再检查。
+func (w *geminiInteractionsWatchdog) reset(armed bool) {
+	w.mu.Lock()
+	w.lastData = time.Now()
+	w.idleArmed = armed
+	w.mu.Unlock()
+}
+
 // arm 开始停顿检查（非流式收到响应头后调用）。
 func (w *geminiInteractionsWatchdog) arm() {
 	w.mu.Lock()
@@ -378,6 +386,7 @@ func (s *GeminiMessagesCompatService) ForwardInteractions(ctx context.Context, c
 			// 客户端已离开：不再发起新的（可能计费的）上游请求。
 			return nil, errGeminiInteractionsResponseWritten
 		}
+		wd.reset(in.Stream)
 		req, err := buildReq()
 		if err != nil {
 			return nil, s.writeGoogleError(c, http.StatusBadGateway, err.Error())
@@ -416,6 +425,7 @@ func (s *GeminiMessagesCompatService) ForwardInteractions(ctx context.Context, c
 			if attempt < maxAttempts {
 				call.appendUpstreamEvent(resp, respBody, "retry")
 				logger.LegacyPrintf("service.gemini_interactions", "Gemini account %d: interactions upstream status %d, retry %d/%d", account.ID, resp.StatusCode, attempt, maxAttempts)
+				wd.reset(false) // 退避期间不计停顿
 				if !sleepGeminiInteractionsBackoff(ctx, attempt) {
 					// 客户端离开不写；网关超时则上一次是明确错误、未创建会话，写 504。
 					call.writeError(http.StatusGatewayTimeout, geminiInteractionsMsgTimedOut)
@@ -673,8 +683,20 @@ func parseGeminiInteractionsSSEEvent(raw []byte) geminiInteractionsSSEEvent {
 	return ev
 }
 
+// isError 只认明确的错误事件：event_type/event 为 error，或带非空的 error 对象/字符串（null、false、{} 不算）。
 func (ev geminiInteractionsSSEEvent) isError() bool {
-	return ev.eventType == "error" || ev.data.Get("error").Exists()
+	if ev.eventType == "error" {
+		return true
+	}
+	e := ev.data.Get("error")
+	switch {
+	case e.IsObject():
+		return len(e.Map()) > 0
+	case e.Type == gjson.String:
+		return strings.TrimSpace(e.Str) != ""
+	default:
+		return false
+	}
 }
 
 func isBlankSSELine(line []byte) bool {
