@@ -823,12 +823,12 @@ func (call *geminiInteractionsCall) stream(resp *http.Response) (*ForwardResult,
 			}
 		}
 		if err != nil {
-			if err == io.EOF && eventBuf.Len() > 0 && len(bytes.TrimSpace(eventBuf.Bytes())) > 0 {
-				raw := append(append([]byte(nil), eventBuf.Bytes()...), '\n', '\n')
-				eventBuf.Reset()
-				if herr := handle(raw); herr != nil {
-					return nil, herr
+			if eventBuf.Len() > 0 && len(bytes.TrimSpace(eventBuf.Bytes())) > 0 {
+				// 没有结束分隔符的残缺事件：不解析、不据此判定创建或拒绝（结果未知）；已提交时原样透传。
+				if committed {
+					write(append([]byte(nil), eventBuf.Bytes()...))
 				}
+				eventBuf.Reset()
 			}
 			if err != io.EOF {
 				readErr = err
