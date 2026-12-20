@@ -458,7 +458,8 @@ func (h *GatewayHandler) GeminiInteractionsCreate(c *gin.Context) {
 		if !req.StoreDisabled {
 			newBinding := service.GeminiInteractionBinding{AccountID: account.ID, UserID: authSubject.UserID, GroupID: derefGroupIDValue(apiKey.GroupID)}
 			onID = func(ctx context.Context, id string) error {
-				persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), geminiInteractionsBindPersistTimeout)
+				// ctx 已脱离客户端取消但保留网关截止时间；绑定写入不得越过它。
+				persistCtx, cancel := context.WithTimeout(ctx, geminiInteractionsBindPersistTimeout)
 				defer cancel()
 				return h.geminiInteractionBindings.Set(persistCtx, id, newBinding, service.GeminiInteractionBindingTTL)
 			}

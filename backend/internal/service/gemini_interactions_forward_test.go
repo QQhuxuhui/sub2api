@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -649,4 +650,98 @@ func TestForwardInteractionsStreamTrailingPartialAfterCommitIsPassedThrough(t *t
 		OnInteractionID: func(context.Context, string) error { return nil }})
 	require.NoError(t, err)
 	require.Equal(t, body, rec.Body.String())
+}
+
+func TestForwardInteractionsStreamErrorThenTruncatedCreatedIsUnknownOutcome(t *testing.T) {
+	body := "data: {\"event_type\":\"error\"}\n\ndata: {\"event_type\":\"interaction.created\",\"interaction\":{\"id\":\"int_1\"}}\n"
+	svc, up := newInteractionsTestService(func(req *http.Request, _ int) (*http.Response, error) {
+		return interactionsSSEResponse(strings.NewReader(body)), nil
+	})
+	c, rec := newInteractionsTestContext(context.Background())
+	_, err := svc.ForwardInteractions(c.Request.Context(), c, interactionsTestAccount(), GeminiInteractionsForwardInput{Method: http.MethodPost, Stream: true, Body: []byte(`{}`),
+		OnInteractionID: func(context.Context, string) error { return nil }})
+	var unknown *GeminiInteractionUnknownOutcomeError
+	require.ErrorAs(t, err, &unknown)
+	require.Equal(t, http.StatusBadGateway, rec.Code)
+	require.EqualValues(t, 1, up.calls.Load())
+}
+
+func TestForwardInteractionsBindFinishingAfterDeadlineIsNotBilled(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%v", stream), func(t *testing.T) {
+			svc, _ := newInteractionsTestService(func(req *http.Request, _ int) (*http.Response, error) {
+				if stream {
+					return interactionsSSEResponse(strings.NewReader("data: {\"event_type\":\"interaction.completed\",\"interaction\":{\"id\":\"int_late\",\"usage\":{\"total_input_tokens\":9}}}\n\n")), nil
+				}
+				return interactionsJSONResponse(http.StatusOK, interactionsOKBody), nil
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			c, rec := newInteractionsTestContext(ctx)
+			res, err := svc.ForwardInteractions(ctx, c, interactionsTestAccount(), GeminiInteractionsForwardInput{Method: http.MethodPost, Stream: stream, Body: []byte(`{}`),
+				OnInteractionID: func(context.Context, string) error {
+					time.Sleep(100 * time.Millisecond) // 绑定写完时网关已超时
+					return nil
+				}})
+			require.Nil(t, res, "no successful result means no billing")
+			var unknown *GeminiInteractionUnknownOutcomeError
+			require.ErrorAs(t, err, &unknown)
+			require.Equal(t, http.StatusGatewayTimeout, rec.Code)
+		})
+	}
+}
+
+type interactionsCloseTracker struct {
+	io.Reader
+	closed atomic.Bool
+}
+
+func (b *interactionsCloseTracker) Close() error { b.closed.Store(true); return nil }
+
+func TestForwardInteractionsSuccessRacingDeadlineClosesBody(t *testing.T) {
+	body := &interactionsCloseTracker{Reader: strings.NewReader(interactionsOKBody)}
+	svc, _ := newInteractionsTestService(func(req *http.Request, _ int) (*http.Response, error) {
+		<-req.Context().Done() // 响应恰在截止后到达
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: body}, nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	c, rec := newInteractionsTestContext(ctx)
+	_, err := svc.ForwardInteractions(ctx, c, interactionsTestAccount(), GeminiInteractionsForwardInput{Method: http.MethodPost, Body: []byte(`{}`)})
+	var unknown *GeminiInteractionUnknownOutcomeError
+	require.ErrorAs(t, err, &unknown)
+	require.Equal(t, http.StatusGatewayTimeout, rec.Code)
+	require.True(t, body.closed.Load(), "upstream body must be closed")
+}
+
+type interactionsErrAfterReader struct {
+	prefix string
+	done   bool
+}
+
+func (r *interactionsErrAfterReader) Read(p []byte) (int, error) {
+	if !r.done {
+		r.done = true
+		return copy(p, r.prefix), nil
+	}
+	return 0, io.ErrUnexpectedEOF
+}
+
+func TestForwardInteractionsGet404IncompleteBodyIs502(t *testing.T) {
+	cases := map[string]func() io.Reader{
+		"too large":  func() io.Reader { return strings.NewReader(`{"error":"` + strings.Repeat("x", 2048) + `"}`) },
+		"read error": func() io.Reader { return &interactionsErrAfterReader{prefix: `{"error":{"code":404`} },
+	}
+	for name, mk := range cases {
+		t.Run(name, func(t *testing.T) {
+			svc, _ := newInteractionsTestService(func(req *http.Request, _ int) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(mk())}, nil
+			})
+			svc.cfg.Gateway.UpstreamResponseReadMaxBytes = 1024
+			c, rec := newInteractionsTestContext(context.Background())
+			_, err := svc.ForwardInteractions(c.Request.Context(), c, interactionsTestAccount(), GeminiInteractionsForwardInput{Method: http.MethodGet, InteractionID: "int_x"})
+			require.Error(t, err)
+			require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
+		})
+	}
 }
