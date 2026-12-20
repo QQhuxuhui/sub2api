@@ -41,7 +41,9 @@ func TestIsIntentRoutableRequest(t *testing.T) {
 		require.True(t, isIntentRoutableRequest(newReq(http.MethodPost, path, "application/json; charset=utf-8")), path)
 	}
 	for _, path := range []string{"/v1/messages/count_tokens", "/v1/images/generations", "/v1/embeddings", "/v1/models",
-		"/v1beta/models/gemini-2.5-pro:countTokens", "/v1/audio/speech"} {
+		"/v1beta/models/gemini-2.5-pro:countTokens", "/v1/audio/speech",
+		// Gemini Interactions 两个入口不参与意图路由（会话绑定账号）。
+		"/v1beta/interactions", "/v1/interactions"} {
 		require.False(t, isIntentRoutableRequest(newReq(http.MethodPost, path, "application/json")), path)
 	}
 	require.False(t, isIntentRoutableRequest(newReq(http.MethodGet, "/v1/messages", "application/json")))

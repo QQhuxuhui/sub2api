@@ -194,3 +194,20 @@ func TestSchedulerMetadataAccountDropsInvalidUpstreamBillingProbe(t *testing.T) 
 		require.NotContains(t, metadata.Extra, service.UpstreamBillingProbeExtraKey)
 	}
 }
+
+// 调度快照投影必须保留 Interactions 开关：漏掉时首轮选号会把已开启的账号全部排除。
+func TestSchedulerMetadataAccountKeepsGeminiInteractionsSwitch(t *testing.T) {
+	build := func(creds map[string]any) *service.Account {
+		acc := buildSchedulerMetadataAccount(service.Account{
+			ID: 1, Platform: service.PlatformGemini, Type: service.AccountTypeAPIKey, Credentials: creds,
+		})
+		return &acc
+	}
+	require.True(t, service.IsGeminiInteractionsAccount(build(map[string]any{
+		"api_key": "k", "base_url": "https://gw.example.com", service.GeminiInteractionsCredentialKey: true,
+	})))
+	require.False(t, service.IsGeminiInteractionsAccount(build(map[string]any{
+		"api_key": "k", service.GeminiInteractionsCredentialKey: false,
+	})))
+	require.False(t, service.IsGeminiInteractionsAccount(build(map[string]any{"api_key": "k"})))
+}

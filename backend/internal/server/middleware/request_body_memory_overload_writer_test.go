@@ -41,6 +41,8 @@ func TestRequestBodyMemoryOverloadErrorShapeByProtocol(t *testing.T) {
 	}{
 		{"/v1beta/models/gemini-pro:generateContent", GoogleErrorWriter},
 		{"/antigravity/v1beta/models/x:streamGenerateContent", GoogleErrorWriter},
+		{"/v1beta/interactions", GoogleErrorWriter},
+		{"/v1/interactions", GoogleErrorWriter},
 		{"/v1/messages", AnthropicErrorWriter},
 	} {
 		t.Run(tt.path, func(t *testing.T) {

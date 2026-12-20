@@ -124,7 +124,7 @@ func classifyBodyBufferEntrance(method, fullPath string, webSocketHandshake bool
 	if method == http.MethodGet && webSocketHandshake {
 		return bodyobs.FamilyWS, false
 	}
-	if strings.HasPrefix(fullPath, "/v1beta") || strings.HasPrefix(fullPath, "/antigravity") {
+	if strings.HasPrefix(fullPath, "/v1beta") || strings.HasPrefix(fullPath, "/antigravity") || middleware.IsGeminiInteractionsV1Path(fullPath) {
 		return bodyobs.FamilyGoogle, false
 	}
 	switch method {

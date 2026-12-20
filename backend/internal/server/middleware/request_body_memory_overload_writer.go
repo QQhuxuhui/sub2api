@@ -23,7 +23,7 @@ func writeRequestBodyMemoryOverload(c *gin.Context, message string) {
 		path = c.Request.URL.Path
 	}
 	switch {
-	case strings.HasPrefix(path, "/v1beta") || strings.HasPrefix(path, "/antigravity/v1beta"):
+	case IsGeminiNativePath(path):
 		GoogleErrorWriter(c, http.StatusServiceUnavailable, message)
 	case strings.Contains(path, "/messages"):
 		AnthropicErrorWriter(c, http.StatusServiceUnavailable, message)

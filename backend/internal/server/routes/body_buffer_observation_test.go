@@ -337,6 +337,10 @@ func TestClassifyBodyBufferEntrance(t *testing.T) {
 		{http.MethodPost, "/v1beta/models/*modelAction", false, bodyobs.FamilyGoogle, false},
 		{http.MethodGet, "/v1beta/models", false, bodyobs.FamilyGoogle, false},
 		{http.MethodPost, "/antigravity/v1beta/models/*modelAction", false, bodyobs.FamilyGoogle, false},
+		{http.MethodPost, "/v1beta/interactions", false, bodyobs.FamilyGoogle, false},
+		{http.MethodGet, "/v1beta/interactions/:interactionID", false, bodyobs.FamilyGoogle, false},
+		{http.MethodPost, "/v1/interactions", false, bodyobs.FamilyGoogle, false},
+		{http.MethodGet, "/v1/interactions/:interactionID", false, bodyobs.FamilyGoogle, false},
 		{http.MethodPost, "", false, bodyobs.FamilyHTTPBody, false},
 	}
 	for _, tc := range cases {
@@ -358,7 +362,7 @@ func TestBodyBufferClassificationOverRegisteredRoutes(t *testing.T) {
 		if retry {
 			retryCovered = append(retryCovered, route.Path)
 		}
-		isGoogle := strings.HasPrefix(route.Path, "/v1beta") || strings.HasPrefix(route.Path, "/antigravity")
+		isGoogle := strings.HasPrefix(route.Path, "/v1beta") || strings.HasPrefix(route.Path, "/antigravity") || middleware.IsGeminiInteractionsV1Path(route.Path)
 		require.Equal(t, isGoogle, family == bodyobs.FamilyGoogle, route.Path)
 		if !isGoogle && route.Method != http.MethodGet && route.Method != http.MethodHead && route.Method != http.MethodOptions {
 			require.Equal(t, bodyobs.FamilyHTTPBody, family, "%s %s", route.Method, route.Path)

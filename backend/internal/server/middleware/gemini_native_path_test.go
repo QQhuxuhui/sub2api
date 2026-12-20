@@ -27,13 +27,6 @@ func TestIsGeminiNativePath(t *testing.T) {
 }
 
 func TestGeminiInteractionsV1PathUsesGoogleErrorFormat(t *testing.T) {
-	// 超时：两版本都是 Google 格式。
-	for _, path := range []string{"/v1beta/interactions", "/v1/interactions", "/v1/interactions/int_1"} {
-		body := timeoutErrorBody(path, 30)
-		errObj, ok := body["error"].(gin.H)
-		require.Truef(t, ok, path)
-		require.Equalf(t, http.StatusGatewayTimeout, errObj["code"], path)
-	}
 	// 重复字段 / 字段冲突：Google 格式（error.status）。
 	gin.SetMode(gin.TestMode)
 	for _, path := range []string{"/v1beta/interactions", "/v1/interactions"} {

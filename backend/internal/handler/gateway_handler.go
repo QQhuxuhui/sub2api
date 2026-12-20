@@ -56,12 +56,12 @@ type GatewayHandler struct {
 	geminiCachedContentService *service.GeminiCachedContentService
 	// geminiInteractionBindings 存储 Interactions 会话→账号绑定；为 nil 时 Interactions 接口不可用。
 	geminiInteractionBindings service.GeminiInteractionBindingCache
-	concurrencyHelper          *ConcurrencyHelper
-	userMsgQueueHelper         *UserMsgQueueHelper
-	maxAccountSwitches         int
-	maxAccountSwitchesGemini   int
-	cfg                        *config.Config
-	settingService             *service.SettingService
+	concurrencyHelper         *ConcurrencyHelper
+	userMsgQueueHelper        *UserMsgQueueHelper
+	maxAccountSwitches        int
+	maxAccountSwitchesGemini  int
+	cfg                       *config.Config
+	settingService            *service.SettingService
 
 	// anthropicCacheFillService 提供分组的缓存断点兜底开关；为 nil 时等同全部分组关闭。
 	anthropicCacheFillService *service.AnthropicCacheFillService
