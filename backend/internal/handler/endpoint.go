@@ -34,6 +34,7 @@ const (
 	EndpointSeedanceTasks        = "/api/v3/contents/generations/tasks"
 	EndpointGeminiModels         = "/v1beta/models"
 	EndpointGeminiCachedContents = "/v1beta/cachedContents"
+	EndpointGeminiInteractions   = "/v1beta/interactions"
 )
 
 const EndpointAntigravityGenerateContent = "/v1internal:streamGenerateContent"
@@ -124,6 +125,8 @@ func NormalizeInboundEndpoint(path string) string {
 		return EndpointGeminiModels
 	case strings.Contains(path, EndpointGeminiCachedContents):
 		return EndpointGeminiCachedContents
+	case strings.Contains(path, EndpointGeminiInteractions) || isBareOrSubpathOf(strings.TrimRight(path, "/"), "/v1/interactions"):
+		return EndpointGeminiInteractions
 	default:
 		return path
 	}
@@ -249,6 +252,9 @@ func DeriveUpstreamEndpoint(inbound, rawRequestPath, platform string) string {
 	case service.PlatformGemini:
 		if inbound == EndpointGeminiCachedContents {
 			return EndpointGeminiCachedContents
+		}
+		if inbound == EndpointGeminiInteractions {
+			return EndpointGeminiInteractions
 		}
 		return EndpointGeminiModels
 

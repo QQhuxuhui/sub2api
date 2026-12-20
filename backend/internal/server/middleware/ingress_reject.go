@@ -143,7 +143,7 @@ func ingressRejectRoute(path string) (string, string) {
 	switch {
 	case strings.HasPrefix(path, "/antigravity/v1beta"):
 		return "antigravity", "google"
-	case strings.HasPrefix(path, "/v1beta"):
+	case strings.HasPrefix(path, "/v1beta") || IsGeminiInteractionsV1Path(path):
 		return "gemini", "google"
 	case strings.HasPrefix(path, "/backend-api/codex"):
 		return "codex", "openai"

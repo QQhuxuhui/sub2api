@@ -1051,6 +1051,8 @@ export default {
       poolModeRetryStatusCodes: '同账号重试状态码',
       poolModeRetryStatusCodesHint: '仅在池模式下生效。以英文逗号分隔的 HTTP 状态码（100-599），命中时触发同账号重试。留空使用默认值（{default}）。',
       explicitCacheUpstream: '上游支持显式缓存',
+      geminiInteractions: '支持 Interactions API',
+      geminiInteractionsHint: '上游支持 /v1beta/interactions 时开启，续接会话固定走本账号',
       explicitCacheUpstreamHint: '仅当上游是已支持显式缓存的本系统时开启',
       explicitCacheUpstreamInfo:
         '开启后该账号可创建 Gemini 显式缓存（cachedContents）：缓存只在本账号上使用，失败不换号。上游必须保证缓存只发往创建它的账号；号池类网关或未支持显式缓存的上游开启后，缓存会时有时无。',

@@ -128,6 +128,7 @@ func ProvideGatewayHandler(
 	geminiCachedContentService *service.GeminiCachedContentService,
 	anthropicCacheFillService *service.AnthropicCacheFillService,
 	openAIHandler *OpenAIGatewayHandler,
+	geminiInteractionBindings service.GeminiInteractionBindingCache,
 ) *GatewayHandler {
 	h := NewGatewayHandler(gatewayService, openAIGatewayService, geminiCompatService, antigravityGatewayService,
 		userService, concurrencyService, billingCacheService, usageService, apiKeyService, usageRecordWorkerPool,
@@ -136,6 +137,7 @@ func ProvideGatewayHandler(
 	h.geminiCachedContentService = geminiCachedContentService
 	h.anthropicCacheFillService = anthropicCacheFillService
 	h.openAIHandler = openAIHandler
+	h.geminiInteractionBindings = geminiInteractionBindings
 	return h
 }
 

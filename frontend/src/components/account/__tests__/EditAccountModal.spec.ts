@@ -2502,6 +2502,60 @@ describe('EditAccountModal gemini explicit cache upstream switch', () => {
   })
 })
 
+describe('EditAccountModal gemini interactions switch', () => {
+  function buildAccount(platform: string, type: string, credentials: Record<string, unknown>) {
+    return {
+      id: 31,
+      name: 'aistudio',
+      notes: '',
+      platform,
+      type,
+      credentials: { api_key: 'sk-upstream', base_url: 'http://upstream.example.com', ...credentials },
+      credentials_status: { has_api_key: true },
+      extra: {},
+      proxy_id: null,
+      concurrency: 1,
+      priority: 1,
+      rate_multiplier: 1,
+      status: 'active',
+      group_ids: [],
+      expires_at: null,
+      auto_pause_on_expired: false
+    } as any
+  }
+
+  beforeEach(() => {
+    authIsSimpleMode.value = true
+    updateAccountMock.mockReset()
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+  })
+
+  it('shows the switch only for gemini api key accounts', () => {
+    expect(mountModal(buildAccount('gemini', 'apikey', {})).find('[data-testid="gemini-interactions-section"]').exists()).toBe(true)
+    expect(mountModal(buildAccount('openai', 'apikey', {})).find('[data-testid="gemini-interactions-section"]').exists()).toBe(false)
+  })
+
+  it('saves the flag when turned on', async () => {
+    const account = buildAccount('gemini', 'apikey', {})
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    expect(wrapper.get('[data-testid="gemini-interactions-toggle"]').attributes('aria-checked')).toBe('false')
+    await wrapper.get('[data-testid="gemini-interactions-toggle"]').trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials).toMatchObject({ gemini_interactions_enabled: true })
+  })
+
+  it('removes the flag when turned off', async () => {
+    const account = buildAccount('gemini', 'apikey', { gemini_interactions_enabled: true })
+    updateAccountMock.mockResolvedValue(account)
+    const wrapper = mountModal(account)
+    expect(wrapper.get('[data-testid="gemini-interactions-toggle"]').attributes('aria-checked')).toBe('true')
+    await wrapper.get('[data-testid="gemini-interactions-toggle"]').trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.credentials).not.toHaveProperty('gemini_interactions_enabled')
+  })
+})
+
 describe('EditAccountModal temp-unschedulable rule scope', () => {
   function buildAccountWithTempUnschedRules(rules: Array<Record<string, unknown>>) {
     const account = buildAccount()

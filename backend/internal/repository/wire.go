@@ -120,6 +120,7 @@ var ProviderSet = wire.NewSet(
 	NewOpenAICacheSimUserStore,
 	NewOpenAIFilePassthroughStore,
 	NewOpenAICacheStatsRepository,
+	NewGeminiInteractionBindingCache,
 	NewBillingCache,
 	NewAPIKeyCache,
 	NewTempUnschedCache,

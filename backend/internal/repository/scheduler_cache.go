@@ -1663,7 +1663,9 @@ func filterSchedulerCredentials(credentials map[string]any) map[string]any {
 		// （GetAPIProtocol / GetAnthropicProtocolBaseURL）均跑在本投影上：缺 account_mode
 		// 会使 credits 账号误入 legacy 窗口评估，缺 api_protocol / api_base_urls 会使多协议账号
 		// 在快照态丢失协议配置（如绕过非 APIKey 多协议账号防入池守卫）。
-		"account_mode", "api_protocol", "api_base_urls"}
+		"account_mode", "api_protocol", "api_base_urls",
+		// Gemini Interactions 的候选过滤（GeminiInteractionsExclusions）读本投影判定账号是否声明支持 Interactions。
+		service.GeminiInteractionsCredentialKey}
 	filtered := make(map[string]any)
 	for _, key := range keys {
 		if value, ok := credentials[key]; ok && value != nil {
