@@ -581,3 +581,39 @@ func TestForwardInteractionsStreamTrickledLineIsNotIdle(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, line, rec.Body.String())
 }
+
+func TestForwardInteractionsNonStreamRetryResetsIdleClock(t *testing.T) {
+	oldTick := geminiInteractionsWatchdogTick
+	geminiInteractionsWatchdogTick = 10 * time.Millisecond
+	t.Cleanup(func() { geminiInteractionsWatchdogTick = oldTick })
+	svc, up := newInteractionsTestService(func(req *http.Request, n int) (*http.Response, error) {
+		if n == 1 {
+			return interactionsJSONResponse(http.StatusTooManyRequests, `{"error":{"code":429,"message":"slow"}}`), nil
+		}
+		time.Sleep(1500 * time.Millisecond) // 第二次正常长生成，响应头晚于停顿上限
+		return interactionsJSONResponse(http.StatusOK, interactionsOKBody), nil
+	})
+	svc.cfg.Gateway.StreamDataIntervalTimeout = 1
+	c, rec := newInteractionsTestContext(context.Background())
+	_, err := svc.ForwardInteractions(c.Request.Context(), c, interactionsTestAccount(), GeminiInteractionsForwardInput{Method: http.MethodPost, Body: []byte(`{}`)})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.EqualValues(t, 2, up.calls.Load())
+}
+
+func TestForwardInteractionsStreamNullErrorFieldIsNotRejection(t *testing.T) {
+	for _, field := range []string{`null`, `false`, `{}`, `""`} {
+		t.Run(field, func(t *testing.T) {
+			body := "data: {\"event_type\":\"heartbeat\",\"error\":" + field + "}\n\n"
+			svc, up := newInteractionsTestService(func(req *http.Request, _ int) (*http.Response, error) {
+				return interactionsSSEResponse(strings.NewReader(body)), nil
+			})
+			c, _ := newInteractionsTestContext(context.Background())
+			_, err := svc.ForwardInteractions(c.Request.Context(), c, interactionsTestAccount(), GeminiInteractionsForwardInput{Method: http.MethodPost, Stream: true, Body: []byte(`{}`),
+				OnInteractionID: func(context.Context, string) error { return nil }})
+			var unknown *GeminiInteractionUnknownOutcomeError
+			require.ErrorAs(t, err, &unknown)
+			require.EqualValues(t, 1, up.calls.Load())
+		})
+	}
+}
