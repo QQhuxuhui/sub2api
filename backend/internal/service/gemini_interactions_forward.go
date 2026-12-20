@@ -408,6 +408,7 @@ func (s *GeminiMessagesCompatService) ForwardInteractions(ctx context.Context, c
 		resp = rebuilt
 		checkedPolicy = checked
 		if upCtx.Err() != nil {
+			_ = resp.Body.Close()
 			return nil, call.cancelOutcome()
 		}
 		if checked != nil && *checked != ErrorPolicyNone {
@@ -524,17 +525,30 @@ func (call *geminiInteractionsCall) transportError(err error) error {
 // errorResponse 处理上游错误状态码：GET 404 原样；错误策略；换号判定；其余经错误透传规则写出。
 func (call *geminiInteractionsCall) errorResponse(resp *http.Response, checkedPolicy *ErrorPolicyResult) error {
 	s, c, account := call.s, call.c, call.account
-	respBody := s.readUpstreamErrorBody(resp)
-	if call.upCtx.Err() != nil {
-		return call.cancelOutcome()
-	}
 	if call.in.Method == http.MethodGet && resp.StatusCode == http.StatusNotFound {
+		// 资源不存在原样透传：完整读取才回 404；超限/读失败 502，超时 504。
+		respBody, err := ReadUpstreamResponseBody(resp.Body, s.cfg, c, func(c *gin.Context) {
+			call.writeError(http.StatusBadGateway, geminiInteractionsMsgTooLarge)
+		})
+		if err != nil {
+			if call.upstreamCanceled(err) {
+				return call.cancelOutcome()
+			}
+			if !errors.Is(err, ErrUpstreamResponseBodyTooLarge) {
+				call.writeError(http.StatusBadGateway, geminiInteractionsMsgReadFailed)
+			}
+			return errGeminiInteractionsResponseWritten
+		}
 		contentType := resp.Header.Get("Content-Type")
 		if contentType == "" {
 			contentType = "application/json"
 		}
 		c.Data(http.StatusNotFound, contentType, respBody)
 		return errGeminiInteractionsResponseWritten
+	}
+	respBody := s.readUpstreamErrorBody(resp)
+	if call.upCtx.Err() != nil {
+		return call.cancelOutcome()
 	}
 	if s.rateLimitService != nil {
 		policy := s.finalErrorPolicy(call.upCtx, account, resp.StatusCode, respBody, call.in.MappedModel, checkedPolicy)
@@ -590,6 +604,11 @@ func (call *geminiInteractionsCall) bind(id string, u geminiInteractionsUsage, r
 	if err := call.in.OnInteractionID(call.upCtx, id); err != nil {
 		call.logUsage(stage, id, responseModel, u)
 		return &GeminiInteractionBindPersistError{InteractionID: id, Err: err}
+	}
+	if call.upCtx.Err() != nil {
+		// 绑定写完时网关已超时（或看门狗已取消）：响应不会送达，按结果未知处理，不计费。
+		call.logUsage("bind_after_deadline", id, responseModel, u)
+		return call.cancelOutcome()
 	}
 	return nil
 }
@@ -720,6 +739,7 @@ func (call *geminiInteractionsCall) stream(resp *http.Response) (*ForwardResult,
 		responseModel string
 		firstTokenMs  *int
 		writeFailed   bool
+		truncatedTail bool
 		eventBuf      bytes.Buffer
 	)
 
@@ -825,6 +845,7 @@ func (call *geminiInteractionsCall) stream(resp *http.Response) (*ForwardResult,
 		if err != nil {
 			if eventBuf.Len() > 0 && len(bytes.TrimSpace(eventBuf.Bytes())) > 0 {
 				// 没有结束分隔符的残缺事件：不解析、不据此判定创建或拒绝（结果未知）；已提交时原样透传。
+				truncatedTail = true
 				if committed {
 					write(append([]byte(nil), eventBuf.Bytes()...))
 				}
@@ -841,7 +862,7 @@ func (call *geminiInteractionsCall) stream(resp *http.Response) (*ForwardResult,
 		switch {
 		case readErr != nil && call.upstreamCanceled(readErr):
 			return nil, call.cancelOutcome()
-		case readErr == nil && sawError:
+		case readErr == nil && sawError && !truncatedTail:
 			// 上游明确拒绝且未创建会话：可换号。
 			return nil, &UpstreamFailoverError{StatusCode: http.StatusBadGateway, ResponseBody: errorData}
 		default:
