@@ -236,6 +236,8 @@ export interface OpenAICacheExitSimGroup {
   level: number
   /** 该组自己的间隔表；空 = 用全局表 */
   gap_ratios?: OpenAICacheExitSimGap[]
+  /** 保底可命中比例（%），无历史的请求也按总输入的这个比例算可命中；0/不传 = 关 */
+  reach_floor?: number
 }
 
 export type OpenAICacheExitOverrideKind = 'user' | 'account'
@@ -253,6 +255,7 @@ export interface OpenAICacheOpsGroup {
   enabled: boolean
   level: number
   custom_gap_ratios: OpenAICacheExitSimGap[]
+  reach_floor: number
   requests: number
   rate: number | null
   raw_rate: number | null
@@ -274,6 +277,7 @@ export interface OpenAICacheOpsDraft {
   enabled: boolean
   level: number
   gap_ratios?: OpenAICacheExitSimGap[]
+  reach_floor?: number
   hours?: number
 }
 

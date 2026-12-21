@@ -47,6 +47,9 @@ type OpenAICacheExitSimGroup struct {
 	GroupID   int64                   `json:"group_id"`
 	Level     int                     `json:"level"`
 	GapRatios []OpenAICacheExitSimGap `json:"gap_ratios,omitempty"`
+	// ReachFloor: least reachable share of the total input, percent (0 = off;
+	// openai_cache_exit_sim_reach_floor.go).
+	ReachFloor float64 `json:"reach_floor,omitempty"`
 }
 
 // OpenAICacheExitSimOverride is an exception for one user or account.
@@ -108,6 +111,9 @@ func (c OpenAICacheExitSimConfig) validateLevels() error {
 		seen[g.GroupID] = struct{}{}
 		if g.Level < 0 || g.Level > 100 {
 			return fmt.Errorf("groups[%d].level: must be within 0..100", i)
+		}
+		if err := validateOpenAICacheExitSimReachFloor(fmt.Sprintf("groups[%d].reach_floor", i), g.ReachFloor); err != nil {
+			return err
 		}
 		if len(g.GapRatios) > 0 {
 			if err := validateOpenAICacheExitSimGapTable(fmt.Sprintf("groups[%d].gap_ratios", i), g.GapRatios); err != nil {

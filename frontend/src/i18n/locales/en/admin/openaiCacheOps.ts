@@ -14,6 +14,8 @@ export default {
     highEnd: 'High',
     enabledHint: 'Hit rate is set here, independent of upstream accounts',
     disabledHint: 'Uses the older rules under Advanced',
+    reachFloorTitle: 'Minimum cacheable share',
+    reachFloorOff: 'Off',
     curveTitle: 'Cache given by time since the last request',
     tune: 'Fine-tune',
     tuneDone: 'Done',

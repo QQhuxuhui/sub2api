@@ -356,6 +356,7 @@ func (p *OpenAIExitCacheSimPlan) decideFor(total, creation int, accountID int64)
 			d.Reason = OpenAICacheExitReasonHistoryUnknownGap
 		}
 	}
+	p.applyReachFloor(&d, total)
 	d.readFailed = !p.ReadOK
 	pct, off := p.Config.ratioForTarget(gap, d.GapKnown, openAICacheExitSimTarget{GroupID: p.GroupID, UserID: p.UserID, AccountID: accountID})
 	if off {

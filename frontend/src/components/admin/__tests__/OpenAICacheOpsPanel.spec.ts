@@ -152,6 +152,30 @@ describe('OpenAICacheOpsPanel', () => {
     expect(wrapper.get('[data-testid="openai-cache-ops-estimate"]').text()).not.toContain('12.3%')
   })
 
+  it('保底可命中：已存值随保存带回，滑杆可改并进预计', async () => {
+    const ov = overview()
+    ov.groups[0] = { ...ov.groups[0], reach_floor: 95 } as (typeof ov.groups)[number]
+    getOpsOverview.mockResolvedValue(ov)
+    const wrapper = mountPanel()
+    await settle()
+    expect(estimateOps).toHaveBeenLastCalledWith(expect.objectContaining({ group_id: 4, reach_floor: 95 }))
+
+    await wrapper.get('[data-testid="openai-cache-ops-preset-high"]').trigger('click')
+    await wrapper.get('[data-testid="openai-cache-ops-save"]').trigger('click')
+    await flushPromises()
+    expect(updateExitSimulation.mock.calls[0][0].groups).toContainEqual({ group_id: 4, level: 80, reach_floor: 95 })
+
+    // 只设保底、强度标准，也要写出该组
+    await settle()
+    await wrapper.get('[data-testid="openai-cache-ops-preset-standard"]').trigger('click')
+    await wrapper.get('[data-testid="openai-cache-ops-reach-floor"]').setValue(90)
+    await settle()
+    expect(estimateOps).toHaveBeenLastCalledWith(expect.objectContaining({ group_id: 4, level: 50, reach_floor: 90 }))
+    await wrapper.get('[data-testid="openai-cache-ops-save"]').trigger('click')
+    await flushPromises()
+    expect(updateExitSimulation.mock.calls[1][0].groups).toContainEqual({ group_id: 4, level: 50, reach_floor: 90 })
+  })
+
   it('逐档微调写入该组自己的间隔表，撤销恢复', async () => {
     const wrapper = mountPanel()
     await settle()

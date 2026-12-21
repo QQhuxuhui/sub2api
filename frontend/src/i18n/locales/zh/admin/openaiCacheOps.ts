@@ -14,6 +14,8 @@ export default {
     highEnd: '高',
     enabledHint: '命中率由这里控制，和上游账号无关',
     disabledHint: '沿用高级设置里的旧规则',
+    reachFloorTitle: '保底可命中',
+    reachFloorOff: '关',
     curveTitle: '客户隔多久再问，给多少缓存',
     tune: '逐档微调',
     tuneDone: '完成',

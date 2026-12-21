@@ -117,6 +117,27 @@
               </div>
             </div>
 
+            <!-- 保底可命中 -->
+            <div class="flex flex-col gap-2">
+              <span class="text-sm font-semibold text-gray-900 dark:text-white">{{ t('admin.openaiCacheOps.reachFloorTitle') }}</span>
+              <div class="flex items-center gap-3">
+                <span class="text-xs text-gray-500">{{ t('admin.openaiCacheOps.reachFloorOff') }}</span>
+                <input
+                  v-model.number="selectedDraft.reachFloor"
+                  type="range"
+                  min="0"
+                  max="100"
+                  step="1"
+                  class="h-7 flex-1 accent-primary-600"
+                  :aria-label="t('admin.openaiCacheOps.reachFloorTitle')"
+                  data-testid="openai-cache-ops-reach-floor"
+                />
+                <span class="w-10 text-right text-sm font-bold text-gray-900 dark:text-white">
+                  {{ selectedDraft.reachFloor > 0 ? `${selectedDraft.reachFloor}%` : t('admin.openaiCacheOps.reachFloorOff') }}
+                </span>
+              </div>
+            </div>
+
             <!-- 间隔柱状图 -->
             <div class="flex flex-col gap-2">
               <div class="flex flex-wrap items-center gap-2">
@@ -288,6 +309,8 @@ interface GroupDraft {
   level: number
   /** 该组自己的间隔表；null = 全局表 */
   custom: OpenAICacheExitSimGap[] | null
+  /** 保底可命中比例（%），0 = 关 */
+  reachFloor: number
 }
 
 const emit = defineEmits<{ (e: 'saved'): void }>()
@@ -325,7 +348,7 @@ const kindOptions = computed(() => [
   { value: 'account', label: t('admin.openaiCacheOps.kinds.account') }
 ])
 
-const draftOf = (id: number): GroupDraft => drafts[id] ?? { enabled: false, level: STANDARD, custom: null }
+const draftOf = (id: number): GroupDraft => drafts[id] ?? { enabled: false, level: STANDARD, custom: null, reachFloor: 0 }
 const selected = computed(() => overview.value?.groups.find((g) => g.group_id === selectedId.value) ?? null)
 const selectedDraft = computed(() => (selectedId.value != null ? drafts[selectedId.value] : undefined))
 
@@ -346,7 +369,8 @@ const initDrafts = () => {
     drafts[g.group_id] = {
       enabled: g.enabled,
       level: g.level,
-      custom: g.custom_gap_ratios?.length ? g.custom_gap_ratios.map((r) => ({ ...r })) : null
+      custom: g.custom_gap_ratios?.length ? g.custom_gap_ratios.map((r) => ({ ...r })) : null,
+      reachFloor: g.reach_floor ?? 0
     }
   }
   overrides.value = ov.overrides.map((o) => ({ kind: o.kind, id: o.id, mode: o.mode }))
@@ -386,7 +410,14 @@ const runEstimate = () => {
   if (id == null || !d) return
   const seq = ++estimateSeq
   openaiCacheAPI
-    .estimateOps({ group_id: id, enabled: d.enabled, level: d.level, gap_ratios: d.custom ?? undefined, hours: hours.value })
+    .estimateOps({
+      group_id: id,
+      enabled: d.enabled,
+      level: d.level,
+      gap_ratios: d.custom ?? undefined,
+      reach_floor: d.reachFloor > 0 ? d.reachFloor : undefined,
+      hours: hours.value
+    })
     .then((res) => {
       if (seq === estimateSeq) estimate.value = res
     })
@@ -469,8 +500,13 @@ const buildConfig = (): OpenAICacheExitSimConfig | null => {
   for (const g of ov.groups) {
     const d = drafts[g.group_id]
     if (!d) continue
-    if (d.level !== STANDARD || d.custom) {
-      groups.push({ group_id: g.group_id, level: d.level, ...(d.custom ? { gap_ratios: d.custom } : {}) })
+    if (d.level !== STANDARD || d.custom || d.reachFloor > 0) {
+      groups.push({
+        group_id: g.group_id,
+        level: d.level,
+        ...(d.custom ? { gap_ratios: d.custom } : {}),
+        ...(d.reachFloor > 0 ? { reach_floor: d.reachFloor } : {})
+      })
     }
   }
   return {

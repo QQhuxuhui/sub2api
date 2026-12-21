@@ -141,6 +141,7 @@ type OpenAICacheOpsGroup struct {
 	Enabled    bool                    `json:"enabled"`
 	Level      int                     `json:"level"`
 	Custom     []OpenAICacheExitSimGap `json:"custom_gap_ratios"`
+	ReachFloor float64                 `json:"reach_floor"`
 	Requests   int64                   `json:"requests"`
 	Rate       *float64                `json:"rate"`
 	RawRate    *float64                `json:"raw_rate"`
@@ -170,6 +171,8 @@ type OpenAICacheOpsDraft struct {
 	Enabled   bool                    `json:"enabled"`
 	Level     int                     `json:"level"`
 	GapRatios []OpenAICacheExitSimGap `json:"gap_ratios"`
+	// ReachFloor: the draft's reach floor, percent (0 = none).
+	ReachFloor float64 `json:"reach_floor"`
 }
 
 // OpenAICacheOpsEstimate is the what-if for a draft.
@@ -324,6 +327,7 @@ func (s *OpenAICacheStatsService) OpsOverview(ctx context.Context, cfg OpenAICac
 		g := OpenAICacheOpsGroup{GroupID: id, Name: groupNames[id], Enabled: cfg.appliesToGroup(&gid), Level: OpenAICacheExitLevelDefault, Custom: []OpenAICacheExitSimGap{}}
 		if conf, ok := cfg.groupConf(id); ok {
 			g.Level = conf.Level
+			g.ReachFloor = conf.ReachFloor
 			if len(conf.GapRatios) > 0 {
 				g.Custom = conf.GapRatios
 			}
@@ -401,6 +405,9 @@ func (s *OpenAICacheStatsService) OpsEstimate(ctx context.Context, cfg OpenAICac
 			return nil, err
 		}
 	}
+	if err := validateOpenAICacheExitSimReachFloor("reach_floor", draft.ReachFloor); err != nil {
+		return nil, err
+	}
 	hours = NormalizeOpenAICacheOpsHours(hours)
 	curve, unknown := cfg.OpenAICacheExitSimCurve(draft.GapRatios, draft.Level)
 	est := &OpenAICacheOpsEstimate{Curve: curve, UnknownRatio: unknown, Basis: "none"}
@@ -473,6 +480,9 @@ func (s *OpenAICacheStatsService) OpsEstimate(ctx context.Context, cfg OpenAICac
 			lifted = math.Max(float64(bins.ReachRaw), lifted)
 		}
 		delta = lifted - float64(bins.ReachShown)
+	}
+	if lb := opsReachFloorShown(prompt, draft.ReachFloor, opsGapAverage(newRatios)); lb > float64(shown)+delta {
+		delta = lb - float64(shown)
 	}
 	estShown := math.Min(math.Max(float64(shown)+delta, 0), float64(prompt))
 	r := math.Round(estShown*1000/float64(prompt)) / 10
