@@ -1,8 +1,11 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"math"
+	"strconv"
+	"time"
 )
 
 // Reach floor of the exit simulation: a group may set the least share of a
@@ -49,6 +52,48 @@ func (p *OpenAIExitCacheSimPlan) applyReachFloor(d *openAICacheExitSimDecision, 
 	if d.Reason != OpenAICacheExitReasonRedisFail {
 		d.Reason = OpenAICacheExitReasonReachFloor
 	}
+}
+
+// OpenAICacheOpsFloorMinPrompt is the least prompt the exit simulation shows
+// cache reads for (the reach floor estimate counts only such requests).
+const OpenAICacheOpsFloorMinPrompt = openAICacheSimMinPromptTokens
+
+// OpenAICacheOpsFloorBase is what a reach floor can raise in one group: the
+// prompts and shown cache reads of Responses text requests at or above the
+// minimum prompt, without the "off" exceptions.
+type OpenAICacheOpsFloorBase struct {
+	Prompt int64
+	Shown  int64
+}
+
+// OpenAICacheOpsFloorRepository reads the floor base (optional: without it
+// the estimate leaves the floor out).
+type OpenAICacheOpsFloorRepository interface {
+	GetOpenAICacheOpsFloorBase(ctx context.Context, groupID int64, start, end time.Time, opts OpenAICacheOpsBinsOptions) (OpenAICacheOpsFloorBase, error)
+}
+
+// opsReachFloorDelta raises the estimate's change of shown cache reads so the
+// requests a floor can raise reach at least floor% × the draft's average gap
+// ratio. delta is the change estimated without the floor.
+func (s *OpenAICacheStatsService) opsReachFloorDelta(ctx context.Context, repo OpenAICacheOpsRepository, draft OpenAICacheOpsDraft, start, end time.Time, opts OpenAICacheOpsBinsOptions, newRatios []float64, delta float64) (float64, error) {
+	if draft.ReachFloor <= 0 {
+		return delta, nil
+	}
+	fr, ok := repo.(OpenAICacheOpsFloorRepository)
+	if !ok {
+		return delta, nil
+	}
+	key := "floor:" + start.Format(time.RFC3339) + ":" + strconv.FormatInt(draft.GroupID, 10) + ":" + opts.cacheKey()
+	base, err := openAICacheOpsCached(key, openAICacheOpsBinsTTL, func() (OpenAICacheOpsFloorBase, error) {
+		return fr.GetOpenAICacheOpsFloorBase(ctx, draft.GroupID, start, end, opts)
+	})
+	if err != nil {
+		return delta, err
+	}
+	if lb := opsReachFloorShown(base.Prompt, draft.ReachFloor, opsGapAverage(newRatios)); lb > float64(base.Shown)+delta {
+		return lb - float64(base.Shown), nil
+	}
+	return delta, nil
 }
 
 // opsReachFloorShown is the estimate's lower bound of shown cache reads under a

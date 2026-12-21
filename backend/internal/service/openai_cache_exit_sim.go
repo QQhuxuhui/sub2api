@@ -690,7 +690,7 @@ func openAICacheExitSimStatsUpdate(add func()) {
 		OpenAICacheExitReasonHistory, OpenAICacheExitReasonHistoryUnknownGap, OpenAICacheExitReasonRedisFail,
 		OpenAICacheExitReasonPrevResponse, OpenAICacheExitReasonPrevResponseMissing, OpenAICacheExitReasonNoHistory,
 		OpenAICacheExitReasonBelowMin, OpenAICacheExitReasonCreationCap, OpenAICacheExitReasonSplitUsage,
-		OpenAICacheExitReasonStaticPrefix, openAICacheExitSimUpstreamFloor, openAICacheExitSimBelowUpstream,
+		OpenAICacheExitReasonStaticPrefix, OpenAICacheExitReasonReachFloor, openAICacheExitSimUpstreamFloor, openAICacheExitSimBelowUpstream,
 	} {
 		fields = append(fields, zap.Int64("reason_"+reason, reasons[reason]))
 	}

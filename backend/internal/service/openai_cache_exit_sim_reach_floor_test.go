@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -93,4 +94,73 @@ func TestOpenAICacheExitSimReachFloor_EstimateBound(t *testing.T) {
 	require.InDelta(t, 855.0, opsReachFloorShown(1000, 95, 90), 1e-9)
 	require.InDelta(t, 90.0, opsGapAverage([]float64{80, 100, 50}), 1e-9, "the last entry (unknown gap) is left out")
 	require.Zero(t, opsGapAverage([]float64{50}))
+}
+
+type fakeFloorOpsRepo struct {
+	*fakeOpsRepo
+	base     map[int64]OpenAICacheOpsFloorBase
+	baseOpts []OpenAICacheOpsBinsOptions
+}
+
+func (f *fakeFloorOpsRepo) GetOpenAICacheOpsFloorBase(_ context.Context, g int64, _, _ time.Time, opts OpenAICacheOpsBinsOptions) (OpenAICacheOpsFloorBase, error) {
+	f.baseOpts = append(f.baseOpts, opts)
+	return f.base[g], nil
+}
+
+// The floor raises only what it can raise: Responses text prompts at or above
+// the minimum, without "off" exceptions (the repository's floor base).
+func TestOpenAICacheExitSimReachFloor_OpsEstimate(t *testing.T) {
+	now := time.Date(2026, 12, 21, 9, 30, 0, 0, time.UTC)
+	start := now.Truncate(time.Hour).Add(time.Hour - 24*time.Hour)
+	newRepo := func(base OpenAICacheOpsFloorBase) *fakeFloorOpsRepo {
+		return &fakeFloorOpsRepo{
+			fakeOpsRepo: &fakeOpsRepo{
+				rows: []OpenAICacheOpsGroupRow{{GroupID: 4, Hour: start, Prompt: 200000, Shown: 80000, Revenue: 100}},
+				bins: map[int64]OpenAICacheOpsBins{4: {Bins: []OpenAICacheOpsBin{{Permille: 960, Shown: 48000, Reach: 50000}}, Unit: 0.001}},
+			},
+			base: map[int64]OpenAICacheOpsFloorBase{4: base},
+		}
+	}
+	cfg, err := ParseOpenAICacheExitSimConfig(`{"enabled":true,"group_ids":[4],"overrides":[{"kind":"user","id":7,"mode":"off"}]}`)
+	require.NoError(t, err)
+	ctx := context.Background()
+	draft := OpenAICacheOpsDraft{GroupID: 4, Enabled: true, Level: 50}
+	floorDraft := draft
+	floorDraft.ReachFloor = 95
+
+	// Every request an "off" exception or a short prompt: nothing to raise.
+	floorService := func(repo *fakeFloorOpsRepo) *OpenAICacheStatsService {
+		s := opsTestService(t, repo.fakeOpsRepo, now)
+		s.repo = repo
+		return s
+	}
+	repo := newRepo(OpenAICacheOpsFloorBase{})
+	s := floorService(repo)
+	plain, err := s.OpsEstimate(ctx, cfg, draft, 24)
+	require.NoError(t, err)
+	require.Equal(t, 40.0, *plain.EstRate)
+	none, err := s.OpsEstimate(ctx, cfg, floorDraft, 24)
+	require.NoError(t, err)
+	require.Equal(t, *plain.EstRate, *none.EstRate)
+	require.Equal(t, *plain.EstRevenue, *none.EstRevenue)
+	require.Len(t, repo.baseOpts, 1)
+	require.Equal(t, []int64{7}, repo.baseOpts[0].ExcludeUsers, "off exceptions are left out of the floor base")
+
+	// Mixed: half the group can be raised, from 30000 shown to 95% × the
+	// average gap ratio (83.925) of its 100000 prompt; the rest stays.
+	repo = newRepo(OpenAICacheOpsFloorBase{Prompt: 100000, Shown: 30000})
+	s = floorService(repo)
+	mixed, err := s.OpsEstimate(ctx, cfg, floorDraft, 24)
+	require.NoError(t, err)
+	require.Equal(t, 64.9, *mixed.EstRate, "(80000 + 79728.75 − 30000) / 200000")
+	require.Less(t, *mixed.EstRevenue, 100.0)
+
+	// A repository without the floor base: the estimate leaves the floor out.
+	s = opsTestService(t, repo.fakeOpsRepo, now)
+	noBase, err := s.OpsEstimate(ctx, cfg, floorDraft, 24)
+	require.NoError(t, err)
+	require.Equal(t, *plain.EstRate, *noBase.EstRate)
+
+	_, err = s.OpsEstimate(ctx, cfg, OpenAICacheOpsDraft{GroupID: 4, Enabled: true, Level: 50, ReachFloor: 101}, 24)
+	require.Error(t, err)
 }

@@ -481,8 +481,8 @@ func (s *OpenAICacheStatsService) OpsEstimate(ctx context.Context, cfg OpenAICac
 		}
 		delta = lifted - float64(bins.ReachShown)
 	}
-	if lb := opsReachFloorShown(prompt, draft.ReachFloor, opsGapAverage(newRatios)); lb > float64(shown)+delta {
-		delta = lb - float64(shown)
+	if delta, err = s.opsReachFloorDelta(ctx, repo, draft, start, end, opts, newRatios, delta); err != nil {
+		return nil, err
 	}
 	estShown := math.Min(math.Max(float64(shown)+delta, 0), float64(prompt))
 	r := math.Round(estShown*1000/float64(prompt)) / 10
