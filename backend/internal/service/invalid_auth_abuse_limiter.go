@@ -46,6 +46,7 @@ type invalidAuthAbuseLimiter struct {
 	globalBlocked atomic.Uint64
 	cleanupNext   atomic.Int64
 	cleanupCursor atomic.Uint32
+	cacheBypassed atomic.Uint64
 }
 
 type InvalidAuthAbuseHealth struct {
@@ -58,6 +59,8 @@ type InvalidAuthAbuseHealth struct {
 	Expired       uint64 `json:"expired"`
 	Overflowed    uint64 `json:"overflowed"`
 	GlobalBlocked uint64 `json:"global_blocked"`
+	// CacheBypassed 封禁命中但因密钥已知有效而放行的次数；实际被 429 的次数 = Rejected - CacheBypassed。
+	CacheBypassed uint64 `json:"cache_bypassed"`
 }
 
 func newInvalidAuthAbuseLimiter(cfg *config.Config) *invalidAuthAbuseLimiter {
@@ -272,5 +275,6 @@ func (l *invalidAuthAbuseLimiter) health() InvalidAuthAbuseHealth {
 		Expired:       l.expired.Load(),
 		Overflowed:    l.overflowed.Load(),
 		GlobalBlocked: l.globalBlocked.Load(),
+		CacheBypassed: l.cacheBypassed.Load(),
 	}
 }

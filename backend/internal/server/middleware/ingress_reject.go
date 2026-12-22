@@ -53,13 +53,17 @@ func rejectInvalidAuthAbuse(c *gin.Context, apiKeyService interface {
 	if !blocked {
 		return false
 	}
+	markInvalidAuthBlocked(c, retry)
+	return true
+}
+
+func markInvalidAuthBlocked(c *gin.Context, retry time.Duration) {
 	retrySeconds := int(math.Ceil(retry.Seconds()))
 	if retrySeconds < 1 {
 		retrySeconds = 1
 	}
 	c.Header("Retry-After", strconv.Itoa(retrySeconds))
 	MarkIngressRejected(c, IngressRejectInvalidAuthRateLimited)
-	return true
 }
 
 func recordInvalidAuthFailure(c *gin.Context, apiKeyService interface {

@@ -324,6 +324,9 @@ type APIKeyService struct {
 	authInvalidationFailures  atomic.Uint64
 	lastUsedTouchL1           sync.Map // keyID -> nextAllowedAt(time.Time)
 	lastUsedTouchSF           singleflight.Group
+	// gptniubi：无效密钥 IP 封禁期间放行已知有效密钥（invalid_auth_abuse_cache_bypass.go）
+	recentValidKeysOnce sync.Once
+	recentValidKeys     *recentValidAPIKeys
 }
 
 type APIKeyAuthLookupMetrics struct {

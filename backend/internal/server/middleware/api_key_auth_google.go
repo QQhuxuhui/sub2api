@@ -24,7 +24,7 @@ func APIKeyAuthGoogle(apiKeyService *service.APIKeyService, cfg *config.Config) 
 // It is intended for Gemini native endpoints (/v1beta) to match Gemini SDK expectations.
 func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subscriptionService *service.SubscriptionService, cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if rejectInvalidAuthAbuse(c, apiKeyService) {
+		if rejectInvalidAuthAbuseUnlessCached(c, apiKeyService, extractAPIKeyForGoogle) {
 			abortWithGoogleError(c, 429, "Too many invalid authentication attempts; retry later")
 			return
 		}
@@ -61,6 +61,9 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 		apiKey, err := apiKeyService.GetByKey(c.Request.Context(), apiKeyString)
 		if err != nil {
 			if errors.Is(err, service.ErrAPIKeyNotFound) {
+				if abortIfBypassedKeyNotFound(c, apiKeyService, apiKeyString, abortInvalidAuthRateLimitedGoogle) {
+					return
+				}
 				recordInvalidAuthFailure(c, apiKeyService)
 				MarkIngressRejected(c, IngressRejectInvalidAPIKey)
 				abortWithGoogleError(c, 401, "Invalid API key")
@@ -77,6 +80,7 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 			abortWithGoogleError(c, 500, "Failed to validate API key")
 			return
 		}
+		rememberValidAPIKeyForBypass(apiKeyService, apiKeyString)
 
 		// 同 api_key_auth.go：早退中断前也写入 Ops 回退 key，便于错误日志展示
 		// user/group/platform。

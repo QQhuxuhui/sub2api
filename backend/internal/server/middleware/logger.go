@@ -68,6 +68,7 @@ func Logger() gin.HandlerFunc {
 				zap.Bool(logger.OpsSystemLogSkipField, true),
 			)
 		}
+		fields = appendInvalidAuthCacheBypassField(c, fields)
 		if hasAccountID && accountID > 0 {
 			fields = append(fields, zap.Int64("account_id", accountID))
 		}
