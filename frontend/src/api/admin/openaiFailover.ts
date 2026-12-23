@@ -36,6 +36,30 @@ export async function updateConfig(config: OpenAIFailoverConfig): Promise<OpenAI
   return data
 }
 
-export const openAIFailoverAPI = { getOverview, updateConfig }
+export type OpenAIStickyMagnetMode = 'off' | 'observe' | 'apply'
+
+export interface OpenAIStickyMagnetGroupRule {
+  group_id: number
+  mode: OpenAIStickyMagnetMode
+  cooldown_minutes: number
+  load_threshold: number
+}
+
+/** OpenAI 优先回流：分组级开关（无用户名单）。 */
+export interface OpenAIStickyMagnetConfig {
+  groups: OpenAIStickyMagnetGroupRule[]
+}
+
+export async function getStickyMagnet(): Promise<OpenAIStickyMagnetConfig> {
+  const { data } = await apiClient.get<OpenAIStickyMagnetConfig>('/admin/openai-failover/sticky-magnet')
+  return data
+}
+
+export async function updateStickyMagnet(config: OpenAIStickyMagnetConfig): Promise<OpenAIStickyMagnetConfig> {
+  const { data } = await apiClient.put<OpenAIStickyMagnetConfig>('/admin/openai-failover/sticky-magnet', config)
+  return data
+}
+
+export const openAIFailoverAPI = { getOverview, updateConfig, getStickyMagnet, updateStickyMagnet }
 
 export default openAIFailoverAPI

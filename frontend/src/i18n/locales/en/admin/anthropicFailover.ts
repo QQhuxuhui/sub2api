@@ -11,7 +11,8 @@ export default {
       openai: 'OpenAI',
       cacheFill: 'Cache fill',
       sessionMerge: 'Session merge',
-      stickyMagnet: 'Priority magnet'
+      stickyMagnet: 'Priority magnet',
+      openaiStickyMagnet: 'OpenAI priority return'
     },
     groups: {
       title: 'Enabled groups',
@@ -68,6 +69,11 @@ export default {
       idsPlaceholder: 'Empty for all; comma or newline separated',
       invalidIds: 'Filters take positive integer IDs only',
       empty: 'No Anthropic groups'
+    },
+    openaiStickyMagnet: {
+      title: 'OpenAI priority return',
+      hint: 'Moves a session bound to a lower priority account back to a higher priority (lower number) account that has room and few recent failures, at most once per cooldown. OpenAI groups on the legacy scheduler (advanced scheduler off) only; WebSocket and previous_response_id requests never move.',
+      empty: 'No OpenAI groups'
     },
     stickyMagnet: {
       title: 'Priority magnet',

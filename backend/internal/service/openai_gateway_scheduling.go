@@ -1163,6 +1163,12 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 		if err != nil {
 			return nil, err
 		}
+		// dev 挂点：OpenAI 优先回流（openai_sticky_magnet.go），未开启时返回 nil。
+		if stickyHit && s.concurrencyService != nil {
+			if returned := s.openAIStickyMagnetTryReturn(ctx, openAIStickyMagnetReturnInput{groupID: groupID, platform: platform, sessionHash: sessionHash, requestedModel: requestedModel, excludedIDs: excludedIDs, requireCompact: requireCompact, requiredCapability: requiredCapability, needsUpstreamCheck: needsUpstreamCheck, sticky: account}); returned != nil {
+				return returned, nil
+			}
+		}
 		result, err := s.tryAcquireAccountSlot(ctx, account.ID, account.Concurrency)
 		if err == nil && result != nil && result.Acquired {
 			selection, selectErr := s.newAcquiredSelectionResult(ctx, account, result.ReleaseFunc)
@@ -1233,6 +1239,10 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 					} else if !parentHealthyForShadow(account, s.parentAccountLookup(ctx)) {
 						_ = s.deleteStickySessionAccountID(ctx, groupID, sessionHash)
 					} else {
+						// dev 挂点：OpenAI 优先回流（openai_sticky_magnet.go），未开启时返回 nil。
+						if returned := s.openAIStickyMagnetTryReturn(ctx, openAIStickyMagnetReturnInput{groupID: groupID, platform: platform, sessionHash: sessionHash, requestedModel: requestedModel, excludedIDs: excludedIDs, requireCompact: requireCompact, requiredCapability: requiredCapability, needsUpstreamCheck: needsUpstreamCheck, sticky: account, accounts: accounts}); returned != nil {
+							return returned, nil
+						}
 						result, err := s.tryAcquireAccountSlot(ctx, accountID, account.Concurrency)
 						if err == nil && result != nil && result.Acquired {
 							selection, selectErr := s.newAcquiredSelectionResult(ctx, account, result.ReleaseFunc)

@@ -19,6 +19,7 @@
       <AnthropicCacheFillPanel v-if="platform === 'cacheFill'" />
       <AnthropicSessionMergePanel v-else-if="platform === 'sessionMerge'" />
       <AnthropicStickyMagnetPanel v-else-if="platform === 'stickyMagnet'" />
+      <OpenAIStickyMagnetPanel v-else-if="platform === 'openaiStickyMagnet'" />
       <div v-else-if="!form" class="card p-6 text-sm text-gray-500">{{ loading ? t('common.loading') : loadError }}</div>
       <template v-else>
         <!-- 启用分组 + 上限 -->
@@ -210,6 +211,7 @@ import Icon from '@/components/icons/Icon.vue'
 import AnthropicCacheFillPanel from './AnthropicCacheFillPanel.vue'
 import AnthropicSessionMergePanel from './AnthropicSessionMergePanel.vue'
 import AnthropicStickyMagnetPanel from './AnthropicStickyMagnetPanel.vue'
+import OpenAIStickyMagnetPanel from './OpenAIStickyMagnetPanel.vue'
 import { adminAPI } from '@/api/admin'
 import {
   ANTHROPIC_FAILOVER_STREAM_REASON,
@@ -222,7 +224,7 @@ import {
 import type { OpenAIFailoverConfig, OpenAIFailoverOverview } from '@/api/admin/openaiFailover'
 import { useAppStore } from '@/stores/app'
 
-type Platform = 'anthropic' | 'openai' | 'cacheFill' | 'sessionMerge' | 'stickyMagnet'
+type Platform = 'anthropic' | 'openai' | 'cacheFill' | 'sessionMerge' | 'stickyMagnet' | 'openaiStickyMagnet'
 
 interface RuleRow {
   key: number
@@ -243,7 +245,7 @@ interface FormState extends Omit<AnthropicFailoverConfig, 'rules'> {
 const { t } = useI18n()
 const appStore = useAppStore()
 
-const platforms: Platform[] = ['anthropic', 'openai', 'cacheFill', 'sessionMerge', 'stickyMagnet']
+const platforms: Platform[] = ['anthropic', 'openai', 'cacheFill', 'sessionMerge', 'stickyMagnet', 'openaiStickyMagnet']
 const platform = ref<Platform>('anthropic')
 const loading = ref(true)
 const loadError = ref('')
@@ -339,7 +341,7 @@ function selectPlatform(target: Platform) {
   groups.value = []
   streamRetryDraft.value = ''
   // The cache fill, session merge and sticky magnet panels load their own data.
-  if (target === 'cacheFill' || target === 'sessionMerge' || target === 'stickyMagnet') return
+  if (target === 'cacheFill' || target === 'sessionMerge' || target === 'stickyMagnet' || target === 'openaiStickyMagnet') return
   load()
 }
 

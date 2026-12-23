@@ -517,6 +517,8 @@ type OpenAIGatewayService struct {
 	openaiModelTransient           *openAIAccountModelTransientState
 	openaiProxyStreamCircuit       *openAIProxyStreamCircuit
 	openaiProxyStreamFailOpenLogAt atomic.Int64
+	// openAIStickyMagnet 是 dev 二开「OpenAI 优先回流」（openai_sticky_magnet*.go），nil 时不生效。
+	openAIStickyMagnet *OpenAIStickyMagnetService
 
 	openaiWSFallbackUntil               sync.Map // key: int64(accountID), value: time.Time
 	openaiAccountRuntimeBlockUntil      sync.Map // key: int64(accountID), value: time.Time

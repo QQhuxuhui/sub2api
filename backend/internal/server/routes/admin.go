@@ -144,6 +144,8 @@ func registerOpenAIFailoverRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 	{
 		openAIFailover.GET("", h.Admin.OpenAIFailover.Overview)
 		openAIFailover.PUT("", h.Admin.OpenAIFailover.UpdateConfig)
+		openAIFailover.GET("/sticky-magnet", h.Admin.OpenAIFailover.StickyMagnetConfig)
+		openAIFailover.PUT("/sticky-magnet", h.Admin.OpenAIFailover.UpdateStickyMagnetConfig)
 	}
 }
 

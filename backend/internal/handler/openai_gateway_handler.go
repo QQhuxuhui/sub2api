@@ -938,6 +938,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 						return
 					}
 					if !openAIForwardMayFailover(c, writerSizeBeforeForward, failoverErr) {
+						h.recordOpenAIStickyMagnetFailure(c, apiKey.GroupID, account, failoverErr) // dev 挂点：OpenAI 优先回流采样
 						if !ruleSwitch {
 							h.gatewayService.ObserveOpenAIAccountHealthFailure(c.Request.Context(), account, err)
 						}
@@ -952,6 +953,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					if !ruleSwitch && failoverErr.ShouldReportAccountScheduleFailure() {
 						h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, nil), false, nil, err)
 					}
+					h.recordOpenAIStickyMagnetFailure(c, apiKey.GroupID, account, failoverErr) // dev 挂点：OpenAI 优先回流采样
 					if !failoverErr.ShouldRetryNextAccount() {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
@@ -1043,6 +1045,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		} else {
 			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, forwardModel, requireCompact, result), openAIForwardSucceededForScheduling(result), nil)
 		}
+		h.recordOpenAIStickyMagnetSuccess(c, apiKey.GroupID, account, result) // dev 挂点：OpenAI 优先回流采样
 
 		// 使用量记录通过有界 worker 池提交，避免请求热路径创建无界 goroutine。
 		submitResponsesUsage(result)
@@ -1533,6 +1536,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 						return
 					}
 					if !openAIForwardMayFailover(c, writerSizeBeforeForward, failoverErr) {
+						h.recordOpenAIStickyMagnetFailure(c, apiKey.GroupID, account, failoverErr) // dev 挂点：OpenAI 优先回流采样
 						if !ruleSwitch {
 							h.gatewayService.ObserveOpenAIAccountHealthFailure(c.Request.Context(), account, err)
 						}
@@ -1547,6 +1551,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					if !ruleSwitch && failoverErr.ShouldReportAccountScheduleFailure() {
 						h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, nil), false, nil, err)
 					}
+					h.recordOpenAIStickyMagnetFailure(c, apiKey.GroupID, account, failoverErr) // dev 挂点：OpenAI 优先回流采样
 					if !failoverErr.ShouldRetryNextAccount() {
 						h.handleAnthropicFailoverExhausted(c, failoverErr, streamStarted)
 						return
@@ -1619,6 +1624,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		} else {
 			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, currentRoutingModel, false, result), true, nil)
 		}
+		h.recordOpenAIStickyMagnetSuccess(c, apiKey.GroupID, account, result) // dev 挂点：OpenAI 优先回流采样
 
 		submitMessagesUsage(result)
 		reqLog.Debug("openai_messages.request_completed",
@@ -2928,6 +2934,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	// 建连时刻只用于选号/准入，不作为任何 turn 的计费定价时刻。
 	wsPricingCtx, _ := h.gatewayService.WithOpenAIRequestPricingContext(ctx, apiKey.GroupID)
 	ctx = wsPricingCtx
+	ctx = service.WithOpenAIStickyMagnetDisabled(ctx) // dev 挂点：WS 连接内不做 OpenAI 优先回流
 
 	for {
 		if ctx.Err() != nil {

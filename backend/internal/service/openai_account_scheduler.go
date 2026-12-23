@@ -2383,6 +2383,8 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 	}
 	scheduler := s.getOpenAIAccountScheduler(ctx)
 	if scheduler == nil {
+		// dev 挂点：OpenAI 优先回流需要外层约束（openai_sticky_magnet.go）。
+		ctx = withOpenAIStickyMagnetRequest(ctx, openAIStickyMagnetRequest{transport: requiredTransport, capability: requiredCapability, imageCapability: requiredImageCapability, imagesHighRes: requireImagesHighRes, compact: requireCompact, hasPreviousResponse: strings.TrimSpace(previousResponseID) != ""})
 		decision.Layer = openAIAccountScheduleLayerLoadBalance
 		if selection, hit, err := s.selectLegacyAccountByPreviousResponse(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform); err != nil {
 			return nil, decision, err

@@ -10,11 +10,13 @@ import (
 // OpenAIFailoverHandler 管理端「换号规则」页 OpenAI 标签：规则表、分组开关与换号统计。
 type OpenAIFailoverHandler struct {
 	policyService *service.OpenAIFailoverPolicyService
+	// stickyMagnetService 是「OpenAI 优先回流」（openai_sticky_magnet_handler.go）。
+	stickyMagnetService *service.OpenAIStickyMagnetService
 }
 
 // NewOpenAIFailoverHandler 构造。
-func NewOpenAIFailoverHandler(policyService *service.OpenAIFailoverPolicyService) *OpenAIFailoverHandler {
-	return &OpenAIFailoverHandler{policyService: policyService}
+func NewOpenAIFailoverHandler(policyService *service.OpenAIFailoverPolicyService, stickyMagnetService *service.OpenAIStickyMagnetService) *OpenAIFailoverHandler {
+	return &OpenAIFailoverHandler{policyService: policyService, stickyMagnetService: stickyMagnetService}
 }
 
 // Overview GET /admin/openai-failover

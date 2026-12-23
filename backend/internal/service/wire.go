@@ -994,6 +994,7 @@ var ProviderSet = wire.NewSet(
 	NewAnthropicSessionMergeService,
 	NewAnthropicStickyMagnetService,
 	NewOpenAIFailoverPolicyService,
+	NewOpenAIStickyMagnetService,
 	NewTLSFingerprintProfileService,
 	ProvidePluginManager,
 	NewDigestSessionStore,

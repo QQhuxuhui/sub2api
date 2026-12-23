@@ -350,6 +350,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 						return
 					}
 					if c.Writer.Size() != writerSizeBeforeForward {
+						h.recordOpenAIStickyMagnetFailure(c, apiKey.GroupID, account, failoverErr) // dev 挂点：OpenAI 优先回流采样
 						if !ruleSwitch {
 							h.gatewayService.ObserveOpenAIAccountHealthFailure(c.Request.Context(), account, err)
 						}
@@ -359,6 +360,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 					if !ruleSwitch && failoverErr.ShouldReportAccountScheduleFailure() {
 						h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, reqModel, false, nil), false, nil, err)
 					}
+					h.recordOpenAIStickyMagnetFailure(c, apiKey.GroupID, account, failoverErr) // dev 挂点：OpenAI 优先回流采样
 					if !failoverErr.ShouldRetryNextAccount() {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
@@ -429,6 +431,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		} else {
 			h.gatewayService.ReportOpenAIAccountScheduleResult(account, openAIAccountScheduleModel(c, account, reqModel, false, result), true, nil)
 		}
+		h.recordOpenAIStickyMagnetSuccess(c, apiKey.GroupID, account, result) // dev 挂点：OpenAI 优先回流采样
 
 		submitChatUsage(result)
 		reqLog.Debug("openai_chat_completions.request_completed",

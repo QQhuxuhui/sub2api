@@ -11,7 +11,8 @@ export default {
       openai: 'OpenAI',
       cacheFill: '缓存兜底',
       sessionMerge: '会话归并',
-      stickyMagnet: '优先回流'
+      stickyMagnet: '优先回流',
+      openaiStickyMagnet: 'OpenAI 优先回流'
     },
     groups: {
       title: '启用分组',
@@ -68,6 +69,11 @@ export default {
       idsPlaceholder: '留空不限，逗号或换行分隔',
       invalidIds: '名单只能填正整数 ID',
       empty: '没有 Anthropic 分组'
+    },
+    openaiStickyMagnet: {
+      title: 'OpenAI 优先回流',
+      hint: '会话粘在低优先级号上、而高优先级（数字小）号有空位且近期失败率不高时，把会话迁回；同一会话冷却期内只迁一次。仅 OpenAI 分组、旧调度（高级调度器关闭时），WS 与带 previous_response_id 的请求不迁。',
+      empty: '没有 OpenAI 分组'
     },
     stickyMagnet: {
       title: '优先级磁性',
