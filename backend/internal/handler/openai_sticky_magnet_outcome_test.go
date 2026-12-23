@@ -117,3 +117,11 @@ func TestOpenAIStickyMagnetOutcome_Success(t *testing.T) {
 	h.recordOpenAIStickyMagnetSuccess(c, &gid, acc, &service.OpenAIForwardResult{})
 	require.Equal(t, []int64{7}, store.success)
 }
+
+func TestOpenAIStickyMagnetContextForChatBody(t *testing.T) {
+	base := context.Background()
+	require.Equal(t, base, openAIStickyMagnetContextForChatBody(base, []byte(`{"messages":[]}`)))
+	require.Equal(t, base, openAIStickyMagnetContextForChatBody(base, []byte(`{"input":"hi","previous_response_id":"  "}`)))
+	marked := openAIStickyMagnetContextForChatBody(base, []byte(`{"input":"hi","previous_response_id":"resp_1"}`))
+	require.NotEqual(t, base, marked, "带 previous_response_id 的 Responses 形状请求应禁用回流")
+}

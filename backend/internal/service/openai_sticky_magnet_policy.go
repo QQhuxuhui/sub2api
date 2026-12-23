@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 	"sync"
@@ -79,16 +80,21 @@ func NormalizeOpenAIStickyMagnetConfig(cfg OpenAIStickyMagnetConfig) (OpenAIStic
 // DecodeOpenAIStickyMagnetConfig parses an admin payload, refusing unknown
 // fields (a user list included: this feature has none).
 func DecodeOpenAIStickyMagnetConfig(raw []byte) (OpenAIStickyMagnetConfig, error) {
-	var cfg OpenAIStickyMagnetConfig
+	var cfg *OpenAIStickyMagnetConfig
 	dec := json.NewDecoder(strings.NewReader(string(raw)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&cfg); err != nil {
-		return cfg, infraerrors.BadRequest(openAIStickyMagnetConfigInvalid, "Invalid request: "+err.Error())
+		return OpenAIStickyMagnetConfig{}, infraerrors.BadRequest(openAIStickyMagnetConfigInvalid, "Invalid request: "+err.Error())
 	}
-	if dec.More() {
-		return cfg, infraerrors.BadRequest(openAIStickyMagnetConfigInvalid, "Invalid request: trailing data")
+	if cfg == nil {
+		return OpenAIStickyMagnetConfig{}, infraerrors.BadRequest(openAIStickyMagnetConfigInvalid, "Invalid request: empty body")
 	}
-	return cfg, nil
+	// Anything after the object, a stray closing bracket included, is refused.
+	var extra json.RawMessage
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return OpenAIStickyMagnetConfig{}, infraerrors.BadRequest(openAIStickyMagnetConfigInvalid, "Invalid request: trailing data")
+	}
+	return *cfg, nil
 }
 
 // openAIStickyMagnetRule is the resolved setting of one enabled group.

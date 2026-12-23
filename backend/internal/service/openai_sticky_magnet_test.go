@@ -296,3 +296,24 @@ func TestOpenAIStickyMagnet_SelectWithSchedulerSetsRequestContext(t *testing.T) 
 	require.NoError(t, err)
 	require.Equal(t, int64(1), res.Account.ID, "经调度入口时应带上外层约束并回流")
 }
+
+func TestOpenAIStickyMagnetConfig_DecodeRejectsTrailingAndNull(t *testing.T) {
+	for _, raw := range []string{`{"groups":[]}}`, `{"groups":[]}]`, `null`, `{"groups":[]} {"groups":[]}`} {
+		_, err := DecodeOpenAIStickyMagnetConfig([]byte(raw))
+		require.Error(t, err, raw)
+	}
+	cfg, err := DecodeOpenAIStickyMagnetConfig([]byte(` {"groups":[{"group_id":16,"mode":"apply"}]} `))
+	require.NoError(t, err)
+	require.Len(t, cfg.Groups, 1)
+}
+
+func TestOpenAIStickyMagnet_DisabledContextFromChatKeepsBinding(t *testing.T) {
+	f := newOAMagnetFixture(t, AnthropicStickyMagnetModeApply, 0)
+	group := &Group{ID: f.gid, Platform: PlatformOpenAI, Status: StatusActive, Hydrated: true}
+	ctx := WithOpenAIStickyMagnetDisabled(context.WithValue(context.Background(), ctxkey.Group, group))
+	res, _, err := f.svc.SelectAccountWithScheduler(ctx, &f.gid, "", oaMagnetSession, oaMagnetModel, nil, OpenAIUpstreamTransportAny, false)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), res.Account.ID)
+	require.Equal(t, int64(2), f.mem.binding(oaMagnetKey()))
+	require.False(t, f.mem.cooldown[oaMagnetKey()])
+}
