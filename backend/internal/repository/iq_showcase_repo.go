@@ -21,11 +21,12 @@ const (
 )
 
 type iqShowcaseRepository struct {
-	db *sql.DB
+	db      *sql.DB
+	keySlot chan struct{} // see WithMonitorKey
 }
 
 func NewIQShowcaseRepository(db *sql.DB) service.IQShowcaseRepository {
-	return &iqShowcaseRepository{db: db}
+	return &iqShowcaseRepository{db: db, keySlot: make(chan struct{}, 1)}
 }
 
 // inTx runs fn in a transaction and repeats it when PostgreSQL picked it as
@@ -395,7 +396,15 @@ func (r *iqShowcaseRepository) ListKeyOptions(ctx context.Context, groupID int64
 }
 
 func (r *iqShowcaseRepository) WithMonitorKey(ctx context.Context, userID, groupID int64, name string, create func(context.Context) (int64, error)) (int64, error) {
-	// A session lock on its own connection: create runs its own transaction.
+	// A session lock on its own connection: create runs its own transaction on
+	// another one. Only one call at a time holds a connection while waiting for
+	// a second, so they cannot use up the pool among themselves.
+	select {
+	case r.keySlot <- struct{}{}:
+		defer func() { <-r.keySlot }()
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
 	conn, err := r.db.Conn(ctx)
 	if err != nil {
 		return 0, err

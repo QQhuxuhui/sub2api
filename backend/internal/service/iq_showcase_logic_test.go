@@ -313,6 +313,7 @@ func TestIQShowcaseSendPendingAlerts(t *testing.T) {
 	require.NoError(t, s.SendPendingAlerts(context.Background()))
 	require.Equal(t, []int64{2}, repo.finished, "a failed mail stays queued until it expires")
 	require.Empty(t, repo.delivered)
+	require.Equal(t, []int64{1}, repo.failed)
 	s.sendMail = func(_ context.Context, subject, html string) error {
 		require.Equal(t, "s/h", subject+"/"+html)
 		return nil
@@ -320,11 +321,10 @@ func TestIQShowcaseSendPendingAlerts(t *testing.T) {
 	repo.pending, repo.finished = repo.pending[1:], nil
 	require.NoError(t, s.SendPendingAlerts(context.Background()))
 	require.Empty(t, repo.delivered, "too old to send even when mail works again")
-	repo.pending = []*IQShowcasePendingAlert{{ItemID: 1, Body: `{"subject":"s","html":"h","recovered":{"subject":"r","html":"ok"}}`}}
+	repo.pending = []*IQShowcasePendingAlert{{ItemID: 1, Body: body}}
 	require.NoError(t, s.SendPendingAlerts(context.Background()))
 	require.Equal(t, []int64{2, 1}, repo.finished)
 	require.Equal(t, []int64{1}, repo.delivered)
-	require.JSONEq(t, `{"subject":"r","html":"ok"}`, repo.recovered)
 	// The second mail is dropped while the first one is being sent.
 	repo.dropped, repo.finished = map[int64]bool{}, nil
 	repo.pending = []*IQShowcasePendingAlert{{ItemID: 1, Body: body}, {ItemID: 2, Body: body}}

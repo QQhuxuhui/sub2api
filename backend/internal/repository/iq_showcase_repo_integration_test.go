@@ -531,7 +531,7 @@ func TestIQShowcaseAlertQueue(t *testing.T) {
 	a := mine()
 	require.NotNil(t, a)
 	pending := func(at time.Time) bool {
-		ok, err := f.repo.AlertStillPending(f.ctx, it.ID, at)
+		ok, err := f.repo.BeginAlert(f.ctx, &service.IQShowcasePendingAlert{ItemID: it.ID, Kind: "low", QueuedAt: at})
 		require.NoError(t, err)
 		return ok
 	}
@@ -540,51 +540,74 @@ func TestIQShowcaseAlertQueue(t *testing.T) {
 	iqShowcaseExec(t, "UPDATE iq_showcase_items SET logic_enabled = FALSE WHERE id = $1", it.ID)
 	require.False(t, pending(a.QueuedAt), "stopped while an earlier mail was being sent")
 	iqShowcaseExec(t, "UPDATE iq_showcase_items SET logic_enabled = TRUE WHERE id = $1", it.ID)
-	require.Equal(t, []any{"body", 1, false}, []any{a.Body, a.Attempts, a.Expired})
+	require.Equal(t, []any{"body", 1}, []any{a.Body, a.Attempts})
 	require.Nil(t, mine(), "the next attempt waits")
 	iqShowcaseExec(t, "UPDATE iq_showcase_items SET alert_pending_next_at = NOW(), alert_pending_at = NOW() - INTERVAL '25 hours' WHERE id = $1", it.ID)
 	b := mine()
-	require.True(t, b.Expired)
-	require.NoError(t, f.repo.FinishAlert(f.ctx, a, false, ""))
+	current, err := f.repo.BeginAlert(f.ctx, b)
+	require.NoError(t, err)
+	require.True(t, current && b.Expired)
+	require.NoError(t, f.repo.FinishAlert(f.ctx, a, false))
 	got, _ := f.repo.GetItem(f.ctx, it.ID)
 	require.Equal(t, "low", got.AlertPendingKind, "a newer mail is not dropped for an older one")
-	require.NoError(t, f.repo.FinishAlert(f.ctx, b, false, ""))
+	require.NoError(t, f.repo.FinishAlert(f.ctx, b, false))
 	require.Nil(t, mine())
 	f.round(it.ID, 0.1, nil)
 	f.edit(it.ID, func(i *service.IQShowcaseItem) { i.Enabled = false })
 	require.Nil(t, mine(), "stopping an item drops its mail")
 
-	// Recovered while the mail was being sent: the recovery follows.
 	f.edit(it.ID, func(i *service.IQShowcaseItem) { i.Enabled = true })
-	recover := func() {
-		iqShowcaseExec(t, "UPDATE iq_showcase_items SET alert_state = 'ok', alert_pending_kind = '', alert_pending_at = NULL, alert_pending_next_at = NULL WHERE id = $1", it.ID)
+	begin := func() *service.IQShowcasePendingAlert {
+		a := mine()
+		require.NotNil(t, a)
+		ok, err := f.repo.BeginAlert(f.ctx, a)
+		require.NoError(t, err)
+		require.True(t, ok && !a.Expired)
+		return a
+	}
+	told := func() bool {
+		got, err := f.repo.GetItem(f.ctx, it.ID)
+		require.NoError(t, err)
+		return got.AlertTold
+	}
+	// A normal round while a problem mail may be out queues its recovery.
+	recovers := func() {
+		require.True(t, told(), "known before the mail goes out, so a crash loses nothing")
+		iqShowcaseExec(t, "UPDATE iq_showcase_items SET alert_state = 'ok', alert_pending_kind = 'ok', alert_pending_at = clock_timestamp(), alert_pending_next_at = NOW() WHERE id = $1", it.ID)
 	}
 	f.round(it.ID, 0.1, nil)
-	a = mine()
-	recover()
-	require.NoError(t, f.repo.FinishAlert(f.ctx, a, true, "recovered"))
-	b = mine()
-	require.Equal(t, []any{"ok", "recovered"}, []any{b.Kind, b.Body})
-	got, _ = f.repo.GetItem(f.ctx, it.ID)
-	require.True(t, got.AlertTold)
-	require.NoError(t, f.repo.FinishAlert(f.ctx, b, true, ""))
-	got, _ = f.repo.GetItem(f.ctx, it.ID)
-	require.False(t, got.AlertTold)
+	a = begin()
+	recovers()
+	require.NoError(t, f.repo.FinishAlert(f.ctx, a, true))
+	b = begin()
+	require.Equal(t, "ok", b.Kind)
+	require.True(t, told())
+	require.NoError(t, f.repo.FinishAlert(f.ctx, b, true))
+	require.False(t, told())
 	require.Nil(t, mine())
-	// Still bad when it was sent: nothing follows yet.
+	// The problem mail failed after all: neither is sent.
 	f.round(it.ID, 0.1, nil)
-	require.NoError(t, f.repo.FinishAlert(f.ctx, mine(), true, "recovered"))
+	a = begin()
+	recovers()
+	require.NoError(t, f.repo.FailAlert(f.ctx, a))
+	require.False(t, told())
 	require.Nil(t, mine())
-	got, _ = f.repo.GetItem(f.ctx, it.ID)
-	require.True(t, got.AlertTold)
+	// Told before: a failed second mail does not take that back.
+	f.round(it.ID, 0.1, nil)
+	require.NoError(t, f.repo.FinishAlert(f.ctx, begin(), true))
+	f.round(it.ID, 0.1, nil)
+	a = begin()
+	recovers()
+	require.NoError(t, f.repo.FailAlert(f.ctx, a))
+	require.True(t, told())
+	require.NotNil(t, mine())
 	// Changed while it was sent: it starts over.
 	f.round(it.ID, 0.1, nil)
-	a = mine()
+	a = begin()
 	f.edit(it.ID, func(i *service.IQShowcaseItem) { i.Model = "gpt-new" })
-	require.NoError(t, f.repo.FinishAlert(f.ctx, a, true, "recovered"))
+	require.NoError(t, f.repo.FinishAlert(f.ctx, a, true))
+	require.False(t, told())
 	require.Nil(t, mine())
-	got, _ = f.repo.GetItem(f.ctx, it.ID)
-	require.False(t, got.AlertTold)
 
 	// Editing the questions makes a waiting mail outdated.
 	set, err := f.probe.CreateSet(f.ctx, &service.IQProbeQuestionSet{Name: "mail"})
@@ -678,6 +701,20 @@ func TestIQShowcaseRoutes(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "unknown", all[0].RouteState)
 
+	// A failed request may still be billed, and its usage may come late.
+	f.draw(it.ID, func(r *service.IQShowcaseResult) {
+		r.Success, r.SVG, r.Error = false, "", "broken stream"
+		r.IQShowcaseRoute = service.IQShowcaseRoute{RequestedAt: &now, RequestID: "client:late", RouteState: "pending"}
+	})
+	iqShowcaseExec(t, "UPDATE iq_showcase_results SET created_at = NOW() - INTERVAL '6 minutes' WHERE request_id = 'client:late'")
+	resolve()
+	iqShowcaseExec(t, `INSERT INTO usage_logs (user_id, api_key_id, account_id, group_id, request_id, model, created_at) VALUES ($1, $2, $3, $4, 'client:late', 'gpt-x', NOW())`,
+		f.user, f.key, account.ID, f.group)
+	resolve()
+	var state, name string
+	require.NoError(t, integrationDB.QueryRowContext(f.ctx, "SELECT route_state, account_name FROM iq_showcase_results WHERE request_id = 'client:late'").Scan(&state, &name))
+	require.Equal(t, "resolved/acc-one", state+"/"+name)
+
 	// The probe's own key does not count towards the suggested models.
 	models, err := f.repo.TopModels(f.ctx, f.group, now.Add(-time.Hour), 5)
 	require.NoError(t, err)
@@ -730,6 +767,28 @@ func TestIQShowcaseMonitorKey(t *testing.T) {
 	require.Equal(t, 1, created)
 	for _, id := range ids {
 		require.Equal(t, ids[0], id)
+	}
+	// Requests for different groups must not hold every connection while each
+	// of them needs one more to create its key.
+	integrationDB.SetMaxOpenConns(3)
+	defer integrationDB.SetMaxOpenConns(0)
+	short, cancel := context.WithTimeout(f.ctx, 20*time.Second)
+	defer cancel()
+	errs := make([]error, 6)
+	for n := range errs {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			_, errs[n] = f.repo.WithMonitorKey(short, f.user, int64(-1-n), "monitor", func(ctx context.Context) (int64, error) {
+				time.Sleep(20 * time.Millisecond)
+				var one int64
+				return one, integrationDB.QueryRowContext(ctx, "SELECT 1").Scan(&one)
+			})
+		}(n)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		require.NoError(t, err)
 	}
 	iqShowcaseExec(t, "UPDATE api_keys SET quota = 1, quota_used = 1 WHERE id = $1", ids[0])
 	id, err := f.repo.WithMonitorKey(f.ctx, f.user, f.group, "monitor", create)

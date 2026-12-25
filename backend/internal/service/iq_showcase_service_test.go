@@ -40,7 +40,7 @@ type iqShowcaseFakeRepo struct {
 	dropped              map[int64]bool
 	beforeEdit           func(*IQShowcaseItem) // someone else's edit, saved in between
 	delivered            []int64
-	recovered            string
+	failed               []int64
 	finished             []int64
 	monitored            int64 // existing monitor key
 	done                 chan struct{}
@@ -164,14 +164,18 @@ func (r *iqShowcaseFakeRepo) CompleteLogicRound(_ context.Context, _ IQShowcaseL
 func (r *iqShowcaseFakeRepo) ClaimPendingAlerts(context.Context) ([]*IQShowcasePendingAlert, error) {
 	return r.pending, nil
 }
-func (r *iqShowcaseFakeRepo) AlertStillPending(_ context.Context, id int64, _ time.Time) (bool, error) {
-	return !r.dropped[id], nil
+func (r *iqShowcaseFakeRepo) BeginAlert(_ context.Context, a *IQShowcasePendingAlert) (bool, error) {
+	return !r.dropped[a.ItemID], nil
 }
-func (r *iqShowcaseFakeRepo) FinishAlert(_ context.Context, a *IQShowcasePendingAlert, delivered bool, recovered string) error {
+func (r *iqShowcaseFakeRepo) FinishAlert(_ context.Context, a *IQShowcasePendingAlert, delivered bool) error {
 	r.finished = append(r.finished, a.ItemID)
 	if delivered {
-		r.delivered, r.recovered = append(r.delivered, a.ItemID), recovered
+		r.delivered = append(r.delivered, a.ItemID)
 	}
+	return nil
+}
+func (r *iqShowcaseFakeRepo) FailAlert(_ context.Context, a *IQShowcasePendingAlert) error {
+	r.failed = append(r.failed, a.ItemID)
 	return nil
 }
 func (r *iqShowcaseFakeRepo) ListPrompts(context.Context) ([]*IQShowcasePrompt, error) {

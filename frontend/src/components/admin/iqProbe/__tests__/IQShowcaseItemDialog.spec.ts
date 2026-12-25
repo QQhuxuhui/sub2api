@@ -145,9 +145,26 @@ describe('IQShowcaseItemDialog', () => {
     await flushPromises()
     const [id, input] = updateItem.mock.calls[0]
     expect(id).toBe(3)
-    expect(input).toMatchObject({ max_output_tokens: 900, title: 'pelican', use_global_prompt: false, prompt: 'draw', public: false })
-    expect(input).not.toHaveProperty('api_key_id')
-    expect(input).not.toHaveProperty('alert_threshold')
+    expect(input).toEqual({ max_output_tokens: 900 })
+  })
+
+  it('sends only what was edited, with what belongs to it', async () => {
+    const save = async (item: Record<string, unknown>, edit: (w: ReturnType<typeof mountDialog>) => Promise<unknown>) => {
+      const wrapper = mountDialog(item)
+      await flushPromises()
+      await edit(wrapper)
+      await wrapper.find('[data-test="iq-showcase-save"]').trigger('click')
+      await flushPromises()
+      return updateItem.mock.lastCall![1]
+    }
+    expect(await save(plain, (w) => w.find('[data-test="iq-showcase-model"]').setValue('gpt-y'))).toEqual({ model: 'gpt-y', title: '' })
+    expect(await save(existing, (w) => w.find('[data-test="iq-showcase-model"]').setValue('gpt-y'))).toEqual({ model: 'gpt-y' })
+    const moved = await save(existing, async (w) => {
+      await w.find('[data-test="iq-showcase-group"]').setValue(7)
+      await flushPromises()
+      await w.find('[data-test="iq-showcase-model"]').setValue('gpt-x')
+    })
+    expect(moved).toEqual({ group_id: 7, model: 'gpt-x', protocol: 'anthropic_messages' })
   })
 
   it('drops reasoning effort for protocols without it', async () => {

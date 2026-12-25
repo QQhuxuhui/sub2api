@@ -85,7 +85,7 @@ type IQShowcaseItem struct {
 	ConsecutiveLow      int     `json:"consecutive_low"`
 	ConsecutiveInvalid  int     `json:"consecutive_invalid"`
 	AlertPendingKind    string  `json:"-"`
-	AlertTold           bool    `json:"-"` // the last delivered mail reported a problem
+	AlertTold           bool    `json:"-"` // a problem mail may have arrived since the last recovery mail
 
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
@@ -256,9 +256,11 @@ type IQShowcasePendingAlert struct {
 	Body     string
 	Attempts int
 	QueuedAt time.Time
-	Expired  bool
 	AlertRev int
 	StateVer string
+	// Set by BeginAlert.
+	Expired bool
+	WasTold bool
 }
 
 // IQShowcaseDue is one check whose time has come.
@@ -476,12 +478,14 @@ type IQShowcaseRepository interface {
 	// ResolveRoutes fills in accounts and rules of recent requests.
 	ResolveRoutes(ctx context.Context) error
 	// ClaimPendingAlerts takes the alert mails that are due and pushes their
-	// next attempt back; FinishAlert drops one that was sent or given up.
-	// When a problem was delivered but is over by now, it queues recovered.
-	// AlertStillPending tells whether a claimed mail is still worth sending.
+	// next attempt back. BeginAlert comes right before sending: it tells
+	// whether the mail is still wanted and notes that it may arrive, so that
+	// a recovery is reported even if the process dies meanwhile. FinishAlert
+	// drops a mail that was sent or given up; FailAlert takes the note back.
 	ClaimPendingAlerts(ctx context.Context) ([]*IQShowcasePendingAlert, error)
-	AlertStillPending(ctx context.Context, itemID int64, queuedAt time.Time) (bool, error)
-	FinishAlert(ctx context.Context, a *IQShowcasePendingAlert, delivered bool, recovered string) error
+	BeginAlert(ctx context.Context, a *IQShowcasePendingAlert) (bool, error)
+	FinishAlert(ctx context.Context, a *IQShowcasePendingAlert, delivered bool) error
+	FailAlert(ctx context.Context, a *IQShowcasePendingAlert) error
 
 	// Seed makes sure the built-in set and a site-wide prompt exist, and
 	// repairs what an older image may have edited without knowing the new

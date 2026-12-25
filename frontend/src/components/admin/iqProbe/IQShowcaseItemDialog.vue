@@ -236,6 +236,8 @@ const models = ref<string[]>([])
 const modelsLoading = ref(false)
 const modelTouched = ref(false)
 const saving = ref(false)
+/** The form as it opened; an edit sends only what differs from it. */
+let opened = { ...defaults, customPrompt: false, prompt: '' }
 // Opens for an item that already uses one of its fields, so an edit never
 // hides settings that are in effect.
 const advancedOpen = ref(false)
@@ -340,6 +342,7 @@ watch(
     keyId.value = e?.api_key_id ?? null
     customPrompt.value = !!e && e.prompt_rev === null
     prompt.value = e?.prompt ?? ''
+    opened = { ...form, customPrompt: customPrompt.value, prompt: prompt.value }
     threshold.value = iqPoints(e?.alert_threshold ?? 0.7)
     modelTouched.value = !!e
     const basic: Field[] = ['group_id', 'model', 'enabled', 'protocol']
@@ -348,6 +351,21 @@ watch(
   },
   { immediate: true },
 )
+
+/** Leaves out what was not touched, so another administrator's change to it stays. */
+function changedOnly(input: IQShowcaseItemInput): IQShowcaseItemInput {
+  const out = { ...input }
+  for (const f of fields) if (input[f] === opened[f]) delete out[f]
+  // Chosen together with the new group.
+  if (form.group_id !== opened.group_id) Object.assign(out, { model: input.model, protocol: input.protocol })
+  // An empty title follows the model.
+  if (form.title === '' && 'model' in out) out.title = ''
+  if (customPrompt.value === opened.customPrompt && (!customPrompt.value || prompt.value === opened.prompt)) {
+    delete out.use_global_prompt
+    delete out.prompt
+  }
+  return out
+}
 
 async function save() {
   saving.value = true
@@ -359,7 +377,7 @@ async function save() {
     input.use_global_prompt = !customPrompt.value
     if (customPrompt.value) input.prompt = prompt.value
     if (keyId.value !== null && !(keepsGroup.value && keyId.value === e?.api_key_id)) input.api_key_id = keyId.value
-    if (e) await iqShowcaseAdminAPI.updateItem(e.id, input)
+    if (e) await iqShowcaseAdminAPI.updateItem(e.id, changedOnly(input))
     else await iqShowcaseAdminAPI.createItem(input)
     appStore.showSuccess(t('iqShowcase.admin.saved'))
     emit('saved')
