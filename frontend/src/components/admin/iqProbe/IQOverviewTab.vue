@@ -79,7 +79,7 @@
             <span class="block truncate font-mono text-xs text-gray-500 dark:text-gray-400">{{ m.model }}</span>
             <span class="mt-2 flex items-end gap-3">
               <span class="w-10 text-2xl font-semibold tabular-nums text-gray-900 dark:text-white">{{ m.last_score === null ? '—' : iqPoints(m.last_score) }}</span>
-              <IQScoreBars class="min-w-0 flex-1" compact :trend="m.trend ?? []" :threshold="m.alert_enabled ? m.alert_threshold : undefined" />
+              <IQScoreBars class="min-w-0 flex-1" compact hourly :trend="m.trend ?? []" :threshold="m.alert_enabled ? m.alert_threshold : undefined" />
             </span>
           </button>
         </div>

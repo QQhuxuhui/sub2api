@@ -30,6 +30,29 @@ export function iqScoreTone(score: number | null, threshold = IQ_LOW_SCORE): 'go
   return score < threshold ? 'low' : 'good'
 }
 
+/** One bar: a round, or everything that ran in one hour. */
+export interface IQBar {
+  at: string
+  /** Of an hour: the lowest score, so a short dip still shows. */
+  score: number | null
+  rounds: number
+  invalid: number
+}
+
+/** The last 24 hours by the hour, oldest first; null where nothing ran. */
+export function iqHourlyBars(points: IQShowcaseTrendPoint[], now: number): (IQBar | null)[] {
+  const bars: (IQBar | null)[] = Array(24).fill(null)
+  for (const p of points) {
+    const ago = Math.max(0, Math.floor((now - Date.parse(p.at)) / 3_600_000))
+    if (!(ago < 24)) continue
+    const bar = (bars[23 - ago] ??= { at: p.at, score: null, rounds: 0, invalid: 0 })
+    bar.rounds++
+    if (p.score === null) bar.invalid++
+    else bar.score = bar.score === null ? p.score : Math.min(bar.score, p.score)
+  }
+  return bars
+}
+
 /** The four buckets of the overview, in the order they are checked. */
 export type IQHealth = 'idle' | 'bad' | 'low' | 'good'
 export const IQ_HEALTHS: IQHealth[] = ['good', 'low', 'bad', 'idle']

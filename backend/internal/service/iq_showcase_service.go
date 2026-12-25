@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
@@ -57,7 +58,8 @@ type IQShowcaseService struct {
 	repo     IQShowcaseRepository
 	settings *SettingService
 	apiKeys  iqShowcaseKeyService
-	sendMail func(ctx context.Context, subject, body string) error
+	sendMail func(ctx context.Context, only []string, subject, body string) (left []string, err error)
+	seeded   atomic.Bool // no round starts before Seed has succeeded
 	models   iqShowcaseModelCache
 	baseURL  string
 	client   *http.Client
@@ -88,8 +90,8 @@ func NewIQShowcaseService(repo IQShowcaseRepository, settings *SettingService, a
 			// Loopback never goes through a proxy; the context carries the deadline.
 			Transport: &http.Transport{Proxy: nil, ForceAttemptHTTP2: false, MaxIdleConnsPerHost: iqShowcaseMaxConcurrent},
 		},
-		sendMail: func(ctx context.Context, subject, body string) error {
-			return sendIQAlertMail(ctx, ops, email, subject, body)
+		sendMail: func(ctx context.Context, only []string, subject, body string) ([]string, error) {
+			return sendIQAlertMail(ctx, ops, email, only, subject, body)
 		},
 		now:          time.Now,
 		svgTimeout:   iqShowcaseExecTimeout,
@@ -140,7 +142,7 @@ func (s *IQShowcaseService) releaseSlot() { <-s.sem }
 // RunDue starts every due check this instance has a free slot for. A slot is
 // taken before the claim, so a claimed item never waits for one.
 func (s *IQShowcaseService) RunDue(ctx context.Context) {
-	if s.ctx.Err() != nil {
+	if s.ctx.Err() != nil || !s.seeded.Load() {
 		return
 	}
 	due, err := s.repo.ListDue(ctx, iqShowcaseDueBatch)
@@ -175,6 +177,9 @@ func (s *IQShowcaseService) RunNow(ctx context.Context, id int64, check string) 
 	}
 	if _, err := s.repo.GetItem(ctx, id); err != nil {
 		return err
+	}
+	if !s.seeded.Load() {
+		return ErrIQShowcaseNotReady
 	}
 	if !s.tryAcquireSlot() {
 		return ErrIQShowcaseNoSlot
@@ -336,13 +341,18 @@ func (s *IQShowcaseService) probe(ctx context.Context, item *IQShowcaseItem) *IQ
 	return result
 }
 
-// Seed writes the built-in question set and drawing prompt when missing.
+// Seed writes the built-in question set and drawing prompt when missing and
+// raises the revisions an older image did not. Rounds wait for it.
 func (s *IQShowcaseService) Seed(ctx context.Context) error {
 	set, questions, err := builtinIQProbeSet()
 	if err != nil {
 		return err
 	}
-	return s.repo.Seed(ctx, set, questions, IQShowcaseDefaultPrompt)
+	if err := s.repo.Seed(ctx, set, questions, IQShowcaseDefaultPrompt); err != nil {
+		return err
+	}
+	s.seeded.Store(true)
+	return nil
 }
 
 // Maintenance prunes old rows and stray cards.

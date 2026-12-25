@@ -517,107 +517,142 @@ func TestIQShowcaseLogicRounds(t *testing.T) {
 func TestIQShowcaseAlertQueue(t *testing.T) {
 	f := newIQShowcaseFixture(t)
 	it := f.item(nil)
-	f.round(it.ID, 0.1, nil)
+	tokens := 0
 	mine := func() *service.IQShowcasePendingAlert {
-		list, err := f.repo.ClaimPendingAlerts(f.ctx)
+		tokens++
+		a, err := f.repo.NextAlert(f.ctx, fmt.Sprintf("t%d", tokens), 5*time.Minute)
 		require.NoError(t, err)
-		for _, a := range list {
-			if a.ItemID == it.ID {
-				return a
-			}
+		if a != nil {
+			require.Equal(t, it.ID, a.ItemID)
 		}
-		return nil
+		return a
 	}
-	a := mine()
-	require.NotNil(t, a)
-	pending := func(at time.Time) bool {
-		ok, err := f.repo.BeginAlert(f.ctx, &service.IQShowcasePendingAlert{ItemID: it.ID, Kind: "low", QueuedAt: at})
+	settle := func(a *service.IQShowcasePendingAlert, delivered bool, left ...string) {
+		require.NoError(t, f.repo.SettleAlert(f.ctx, a, delivered, left))
+	}
+	item := func() *service.IQShowcaseItem {
+		got, err := f.repo.GetItem(f.ctx, it.ID)
 		require.NoError(t, err)
-		return ok
+		return got
 	}
-	require.True(t, pending(a.QueuedAt))
-	require.False(t, pending(a.QueuedAt.Add(time.Second)), "another mail took its place")
-	iqShowcaseExec(t, "UPDATE iq_showcase_items SET logic_enabled = FALSE WHERE id = $1", it.ID)
-	require.False(t, pending(a.QueuedAt), "stopped while an earlier mail was being sent")
-	iqShowcaseExec(t, "UPDATE iq_showcase_items SET logic_enabled = TRUE WHERE id = $1", it.ID)
-	require.Equal(t, []any{"body", 1}, []any{a.Body, a.Attempts})
+	set := func(sql string) { iqShowcaseExec(t, "UPDATE iq_showcase_items SET "+sql+" WHERE id = $1", it.ID) }
+	due := func() { set("alert_pending_next_at = NOW()") }
+	leaseOver := func() { set("alert_send_until = NOW()") }
+	// A normal round while a problem mail may be out queues its recovery.
+	recovers := func() {
+		require.True(t, item().AlertTold, "known before the mail goes out, so a crash loses nothing")
+		set("alert_state = 'ok', alert_pending_kind = 'ok', alert_pending_attempts = 0, alert_pending_at = clock_timestamp(), alert_pending_next_at = NOW()")
+	}
+
+	f.round(it.ID, 0.1, nil)
+	a := mine()
+	require.Equal(t, []any{"low", "body", 1, false, false}, []any{a.Kind, a.Body, a.Attempts, a.Expired, a.WasTold})
+	require.Nil(t, a.To)
+	due()
+	require.Nil(t, mine(), "one send at a time")
+	set("alert_pending_next_at = NOW() + INTERVAL '1 minute'")
+	settle(a, false)
+	require.False(t, item().AlertTold)
 	require.Nil(t, mine(), "the next attempt waits")
-	iqShowcaseExec(t, "UPDATE iq_showcase_items SET alert_pending_next_at = NOW(), alert_pending_at = NOW() - INTERVAL '25 hours' WHERE id = $1", it.ID)
-	b := mine()
-	current, err := f.repo.BeginAlert(f.ctx, b)
-	require.NoError(t, err)
-	require.True(t, current && b.Expired)
-	require.NoError(t, f.repo.FinishAlert(f.ctx, a, false))
-	got, _ := f.repo.GetItem(f.ctx, it.ID)
-	require.Equal(t, "low", got.AlertPendingKind, "a newer mail is not dropped for an older one")
-	require.NoError(t, f.repo.FinishAlert(f.ctx, b, false))
+	due()
+	a = mine()
+	require.Equal(t, 2, a.Attempts)
+	// Some got it: only the others are tried again.
+	settle(a, true, "b@x")
+	due()
+	a = mine()
+	require.Equal(t, []string{"b@x"}, a.To)
+	settle(a, false)
+	require.True(t, item().AlertTold, "the others were told")
+	due()
+	settle(mine(), true)
+	require.Equal(t, []any{"", true}, []any{item().AlertPendingKind, item().AlertTold})
+	f.round(it.ID, 0.1, nil)
+	a = mine()
+	require.Nil(t, a.To, "a new mail goes to everyone")
+	settle(a, true)
+
+	// Too old to send.
+	f.round(it.ID, 0.1, nil)
+	set("alert_pending_at = NOW() - INTERVAL '24 hours'")
+	require.True(t, mine().Expired)
 	require.Nil(t, mine())
 	f.round(it.ID, 0.1, nil)
 	f.edit(it.ID, func(i *service.IQShowcaseItem) { i.Enabled = false })
 	require.Nil(t, mine(), "stopping an item drops its mail")
-
 	f.edit(it.ID, func(i *service.IQShowcaseItem) { i.Enabled = true })
-	begin := func() *service.IQShowcasePendingAlert {
-		a := mine()
-		require.NotNil(t, a)
-		ok, err := f.repo.BeginAlert(f.ctx, a)
-		require.NoError(t, err)
-		require.True(t, ok && !a.Expired)
-		return a
-	}
-	told := func() bool {
-		got, err := f.repo.GetItem(f.ctx, it.ID)
-		require.NoError(t, err)
-		return got.AlertTold
-	}
-	// A normal round while a problem mail may be out queues its recovery.
-	recovers := func() {
-		require.True(t, told(), "known before the mail goes out, so a crash loses nothing")
-		iqShowcaseExec(t, "UPDATE iq_showcase_items SET alert_state = 'ok', alert_pending_kind = 'ok', alert_pending_at = clock_timestamp(), alert_pending_next_at = NOW() WHERE id = $1", it.ID)
-	}
+
+	// Recovered while the mail was being sent: the recovery follows it.
 	f.round(it.ID, 0.1, nil)
-	a = begin()
+	a = mine()
 	recovers()
-	require.NoError(t, f.repo.FinishAlert(f.ctx, a, true))
-	b = begin()
+	require.Nil(t, mine(), "not before the problem mail is settled")
+	settle(a, true)
+	b := mine()
 	require.Equal(t, "ok", b.Kind)
-	require.True(t, told())
-	require.NoError(t, f.repo.FinishAlert(f.ctx, b, true))
-	require.False(t, told())
-	require.Nil(t, mine())
+	// Bad again while the recovery was being sent.
+	f.round(it.ID, 0.1, nil)
+	settle(b, true)
+	require.False(t, item().AlertTold)
+	a = mine()
+	require.Equal(t, "low", a.Kind)
+	recovers()
 	// The problem mail failed after all: neither is sent.
-	f.round(it.ID, 0.1, nil)
-	a = begin()
-	recovers()
-	require.NoError(t, f.repo.FailAlert(f.ctx, a))
-	require.False(t, told())
+	settle(a, false)
+	require.False(t, item().AlertTold)
 	require.Nil(t, mine())
-	// Told before: a failed second mail does not take that back.
+	// The process died while sending.
 	f.round(it.ID, 0.1, nil)
-	require.NoError(t, f.repo.FinishAlert(f.ctx, begin(), true))
-	f.round(it.ID, 0.1, nil)
-	a = begin()
+	mine()
 	recovers()
-	require.NoError(t, f.repo.FailAlert(f.ctx, a))
-	require.True(t, told())
-	require.NotNil(t, mine())
+	leaseOver()
+	b = mine()
+	require.Equal(t, "ok", b.Kind)
+	settle(b, true)
+
+	// The late outcome of an old send changes nothing about a newer one.
+	f.round(it.ID, 0.1, nil)
+	settle(mine(), true)
+	recovers()
+	b = mine()
+	leaseOver()
+	f.round(it.ID, 0.1, nil)
+	a = mine()
+	settle(b, true)
+	require.True(t, item().AlertTold)
+	require.Nil(t, mine(), "the newer send is still in progress")
+	settle(a, true)
+	require.True(t, item().AlertTold)
+	require.Equal(t, "", item().AlertPendingKind)
+
 	// Changed while it was sent: it starts over.
 	f.round(it.ID, 0.1, nil)
-	a = begin()
+	a = mine()
+	require.True(t, a.WasTold)
 	f.edit(it.ID, func(i *service.IQShowcaseItem) { i.Model = "gpt-new" })
-	require.NoError(t, f.repo.FinishAlert(f.ctx, a, true))
-	require.False(t, told())
-	require.Nil(t, mine())
+	f.round(it.ID, 0.1, nil)
+	settle(a, false)
+	require.False(t, item().AlertTold)
+	settle(mine(), true)
+
+	// Taking one mail leaves the others due.
+	other := f.item(nil)
+	f.round(other.ID, 0.1, nil)
+	f.round(it.ID, 0.1, nil)
+	first, err := f.repo.NextAlert(f.ctx, "x", time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, other.ID, first.ItemID)
+	settle(mine(), true)
 
 	// Editing the questions makes a waiting mail outdated.
-	set, err := f.probe.CreateSet(f.ctx, &service.IQProbeQuestionSet{Name: "mail"})
+	own, err := f.probe.CreateSet(f.ctx, &service.IQProbeQuestionSet{Name: "mail"})
 	require.NoError(t, err)
-	q, err := f.probe.CreateQuestion(f.ctx, &service.IQProbeQuestion{SetID: set.ID, Title: "t", Prompt: "p", ExpectedAnswer: "1", JudgeType: "exact", Weight: 1, Enabled: true})
+	q, err := f.probe.CreateQuestion(f.ctx, &service.IQProbeQuestion{SetID: own.ID, Title: "t", Prompt: "p", ExpectedAnswer: "1", JudgeType: "exact", Weight: 1, Enabled: true})
 	require.NoError(t, err)
-	it = f.item(func(i *service.IQShowcaseItem) { i.LogicSetID = set.ID })
+	it = f.item(func(i *service.IQShowcaseItem) { i.LogicSetID = own.ID })
 	t.Cleanup(func() {
 		_, _ = integrationDB.ExecContext(context.Background(), "DELETE FROM iq_showcase_items WHERE id = $1", it.ID)
-		_ = f.probe.DeleteSet(context.Background(), set.ID)
+		_ = f.probe.DeleteSet(context.Background(), own.ID)
 	})
 	for _, change := range []func(){func() { q.ExpectedAnswer = "2" }, func() { q.Enabled = false }} {
 		f.round(it.ID, 0.1, nil)

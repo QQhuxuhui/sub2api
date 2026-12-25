@@ -318,14 +318,18 @@ func writeIQShowcaseItem(ctx context.Context, tx *sql.Tx, before, next *service.
 	}
 	if change.Measurement || change.Alert {
 		_, err = tx.ExecContext(ctx, `
-			UPDATE iq_showcase_items SET consecutive_low = 0, consecutive_invalid = 0, alert_state = 'ok', alert_told = FALSE,
-				`+iqShowcaseClearPending+` WHERE id = $1`, before.ID)
+			UPDATE iq_showcase_items SET `+iqShowcaseResetAlert+` WHERE id = $1`, before.ID)
 	}
 	return err
 }
 
 const iqShowcaseClearPending = `alert_pending_kind = '', alert_pending_body = '', alert_pending_attempts = 0,
-	alert_pending_next_at = NULL, alert_pending_at = NULL`
+	alert_pending_next_at = NULL, alert_pending_at = NULL, alert_pending_to = NULL`
+
+// iqShowcaseResetAlert starts the alerts of an item over. The outcome of a
+// send that is still in progress no longer counts.
+const iqShowcaseResetAlert = `consecutive_low = 0, consecutive_invalid = 0, alert_state = 'ok', alert_told = FALSE,
+	alert_send_token = '', alert_send_until = NULL, ` + iqShowcaseClearPending
 
 func (r *iqShowcaseRepository) DeleteItem(ctx context.Context, id int64) error {
 	res, err := r.db.ExecContext(ctx, `DELETE FROM iq_showcase_items WHERE id = $1`, id)

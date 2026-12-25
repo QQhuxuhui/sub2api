@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -37,12 +38,10 @@ type iqShowcaseFakeRepo struct {
 	runs                 []*IQShowcaseRun
 	answers              []*IQShowcaseAnswer
 	pending              []*IQShowcasePendingAlert
-	dropped              map[int64]bool
+	settled              []string
+	seedErr              error
 	beforeEdit           func(*IQShowcaseItem) // someone else's edit, saved in between
-	delivered            []int64
-	failed               []int64
-	finished             []int64
-	monitored            int64 // existing monitor key
+	monitored            int64                 // existing monitor key
 	done                 chan struct{}
 }
 
@@ -161,22 +160,21 @@ func (r *iqShowcaseFakeRepo) CompleteLogicRound(_ context.Context, _ IQShowcaseL
 	r.runs, r.answers = append(r.runs, run), answers
 	return true, nil
 }
-func (r *iqShowcaseFakeRepo) ClaimPendingAlerts(context.Context) ([]*IQShowcasePendingAlert, error) {
-	return r.pending, nil
-}
-func (r *iqShowcaseFakeRepo) BeginAlert(_ context.Context, a *IQShowcasePendingAlert) (bool, error) {
-	return !r.dropped[a.ItemID], nil
-}
-func (r *iqShowcaseFakeRepo) FinishAlert(_ context.Context, a *IQShowcasePendingAlert, delivered bool) error {
-	r.finished = append(r.finished, a.ItemID)
-	if delivered {
-		r.delivered = append(r.delivered, a.ItemID)
+func (r *iqShowcaseFakeRepo) NextAlert(_ context.Context, token string, _ time.Duration) (*IQShowcasePendingAlert, error) {
+	if len(r.pending) == 0 {
+		return nil, nil
 	}
+	a := r.pending[0]
+	r.pending = r.pending[1:]
+	a.Token = token
+	return a, nil
+}
+func (r *iqShowcaseFakeRepo) SettleAlert(ctx context.Context, a *IQShowcasePendingAlert, delivered bool, left []string) error {
+	r.settled = append(r.settled, fmt.Sprintf("%d %v %v %v", a.ItemID, delivered, left, ctx.Err()))
 	return nil
 }
-func (r *iqShowcaseFakeRepo) FailAlert(_ context.Context, a *IQShowcasePendingAlert) error {
-	r.failed = append(r.failed, a.ItemID)
-	return nil
+func (r *iqShowcaseFakeRepo) Seed(context.Context, *IQProbeQuestionSet, []*IQProbeQuestion, string) error {
+	return r.seedErr
 }
 func (r *iqShowcaseFakeRepo) ListPrompts(context.Context) ([]*IQShowcasePrompt, error) {
 	return []*IQShowcasePrompt{{Rev: 7}, {Rev: 3}}, nil
@@ -242,6 +240,7 @@ func newIQShowcaseTestService(repo *iqShowcaseFakeRepo, gateway *httptest.Server
 		flag = "true"
 	}
 	s := NewIQShowcaseService(repo, &SettingService{settingRepo: &iqShowcaseSettingRepo{enabled: flag}}, nil, nil, nil, nil)
+	s.seeded.Store(true)
 	if gateway != nil {
 		s.baseURL = gateway.URL
 	}
@@ -351,6 +350,28 @@ func TestIQShowcaseExecuteRound_RecordsTimeoutWithFreshContext(t *testing.T) {
 	s.executeRound(iqShowcaseTestItem(), IQShowcaseCheckSVG, "tok", iqShowcaseTriggerSchedule)
 	require.Len(t, repo.completed, 1, "the failure is still written with the separate finish context")
 	require.False(t, repo.completed[0].Success)
+}
+
+// Before Seed an older image's edits are not known yet; a round would hide them.
+func TestIQShowcaseRounds_WaitForSeed(t *testing.T) {
+	repo := newIQShowcaseFakeRepo()
+	repo.items[1] = iqShowcaseTestItem()
+	repo.due = []IQShowcaseDue{{1, IQShowcaseCheckLogic}}
+	repo.seedErr = errors.New("db down")
+	s := newIQShowcaseTestService(repo, nil, true)
+	s.seeded.Store(false)
+	require.Error(t, s.Seed(context.Background()))
+	require.ErrorIs(t, s.RunNow(context.Background(), 1, IQShowcaseCheckLogic), ErrIQShowcaseNotReady)
+	s.RunDue(context.Background())
+	s.Stop()
+	require.Empty(t, repo.runs)
+
+	repo.seedErr = nil
+	s = newIQShowcaseTestService(repo, nil, true)
+	s.seeded.Store(false)
+	require.NoError(t, s.Seed(context.Background()))
+	require.NoError(t, s.RunNow(context.Background(), 1, IQShowcaseCheckLogic))
+	s.Stop()
 }
 
 func TestIQShowcaseRunDue_TakesSlotBeforeClaim(t *testing.T) {

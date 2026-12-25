@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -807,45 +808,56 @@ func (s *IQProbeService) sendAlert(ctx context.Context, m *IQProbeMonitor, run *
 	if run.Message != "" {
 		body += "<p>" + run.Message + "</p>"
 	}
-	if err := sendIQAlertMail(ctx, s.opsService, s.emailService, subject, body); err != nil {
+	if _, err := sendIQAlertMail(ctx, s.opsService, s.emailService, nil, subject, body); err != nil {
 		logger.LegacyPrintf("service.iq_probe", "[IQProbe] monitor=%d alert=%s not sent: %v", m.ID, kind, err)
 	}
 }
 
-// sendIQAlertMail mails the ops alert recipients. It fails when nobody got
-// the mail; one bad address does not make the others get it again on a retry.
-func sendIQAlertMail(ctx context.Context, ops *OpsService, email *EmailService, subject, body string) error {
+// sendIQAlertMail mails the ops alert recipients, or just those of them named
+// in only. It fails when nobody got the mail; otherwise left names the
+// recipients it could not be sent to.
+func sendIQAlertMail(ctx context.Context, ops *OpsService, email *EmailService, only []string, subject, body string) (left []string, err error) {
 	if ops == nil || email == nil {
-		return errors.New("ops alert e-mail is not available")
+		return nil, errors.New("ops alert e-mail is not available")
 	}
 	cfg, err := ops.GetEmailNotificationConfig(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if cfg == nil || !cfg.Alert.Enabled || len(cfg.Alert.Recipients) == 0 {
-		return errors.New("ops alert e-mail disabled or no recipients")
+	if cfg == nil || !cfg.Alert.Enabled {
+		return nil, errors.New("ops alert e-mail disabled")
 	}
-	sent := 0
-	var failed error
-	for _, to := range cfg.Alert.Recipients {
+	return sendIQMailTo(cfg.Alert.Recipients, only, func(to string) error {
+		return email.SendEmail(ctx, to, subject, body)
+	})
+}
+
+func sendIQMailTo(recipients, only []string, send func(to string) error) (left []string, err error) {
+	sent, configured := 0, 0
+	for _, to := range recipients {
 		to = strings.TrimSpace(to)
 		if to == "" {
 			continue
 		}
-		if err := email.SendEmail(ctx, to, subject, body); err != nil {
-			logger.LegacyPrintf("service.iq_probe", "[IQProbe] alert mail to %s failed: %v", to, err)
-			failed = err
+		configured++
+		if only != nil && !slices.Contains(only, to) {
+			continue
+		}
+		if sendErr := send(to); sendErr != nil {
+			logger.LegacyPrintf("service.iq_probe", "[IQProbe] alert mail to %s failed: %v", to, sendErr)
+			left, err = append(left, to), sendErr
 			continue
 		}
 		sent++
 	}
-	if sent > 0 {
-		return nil
+	switch {
+	case configured == 0:
+		return nil, errors.New("no recipients")
+	case sent == 0 && err != nil:
+		return nil, err
 	}
-	if failed == nil {
-		failed = errors.New("no recipients")
-	}
-	return failed
+	// Nobody left to send to also counts: they were removed from the settings.
+	return left, nil
 }
 
 // Maintenance closes runs orphaned by a crash and prunes old rows.

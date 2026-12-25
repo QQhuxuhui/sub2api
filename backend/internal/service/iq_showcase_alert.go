@@ -114,47 +114,53 @@ func iqShowcaseAlertMail(it *IQShowcaseItem, run *IQShowcaseRun, u *IQShowcaseAl
 	return string(out)
 }
 
-// SendPendingAlerts sends the queued mails that are due. A failed one stays
-// queued with a growing delay and is given up after a day.
+const (
+	// One mail goes to the recipients one by one, each taking at most about 30
+	// seconds; those not reached in time are left for the next attempt.
+	iqShowcaseMailTimeout = time.Minute
+	iqShowcaseMailLease   = 5 * time.Minute
+)
+
+// SendPendingAlerts sends the queued mails that are due, one at a time, until
+// ctx runs out; the rest stays due. A failed one is tried again with a growing
+// delay and given up after a day.
 func (s *IQShowcaseService) SendPendingAlerts(ctx context.Context) error {
-	alerts, err := s.repo.ClaimPendingAlerts(ctx)
-	if err != nil {
-		return err
-	}
-	for _, a := range alerts {
-		// The mails before this one may have taken a while.
-		current, err := s.repo.BeginAlert(ctx, a)
+	for ctx.Err() == nil {
+		a, err := s.repo.NextAlert(ctx, newIQShowcaseLeaseToken(), iqShowcaseMailLease)
 		if err != nil {
 			return err
 		}
-		if !current {
+		if a == nil {
+			return nil
+		}
+		if a.Expired {
+			logger.LegacyPrintf("service.iq_showcase", "[IQShowcase] item=%d alert mail given up after %d attempts", a.ItemID, a.Attempts)
 			continue
 		}
-		var mail iqShowcaseMail
-		if err := json.Unmarshal([]byte(a.Body), &mail); err != nil || a.Expired {
-			logger.LegacyPrintf("service.iq_showcase", "[IQShowcase] item=%d alert mail given up after %d attempts", a.ItemID, a.Attempts-1)
-			if err := s.repo.FinishAlert(ctx, a, false); err != nil {
-				return err
-			}
-			continue
-		}
-		sendErr := s.sendMail(ctx, mail.Subject, mail.HTML)
-		if err := s.settleAlert(ctx, a, sendErr); err != nil {
+		if err := s.sendAlert(ctx, a); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// settleAlert records how sending went, even when it used up ctx.
-func (s *IQShowcaseService) settleAlert(ctx context.Context, a *IQShowcasePendingAlert, sendErr error) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-	if sendErr != nil {
-		logger.LegacyPrintf("service.iq_showcase", "[IQShowcase] item=%d alert mail attempt %d: %v", a.ItemID, a.Attempts, sendErr)
-		return s.repo.FailAlert(ctx, a)
+// sendAlert makes one attempt. It does not stop halfway when ctx runs out.
+func (s *IQShowcaseService) sendAlert(ctx context.Context, a *IQShowcasePendingAlert) error {
+	ctx = context.WithoutCancel(ctx)
+	var mail iqShowcaseMail
+	var left []string
+	err := json.Unmarshal([]byte(a.Body), &mail)
+	if err == nil {
+		sendCtx, cancel := context.WithTimeout(ctx, iqShowcaseMailTimeout)
+		left, err = s.sendMail(sendCtx, a.To, mail.Subject, mail.HTML)
+		cancel()
 	}
-	return s.repo.FinishAlert(ctx, a, true)
+	if err != nil {
+		logger.LegacyPrintf("service.iq_showcase", "[IQShowcase] item=%d alert mail attempt %d: %v", a.ItemID, a.Attempts, err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return s.repo.SettleAlert(ctx, a, err == nil, left)
 }
 
 // IQShowcaseSuggestion is the low-score threshold the recent rounds suggest.

@@ -34,6 +34,7 @@ var (
 	ErrIQShowcaseRunNotFound     = infraerrors.NotFound("IQ_SHOWCASE_RUN_NOT_FOUND", "showcase round not found")
 	ErrIQShowcaseItemBusy        = infraerrors.Conflict("IQ_SHOWCASE_ITEM_BUSY", "another probe of this group is running")
 	ErrIQShowcaseNoSlot          = infraerrors.TooManyRequests("IQ_SHOWCASE_NO_SLOT", "too many showcase probes are running, try again later")
+	ErrIQShowcaseNotReady        = infraerrors.ServiceUnavailable("IQ_SHOWCASE_NOT_READY", "still initializing, try again in a minute")
 	ErrIQShowcaseItemChanged     = infraerrors.Conflict("IQ_SHOWCASE_ITEM_CHANGED", "the group or key of the item was just changed, refresh and try again")
 	ErrIQShowcaseSuggestionStale = infraerrors.Conflict("IQ_SHOWCASE_SUGGESTION_STALE", "the item or its questions changed, refresh and try again")
 )
@@ -250,17 +251,17 @@ type IQShowcaseAlertUpdate struct {
 	ClearPending       bool
 }
 
+// IQShowcasePendingAlert is one attempt to send an item's queued mail.
 type IQShowcasePendingAlert struct {
+	Token    string // names this attempt; its outcome only counts while it is current
 	ItemID   int64
 	Kind     string
 	Body     string
+	To       []string // who still has to get it; nil means everyone
 	Attempts int
 	QueuedAt time.Time
-	AlertRev int
-	StateVer string
-	// Set by BeginAlert.
-	Expired bool
-	WasTold bool
+	Expired  bool // too old and already dropped; not to be sent
+	WasTold  bool // a problem mail may have arrived before this attempt
 }
 
 // IQShowcaseDue is one check whose time has come.
@@ -477,15 +478,13 @@ type IQShowcaseRepository interface {
 
 	// ResolveRoutes fills in accounts and rules of recent requests.
 	ResolveRoutes(ctx context.Context) error
-	// ClaimPendingAlerts takes the alert mails that are due and pushes their
-	// next attempt back. BeginAlert comes right before sending: it tells
-	// whether the mail is still wanted and notes that it may arrive, so that
-	// a recovery is reported even if the process dies meanwhile. FinishAlert
-	// drops a mail that was sent or given up; FailAlert takes the note back.
-	ClaimPendingAlerts(ctx context.Context) ([]*IQShowcasePendingAlert, error)
-	BeginAlert(ctx context.Context, a *IQShowcasePendingAlert) (bool, error)
-	FinishAlert(ctx context.Context, a *IQShowcasePendingAlert, delivered bool) error
-	FailAlert(ctx context.Context, a *IQShowcasePendingAlert) error
+	// NextAlert starts sending the next due alert mail (nil = none is due). An
+	// item has at most one send in progress until lease runs out. A problem
+	// counts as told from here on, so that its recovery is reported even if the
+	// process dies meanwhile. SettleAlert ends the attempt: delivered means
+	// somebody got the mail, left names those who did not.
+	NextAlert(ctx context.Context, token string, lease time.Duration) (*IQShowcasePendingAlert, error)
+	SettleAlert(ctx context.Context, a *IQShowcasePendingAlert, delivered bool, left []string) error
 
 	// Seed makes sure the built-in set and a site-wide prompt exist, and
 	// repairs what an older image may have edited without knowing the new

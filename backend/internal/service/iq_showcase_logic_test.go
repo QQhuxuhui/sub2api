@@ -307,37 +307,52 @@ func TestSuggestIQShowcaseThreshold(t *testing.T) {
 func TestIQShowcaseSendPendingAlerts(t *testing.T) {
 	repo := newIQShowcaseFakeRepo()
 	s := newIQShowcaseTestService(repo, nil, true)
-	body := `{"subject":"s","html":"h"}`
-	repo.pending = []*IQShowcasePendingAlert{{ItemID: 1, Body: body}, {ItemID: 2, Body: body, Expired: true}}
-	s.sendMail = func(context.Context, string, string) error { return errors.New("smtp down") }
-	require.NoError(t, s.SendPendingAlerts(context.Background()))
-	require.Equal(t, []int64{2}, repo.finished, "a failed mail stays queued until it expires")
-	require.Empty(t, repo.delivered)
-	require.Equal(t, []int64{1}, repo.failed)
-	s.sendMail = func(_ context.Context, subject, html string) error {
-		require.Equal(t, "s/h", subject+"/"+html)
-		return nil
+	mail := func(id int64) *IQShowcasePendingAlert {
+		return &IQShowcasePendingAlert{ItemID: id, Body: `{"subject":"s","html":"h"}`, To: []string{"b"}}
 	}
-	repo.pending, repo.finished = repo.pending[1:], nil
-	require.NoError(t, s.SendPendingAlerts(context.Background()))
-	require.Empty(t, repo.delivered, "too old to send even when mail works again")
-	repo.pending = []*IQShowcasePendingAlert{{ItemID: 1, Body: body}}
-	require.NoError(t, s.SendPendingAlerts(context.Background()))
-	require.Equal(t, []int64{2, 1}, repo.finished)
-	require.Equal(t, []int64{1}, repo.delivered)
-	// The second mail is dropped while the first one is being sent.
-	repo.dropped, repo.finished = map[int64]bool{}, nil
-	repo.pending = []*IQShowcasePendingAlert{{ItemID: 1, Body: body}, {ItemID: 2, Body: body}}
+	repo.pending = []*IQShowcasePendingAlert{mail(1), {ItemID: 2, Expired: true}, mail(3), mail(4)}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	sent := 0
-	s.sendMail = func(context.Context, string, string) error {
+	s.sendMail = func(sendCtx context.Context, only []string, subject, html string) ([]string, error) {
 		sent++
-		repo.dropped[2] = true
+		require.Equal(t, []any{[]string{"b"}, "s", "h"}, []any{only, subject, html})
+		if sent == 1 {
+			return nil, errors.New("smtp down")
+		}
+		cancel()
+		require.NoError(t, sendCtx.Err(), "a mail that was started is finished")
+		return []string{"c"}, nil
+	}
+	require.NoError(t, s.SendPendingAlerts(ctx))
+	require.Equal(t, []string{"1 false [] <nil>", "3 true [c] <nil>"}, repo.settled)
+	require.Len(t, repo.pending, 1, "out of time: the rest is not touched")
+	_, err := sendIQAlertMail(context.Background(), nil, nil, nil, "", "")
+	require.Error(t, err, "no mail service counts as not sent")
+}
+
+func TestSendIQMailTo(t *testing.T) {
+	var tried []string
+	send := func(to string) error {
+		tried = append(tried, to)
+		if strings.HasPrefix(to, "bad") {
+			return errors.New("refused")
+		}
 		return nil
 	}
-	require.NoError(t, s.SendPendingAlerts(context.Background()))
-	require.Equal(t, 1, sent)
-	require.Equal(t, []int64{1}, repo.finished)
-	require.Error(t, sendIQAlertMail(context.Background(), nil, nil, "", ""), "no mail service counts as not sent")
+	left, err := sendIQMailTo([]string{"a", " bad1 ", "", "b"}, nil, send)
+	require.NoError(t, err)
+	require.Equal(t, []string{"bad1"}, left)
+	tried = nil
+	left, err = sendIQMailTo([]string{"a", "bad1", "b"}, left, send)
+	require.Error(t, err)
+	require.Empty(t, left)
+	require.Equal(t, []string{"bad1"}, tried, "nobody gets it twice")
+	left, err = sendIQMailTo([]string{"a"}, []string{"bad1"}, send)
+	require.NoError(t, err, "whoever was missing is no longer a recipient")
+	require.Empty(t, left)
+	_, err = sendIQMailTo([]string{" "}, nil, send)
+	require.Error(t, err)
 }
 
 func TestBuiltinIQProbeSet(t *testing.T) {

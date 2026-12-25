@@ -53,7 +53,10 @@ ALTER TABLE iq_showcase_items
     ADD COLUMN IF NOT EXISTS alert_pending_attempts INTEGER NOT NULL DEFAULT 0,
     ADD COLUMN IF NOT EXISTS alert_pending_next_at TIMESTAMPTZ,
     ADD COLUMN IF NOT EXISTS alert_pending_at TIMESTAMPTZ,
-    ADD COLUMN IF NOT EXISTS alert_told BOOLEAN NOT NULL DEFAULT FALSE; -- a problem mail may have arrived since the last recovery mail
+    ADD COLUMN IF NOT EXISTS alert_pending_to TEXT[], -- who still has to get it; NULL means everyone
+    ADD COLUMN IF NOT EXISTS alert_told BOOLEAN NOT NULL DEFAULT FALSE, -- a problem mail may have arrived since the last recovery mail
+    ADD COLUMN IF NOT EXISTS alert_send_token VARCHAR(40) NOT NULL DEFAULT '', -- the send in progress
+    ADD COLUMN IF NOT EXISTS alert_send_until TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS idx_iq_showcase_items_logic_due ON iq_showcase_items (logic_next_run_at) WHERE enabled AND logic_enabled;
 
 -- Existing items start answering too; spread their first rounds.

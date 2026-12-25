@@ -233,7 +233,10 @@ func writeIQShowcaseAlert(ctx context.Context, tx *sql.Tx, itemID int64, u *serv
 		return nil
 	}
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE iq_showcase_items SET alert_told = alert_told AND logic_state_ver = $2, logic_state_ver = $2, consecutive_low = $3, consecutive_invalid = $4, alert_state = $5
+		UPDATE iq_showcase_items SET alert_told = alert_told AND logic_state_ver = $2,
+			alert_send_token = CASE WHEN logic_state_ver = $2 THEN alert_send_token ELSE '' END,
+			alert_send_until = CASE WHEN logic_state_ver = $2 THEN alert_send_until END,
+			logic_state_ver = $2, consecutive_low = $3, consecutive_invalid = $4, alert_state = $5
 		WHERE id = $1`, itemID, u.StateVer, u.ConsecutiveLow, u.ConsecutiveInvalid, u.State); err != nil {
 		return err
 	}
@@ -246,7 +249,7 @@ func writeIQShowcaseAlert(ctx context.Context, tx *sql.Tx, itemID int64, u *serv
 	}
 	_, err := tx.ExecContext(ctx, `
 		UPDATE iq_showcase_items SET alert_pending_kind = $2, alert_pending_body = $3, alert_pending_attempts = 0,
-			alert_pending_next_at = NOW(), alert_pending_at = clock_timestamp()
+			alert_pending_next_at = NOW(), alert_pending_at = clock_timestamp(), alert_pending_to = NULL
 		WHERE id = $1`, itemID, u.Kind, u.Body)
 	return err
 }
@@ -575,89 +578,83 @@ const iqShowcaseAlertCurrent = `i.enabled AND i.logic_enabled AND EXISTS (SELECT
 	WHERE CASE WHEN i.logic_set_id IS NULL THEN s.builtin ELSE s.id = i.logic_set_id END
 	  AND i.logic_state_ver = CONCAT(i.logic_rev, ':', s.id, ':', s.revision))`
 
-// ClaimPendingAlerts first drops the mails about questions that have changed
-// since: an edited set raises its revision without touching the items.
-func (r *iqShowcaseRepository) ClaimPendingAlerts(ctx context.Context) ([]*service.IQShowcasePendingAlert, error) {
+// NextAlert first drops the mails about questions that have changed since: an
+// edited set raises its revision without touching the items.
+func (r *iqShowcaseRepository) NextAlert(ctx context.Context, token string, lease time.Duration) (*service.IQShowcasePendingAlert, error) {
 	if _, err := r.db.ExecContext(ctx, `UPDATE iq_showcase_items i SET `+iqShowcaseClearPending+`
 		WHERE i.alert_pending_kind <> '' AND NOT (`+iqShowcaseAlertCurrent+`)`); err != nil {
 		return nil, err
 	}
-	rows, err := r.db.QueryContext(ctx, `
-		UPDATE iq_showcase_items i SET alert_pending_attempts = alert_pending_attempts + 1,
-			alert_pending_next_at = NOW() + CASE alert_pending_attempts
-				WHEN 0 THEN INTERVAL '1 minute' WHEN 1 THEN INTERVAL '5 minutes' WHEN 2 THEN INTERVAL '15 minutes'
-				ELSE INTERVAL '1 hour' END
-		WHERE alert_pending_kind <> '' AND alert_pending_next_at <= NOW() AND `+iqShowcaseAlertCurrent+`
-		RETURNING id, alert_pending_kind, alert_pending_body, alert_pending_attempts, alert_pending_at, alert_rev, logic_state_ver`)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	out := []*service.IQShowcasePendingAlert{}
-	for rows.Next() {
-		a := &service.IQShowcasePendingAlert{}
-		if err := rows.Scan(&a.ItemID, &a.Kind, &a.Body, &a.Attempts, &a.QueuedAt, &a.AlertRev, &a.StateVer); err != nil {
-			return nil, err
-		}
-		out = append(out, a)
-	}
-	return out, rows.Err()
-}
-
-func (r *iqShowcaseRepository) BeginAlert(ctx context.Context, a *service.IQShowcasePendingAlert) (bool, error) {
-	current := false
+	var next *service.IQShowcasePendingAlert
 	err := r.inTx(ctx, func(tx *sql.Tx) error {
+		next = nil
+		a := &service.IQShowcasePendingAlert{Token: token}
 		err := tx.QueryRowContext(ctx, `
-			SELECT i.alert_told, i.alert_pending_at <= clock_timestamp() - INTERVAL '24 hours' FROM iq_showcase_items i
-			WHERE i.id = $1 AND i.alert_pending_kind <> '' AND i.alert_pending_at = $2 AND `+iqShowcaseAlertCurrent+`
-			FOR UPDATE OF i`, a.ItemID, a.QueuedAt).Scan(&a.WasTold, &a.Expired)
+			SELECT i.id, i.alert_pending_kind, i.alert_pending_body, i.alert_pending_to, i.alert_pending_attempts, i.alert_pending_at,
+				i.alert_told, i.alert_pending_at <= clock_timestamp() - INTERVAL '24 hours'
+			FROM iq_showcase_items i
+			WHERE i.alert_pending_kind <> '' AND i.alert_pending_next_at <= NOW()
+			  AND (i.alert_send_until IS NULL OR i.alert_send_until <= NOW()) AND `+iqShowcaseAlertCurrent+`
+			ORDER BY i.alert_pending_next_at, i.id LIMIT 1
+			FOR UPDATE OF i SKIP LOCKED`).
+			Scan(&a.ItemID, &a.Kind, &a.Body, pq.Array(&a.To), &a.Attempts, &a.QueuedAt, &a.WasTold, &a.Expired)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		current = true
-		if a.Expired || a.Kind == service.IQProbeAlertOK {
-			return nil
-		}
-		_, err = tx.ExecContext(ctx, `UPDATE iq_showcase_items SET alert_told = TRUE WHERE id = $1`, a.ItemID)
-		return err
-	})
-	return current && err == nil, err
-}
-
-func (r *iqShowcaseRepository) FinishAlert(ctx context.Context, a *service.IQShowcasePendingAlert, delivered bool) error {
-	return r.inTx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `UPDATE iq_showcase_items SET `+iqShowcaseClearPending+`
-			WHERE id = $1 AND alert_pending_at = $2`, a.ItemID, a.QueuedAt); err != nil {
+		next = a
+		if a.Expired {
+			_, err = tx.ExecContext(ctx, `UPDATE iq_showcase_items SET `+iqShowcaseClearPending+` WHERE id = $1`, a.ItemID)
 			return err
 		}
-		if !delivered || a.Kind != service.IQProbeAlertOK {
-			return nil
-		}
-		_, err := tx.ExecContext(ctx, `UPDATE iq_showcase_items SET alert_told = FALSE
-			WHERE id = $1 AND alert_rev = $2 AND logic_state_ver = $3`, a.ItemID, a.AlertRev, a.StateVer)
+		a.Attempts++
+		_, err = tx.ExecContext(ctx, `
+			UPDATE iq_showcase_items SET alert_send_token = $2, alert_send_until = NOW() + make_interval(secs => $3),
+				alert_told = alert_told OR $4, alert_pending_attempts = alert_pending_attempts + 1,
+				alert_pending_next_at = NOW() + CASE alert_pending_attempts
+					WHEN 0 THEN INTERVAL '1 minute' WHEN 1 THEN INTERVAL '5 minutes' WHEN 2 THEN INTERVAL '15 minutes'
+					ELSE INTERVAL '1 hour' END
+			WHERE id = $1`, a.ItemID, token, lease.Seconds(), a.Kind != service.IQProbeAlertOK)
 		return err
 	})
+	if err != nil {
+		return nil, err
+	}
+	return next, nil
 }
 
-// FailAlert also drops the recovery of a problem nobody heard of.
-func (r *iqShowcaseRepository) FailAlert(ctx context.Context, a *service.IQShowcasePendingAlert) error {
-	if a.WasTold || a.Kind == service.IQProbeAlertOK {
-		return nil
-	}
+func (r *iqShowcaseRepository) SettleAlert(ctx context.Context, a *service.IQShowcasePendingAlert, delivered bool, left []string) error {
+	done, problem := delivered && len(left) == 0, a.Kind != service.IQProbeAlertOK
 	return r.inTx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `UPDATE iq_showcase_items SET alert_told = FALSE
-			WHERE id = $1 AND alert_rev = $2 AND logic_state_ver = $3`, a.ItemID, a.AlertRev, a.StateVer)
+		// told: delivered problem = yes, delivered recovery = no, failed = as before.
+		told := a.WasTold
+		if problem && delivered {
+			told = true
+		} else if !problem && done {
+			told = false
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE iq_showcase_items SET alert_send_token = '', alert_send_until = NULL, alert_told = $3
+			WHERE id = $1 AND alert_send_token = $2`, a.ItemID, a.Token, told)
 		if err != nil {
 			return err
 		}
 		if n, _ := res.RowsAffected(); n == 0 {
 			return nil
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE iq_showcase_items SET `+iqShowcaseClearPending+`
-			WHERE id = $1 AND alert_pending_kind = $2`, a.ItemID, service.IQProbeAlertOK)
+		switch {
+		case done:
+			_, err = tx.ExecContext(ctx, `UPDATE iq_showcase_items SET `+iqShowcaseClearPending+`
+				WHERE id = $1 AND alert_pending_at = $2`, a.ItemID, a.QueuedAt)
+		case delivered:
+			_, err = tx.ExecContext(ctx, `UPDATE iq_showcase_items SET alert_pending_to = $3
+				WHERE id = $1 AND alert_pending_at = $2`, a.ItemID, a.QueuedAt, pq.Array(left))
+		case !told:
+			// Recovered meanwhile from a problem nobody heard of: say neither.
+			_, err = tx.ExecContext(ctx, `UPDATE iq_showcase_items SET `+iqShowcaseClearPending+`
+				WHERE id = $1 AND alert_pending_kind = $2`, a.ItemID, service.IQProbeAlertOK)
+		}
 		return err
 	})
 }
@@ -702,7 +699,7 @@ func (r *iqShowcaseRepository) Seed(ctx context.Context, set *service.IQProbeQue
 				ORDER BY r.started_at DESC, r.id DESC LIMIT 1) last
 			  WHERE last.total_count <> (SELECT COUNT(*) FROM iq_probe_questions q WHERE q.set_id = s.id AND q.enabled)
 			     OR EXISTS (SELECT 1 FROM iq_probe_questions q WHERE q.set_id = s.id AND q.updated_at > last.started_at))`, nil},
-			{`UPDATE iq_showcase_items i SET logic_rev = i.logic_rev + 1, consecutive_low = 0, consecutive_invalid = 0, alert_state = 'ok', alert_told = FALSE, ` + iqShowcaseClearPending + `
+			{`UPDATE iq_showcase_items i SET logic_rev = i.logic_rev + 1, ` + iqShowcaseResetAlert + `
 			  FROM (SELECT DISTINCT ON (r.item_id) r.* FROM iq_showcase_runs r ORDER BY r.item_id, r.started_at DESC, r.id DESC) last
 			  WHERE last.item_id = i.id AND last.logic_rev = i.logic_rev
 			    AND (last.group_id, last.api_key_id, last.protocol, last.model, last.reasoning_effort, last.max_output_tokens)
