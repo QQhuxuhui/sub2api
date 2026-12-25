@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -83,4 +84,18 @@ func (s *IQShowcaseService) RebindKey(ctx context.Context, adminID, id int64) (*
 		cur.APIKeyID = &keyID
 		return cur, cur.PromptRev != nil, nil
 	})
+}
+
+// ActiveSubscriptionGroupIDs returns the groups the user has an active
+// subscription for. GetUserGroupVisibility mixes them with plain grants.
+func (s *APIKeyService) ActiveSubscriptionGroupIDs(ctx context.Context, userID int64) (map[int64]struct{}, error) {
+	subs, err := s.userSubRepo.ListActiveByUserID(ctx, userID)
+	if err != nil {
+		return nil, fmt.Errorf("list active subscriptions: %w", err)
+	}
+	out := make(map[int64]struct{}, len(subs))
+	for _, sub := range subs {
+		out[sub.GroupID] = struct{}{}
+	}
+	return out, nil
 }

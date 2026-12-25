@@ -117,8 +117,14 @@ func (s *IQShowcaseService) runLogic(ctx context.Context, item *IQShowcaseItem, 
 
 	answers := make([]*IQShowcaseAnswer, 0, len(set.Questions))
 	firstError := ""
-	for _, q := range set.Questions {
-		if ctx.Err() != nil {
+	var keyErr error
+	for i, q := range set.Questions {
+		// The gateway routes by the group the key is in at that moment, so a
+		// key that moved would mix another group's answers into the score.
+		if i > 0 {
+			keyErr = s.recheckRunKey(ctx, item, apiKey)
+		}
+		if ctx.Err() != nil || keyErr != nil {
 			break
 		}
 		probe := *item
@@ -135,11 +141,28 @@ func (s *IQShowcaseService) runLogic(ctx context.Context, item *IQShowcaseItem, 
 		run.OutputTokens += a.OutputTokens
 		answers = append(answers, a)
 	}
+	if keyErr == nil {
+		keyErr = s.recheckRunKey(ctx, item, apiKey)
+	}
 	scoreIQShowcaseRun(run, answers, len(set.Questions))
+	if keyErr != nil && ctx.Err() == nil {
+		run.Status, run.Score = IQProbeRunInvalid, nil
+		run.Message = truncateIQShowcaseError(redactIQShowcaseKey("本轮中途 Key 发生变化，不计分："+keyErr.Error(), apiKey))
+	}
 	if run.Status == IQProbeRunInvalid && run.Message == "" {
 		run.Message = firstError
 	}
 	return run, answers
+}
+
+// recheckRunKey fails when the item's key is no longer the one the round
+// started with, or may no longer be used for the item's group.
+func (s *IQShowcaseService) recheckRunKey(ctx context.Context, item *IQShowcaseItem, apiKey string) error {
+	key, err := s.loadRunKey(ctx, item)
+	if err == nil && key != apiKey {
+		err = errors.New("the API key was replaced")
+	}
+	return err
 }
 
 func newIQShowcaseAnswer(q *IQProbeQuestion, ex *iqShowcaseExchange, err error, apiKey string) *IQShowcaseAnswer {

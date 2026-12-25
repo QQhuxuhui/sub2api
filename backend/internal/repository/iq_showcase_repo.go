@@ -582,16 +582,20 @@ func (r *iqShowcaseRepository) ListRecentCards(ctx context.Context, limit int) (
 	return out, rows.Err()
 }
 
+// iqShowcaseAccessSQL is the service.IQShowcaseAccess of group g.
+const iqShowcaseAccessSQL = `CASE WHEN g.subscription_type = '` + service.SubscriptionTypeSubscription + `' THEN 'subscription'
+	WHEN g.is_exclusive THEN 'granted' ELSE 'all' END`
+
 func (r *iqShowcaseRepository) ListVisibleItems(ctx context.Context) ([]*service.IQShowcaseVisibleItem, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT i.id, i.title, i.model, i.group_id, g.name, (g.is_exclusive OR g.subscription_type = $1),
+		SELECT i.id, i.title, i.model, i.group_id, g.name, `+iqShowcaseAccessSQL+`,
 		       i.max_cards, i.logic_enabled, i.svg_enabled,
 		       (SELECT r.success FROM iq_showcase_results r
 		         WHERE r.item_id = i.id AND r.group_id = i.group_id AND r.config_rev = i.config_rev
 		         ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
 		FROM iq_showcase_items i JOIN groups g ON g.id = i.group_id AND g.deleted_at IS NULL
 		WHERE i.enabled AND i.public
-		ORDER BY g.sort_order, g.id, i.sort_order, i.id`, service.SubscriptionTypeSubscription)
+		ORDER BY g.sort_order, g.id, i.sort_order, i.id`)
 	if err != nil {
 		return nil, err
 	}
@@ -600,7 +604,7 @@ func (r *iqShowcaseRepository) ListVisibleItems(ctx context.Context) ([]*service
 	for rows.Next() {
 		v := &service.IQShowcaseVisibleItem{}
 		var last sql.NullBool
-		if err := rows.Scan(&v.ID, &v.Title, &v.Model, &v.GroupID, &v.GroupName, &v.Restricted,
+		if err := rows.Scan(&v.ID, &v.Title, &v.Model, &v.GroupID, &v.GroupName, &v.Access,
 			&v.MaxCards, &v.LogicEnabled, &v.SVGEnabled, &last); err != nil {
 			return nil, err
 		}
@@ -662,12 +666,12 @@ func (r *iqShowcaseRepository) ListCardPromptRevs(ctx context.Context, itemIDs [
 
 func (r *iqShowcaseRepository) GetCardSVGs(ctx context.Context, ids []int64, publicOnly bool) ([]*service.IQShowcaseCardSVG, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT r.id, r.svg, r.group_id, (g.is_exclusive OR g.subscription_type = $3) FROM iq_showcase_results r
+		SELECT r.id, r.svg, r.group_id, `+iqShowcaseAccessSQL+` FROM iq_showcase_results r
 		JOIN iq_showcase_items i ON i.id = r.item_id AND i.group_id = r.group_id
 		JOIN groups g ON g.id = i.group_id
 		WHERE r.id = ANY($1) AND r.success
 		  AND (NOT $2 OR (i.enabled AND i.public AND g.deleted_at IS NULL))`,
-		pq.Array(ids), publicOnly, service.SubscriptionTypeSubscription)
+		pq.Array(ids), publicOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -675,7 +679,7 @@ func (r *iqShowcaseRepository) GetCardSVGs(ctx context.Context, ids []int64, pub
 	out := []*service.IQShowcaseCardSVG{}
 	for rows.Next() {
 		c := &service.IQShowcaseCardSVG{}
-		if err := rows.Scan(&c.ID, &c.SVG, &c.GroupID, &c.Restricted); err != nil {
+		if err := rows.Scan(&c.ID, &c.SVG, &c.GroupID, &c.Access); err != nil {
 			return nil, err
 		}
 		out = append(out, c)

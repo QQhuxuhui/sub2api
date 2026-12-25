@@ -45,6 +45,7 @@ var iqShowcaseReasoningEfforts = map[string]bool{
 type iqShowcaseKeyService interface {
 	Create(ctx context.Context, userID int64, req CreateAPIKeyRequest) (*APIKey, error)
 	GetUserGroupVisibility(ctx context.Context, userID int64) (map[int64]struct{}, bool, error)
+	ActiveSubscriptionGroupIDs(ctx context.Context, userID int64) (map[int64]struct{}, error)
 }
 
 // IQShowcaseService monitors groups: admin-configured items send a drawing
@@ -361,22 +362,34 @@ func (s *IQShowcaseService) enabled(ctx context.Context) bool {
 	return s.settings.IsIQShowcaseEnabled(ctx)
 }
 
-// groupFilter returns which groups the viewer may see. Exclusive and
-// subscription groups are only for users who were granted them.
-func (s *IQShowcaseService) groupFilter(ctx context.Context, v IQShowcaseViewer) (func(groupID int64, restricted bool) bool, error) {
+// groupFilter returns which groups the viewer may see. A grant does not open a
+// subscription group: without an active subscription the user cannot use it.
+func (s *IQShowcaseService) groupFilter(ctx context.Context, v IQShowcaseViewer) (func(int64, IQShowcaseAccess) bool, error) {
 	if v.Admin {
-		return func(int64, bool) bool { return true }, nil
+		return func(int64, IQShowcaseAccess) bool { return true }, nil
 	}
 	if s.apiKeys == nil {
-		return func(_ int64, restricted bool) bool { return !restricted }, nil
+		return func(_ int64, access IQShowcaseAccess) bool { return access == IQShowcaseAccessAll }, nil
 	}
 	granted, _, err := s.apiKeys.GetUserGroupVisibility(ctx, v.UserID)
 	if err != nil {
 		return nil, err
 	}
-	return func(groupID int64, restricted bool) bool {
-		_, ok := granted[groupID]
-		return !restricted || ok
+	subscribed, err := s.apiKeys.ActiveSubscriptionGroupIDs(ctx, v.UserID)
+	if err != nil {
+		return nil, err
+	}
+	return func(groupID int64, access IQShowcaseAccess) bool {
+		switch access {
+		case IQShowcaseAccessAll:
+			return true
+		case IQShowcaseAccessGranted:
+			_, ok := granted[groupID]
+			return ok
+		default:
+			_, ok := subscribed[groupID]
+			return ok
+		}
 	}, nil
 }
 
@@ -395,7 +408,7 @@ func (s *IQShowcaseService) UserView(ctx context.Context, viewer IQShowcaseViewe
 	if err != nil {
 		return nil, err
 	}
-	items = slices.DeleteFunc(items, func(it *IQShowcaseVisibleItem) bool { return !allowed(it.GroupID, it.Restricted) })
+	items = slices.DeleteFunc(items, func(it *IQShowcaseVisibleItem) bool { return !allowed(it.GroupID, it.Access) })
 	view := &IQShowcaseUserView{Groups: []*IQShowcaseUserGroup{}, PromptRevs: []int{}}
 	ids := make([]int64, 0, len(items))
 	for _, it := range items {
@@ -480,7 +493,7 @@ func (s *IQShowcaseService) CardSVGs(ctx context.Context, viewer IQShowcaseViewe
 	if err != nil {
 		return nil, err
 	}
-	return slices.DeleteFunc(cards, func(c *IQShowcaseCardSVG) bool { return !allowed(c.GroupID, c.Restricted) }), nil
+	return slices.DeleteFunc(cards, func(c *IQShowcaseCardSVG) bool { return !allowed(c.GroupID, c.Access) }), nil
 }
 
 func (s *IQShowcaseService) cardSVGs(ctx context.Context, ids []int64, publicOnly bool) ([]*IQShowcaseCardSVG, error) {

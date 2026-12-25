@@ -170,9 +170,10 @@ func (r *iqShowcaseFakeRepo) ListCardPromptRevs(context.Context, []int64) ([]int
 func (r *iqShowcaseFakeRepo) ListVisibleItems(context.Context) ([]*IQShowcaseVisibleItem, error) {
 	ok, failed := true, false
 	return []*IQShowcaseVisibleItem{
-		{ID: 1, Title: "pelican", Model: "m", GroupID: 5, GroupName: "speed", MaxCards: 3, LogicEnabled: true, SVGEnabled: true, LastDrawing: &ok},
-		{ID: 2, Title: "fox", GroupID: 5, GroupName: "speed", MaxCards: 3, SVGEnabled: true, LastDrawing: &failed},
-		{ID: 3, Title: "owl", GroupID: 6, GroupName: "vip", MaxCards: 3, Restricted: true, LogicEnabled: true},
+		{ID: 1, Title: "pelican", Model: "m", GroupID: 5, GroupName: "speed", MaxCards: 3, LogicEnabled: true, SVGEnabled: true, LastDrawing: &ok, Access: IQShowcaseAccessAll},
+		{ID: 2, Title: "fox", GroupID: 5, GroupName: "speed", MaxCards: 3, SVGEnabled: true, LastDrawing: &failed, Access: IQShowcaseAccessAll},
+		{ID: 3, Title: "owl", GroupID: 6, GroupName: "vip", MaxCards: 3, Access: IQShowcaseAccessGranted, LogicEnabled: true},
+		{ID: 4, Title: "elk", GroupID: 8, GroupName: "sub", MaxCards: 3, Access: IQShowcaseAccessSubscription, LogicEnabled: true},
 	}, nil
 }
 func (r *iqShowcaseFakeRepo) ListCardMeta(_ context.Context, itemID, groupID int64, promptRev, limit int) ([]*IQShowcaseCardMeta, error) {
@@ -185,13 +186,14 @@ func (r *iqShowcaseFakeRepo) ListCardMeta(_ context.Context, itemID, groupID int
 	return nil, nil
 }
 func (r *iqShowcaseFakeRepo) GetCardSVGs(context.Context, []int64, bool) ([]*IQShowcaseCardSVG, error) {
-	return []*IQShowcaseCardSVG{{ID: 1, GroupID: 5}, {ID: 2, GroupID: 6, Restricted: true}}, nil
+	return []*IQShowcaseCardSVG{{ID: 1, GroupID: 5, Access: IQShowcaseAccessAll}, {ID: 2, GroupID: 6, Access: IQShowcaseAccessGranted}, {ID: 3, GroupID: 8, Access: IQShowcaseAccessSubscription}}, nil
 }
 
 type iqShowcaseFakeKeys struct {
-	granted map[int64]struct{}
-	err     error
-	created int
+	granted    map[int64]struct{}
+	subscribed map[int64]struct{}
+	err        error
+	created    int
 }
 
 func (k *iqShowcaseFakeKeys) Create(context.Context, int64, CreateAPIKeyRequest) (*APIKey, error) {
@@ -203,6 +205,9 @@ func (k *iqShowcaseFakeKeys) Create(context.Context, int64, CreateAPIKeyRequest)
 }
 func (k *iqShowcaseFakeKeys) GetUserGroupVisibility(context.Context, int64) (map[int64]struct{}, bool, error) {
 	return k.granted, false, k.err
+}
+func (k *iqShowcaseFakeKeys) ActiveSubscriptionGroupIDs(context.Context, int64) (map[int64]struct{}, error) {
+	return k.subscribed, k.err
 }
 
 type iqShowcaseSettingRepo struct {
@@ -399,7 +404,6 @@ func TestIQShowcaseNormalizeItem(t *testing.T) {
 	}
 }
 
-
 func TestIQShowcaseCreate_GroupAndModelAreEnough(t *testing.T) {
 	repo, keys := newIQShowcaseFakeRepo(), &iqShowcaseFakeKeys{}
 	s := newIQShowcaseTestService(repo, nil, true)
@@ -538,18 +542,25 @@ func TestIQShowcaseUserView(t *testing.T) {
 	require.Equal(t, int64(3), view.Groups[0].Items[0].Cards[0].ID)
 	view, err = s.UserView(ctx, IQShowcaseViewer{Admin: true}, 0)
 	require.NoError(t, err)
-	require.Len(t, view.Groups, 2)
+	require.Len(t, view.Groups, 3)
 
-	svgs, err := s.CardSVGs(ctx, user, []int64{1, 2})
-	require.NoError(t, err)
-	require.Len(t, svgs, 1)
-	keys.granted = map[int64]struct{}{6: {}}
-	view, err = s.UserView(ctx, user, 0)
-	require.NoError(t, err)
-	require.Len(t, view.Groups, 2)
-	svgs, err = s.CardSVGs(ctx, user, []int64{1, 2})
-	require.NoError(t, err)
-	require.Len(t, svgs, 2)
+	// A plain grant opens an exclusive group but not a subscription group.
+	sees := func() (groups, cards int) {
+		view, err := s.UserView(ctx, user, 0)
+		require.NoError(t, err)
+		svgs, err := s.CardSVGs(ctx, user, []int64{1, 2, 3})
+		require.NoError(t, err)
+		return len(view.Groups), len(svgs)
+	}
+	expect := func(n int) {
+		groups, cards := sees()
+		require.Equal(t, []int{n, n}, []int{groups, cards})
+	}
+	expect(1)
+	keys.granted = map[int64]struct{}{6: {}, 8: {}}
+	expect(2)
+	keys.subscribed = map[int64]struct{}{8: {}}
+	expect(3)
 	keys.err = fmt.Errorf("db down")
 	_, err = s.UserView(ctx, user, 0)
 	require.Error(t, err)

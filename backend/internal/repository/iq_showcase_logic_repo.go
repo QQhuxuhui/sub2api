@@ -301,7 +301,7 @@ func listIQShowcaseSnapshots(ctx context.Context, q iqShowcaseQuerier, ids []int
 		FROM iq_showcase_items i `+iqShowcaseSetJoin+`
 		LEFT JOIN LATERAL (
 			SELECT r.id, r.started_at, r.status, r.message FROM iq_showcase_runs r
-			WHERE r.item_id = i.id AND r.logic_rev = i.logic_rev AND r.set_revision = s.revision
+			WHERE r.item_id = i.id AND r.logic_rev = i.logic_rev AND r.set_id = s.id AND r.set_revision = s.revision
 			ORDER BY r.started_at DESC, r.id DESC LIMIT 1
 		) lr ON TRUE
 		WHERE $1::bigint[] IS NULL OR i.id = ANY($1)`, filter)
@@ -330,11 +330,11 @@ func listIQShowcaseSnapshots(ctx context.Context, q iqShowcaseQuerier, ids []int
 		FROM iq_showcase_items i `+iqShowcaseSetJoin+`
 		JOIN LATERAL (
 			(SELECT 'trend' AS kind, r.id, r.started_at, r.score FROM iq_showcase_runs r
-			 WHERE r.item_id = i.id AND r.logic_rev = i.logic_rev AND r.set_revision = s.revision AND r.status IN ('scored', 'invalid')
+			 WHERE r.item_id = i.id AND r.logic_rev = i.logic_rev AND r.set_id = s.id AND r.set_revision = s.revision AND r.status IN ('scored', 'invalid')
 			 ORDER BY r.started_at DESC, r.id DESC LIMIT $2)
 			UNION ALL
 			(SELECT 'score', r.id, r.started_at, r.score FROM iq_showcase_runs r
-			 WHERE r.item_id = i.id AND r.logic_rev = i.logic_rev AND r.set_revision = s.revision AND r.status = 'scored'
+			 WHERE r.item_id = i.id AND r.logic_rev = i.logic_rev AND r.set_id = s.id AND r.set_revision = s.revision AND r.status = 'scored'
 			 ORDER BY r.started_at DESC, r.id DESC LIMIT $3)
 		) x ON TRUE
 		WHERE $1::bigint[] IS NULL OR i.id = ANY($1)
@@ -491,12 +491,18 @@ func (r *iqShowcaseRepository) ListAnswers(ctx context.Context, runID int64) ([]
 
 // ---- routes ----
 
+// iqShowcaseRoutesSQL sums up the answers of run r as []IQShowcaseRouteSummary.
+const iqShowcaseRoutesSQL = `COALESCE((
+	SELECT jsonb_agg(jsonb_build_object('account_id', x.account_id, 'account_name', x.account_name, 'rule', x.intent_rule,
+	                                    'state', x.route_state, 'count', x.n) ORDER BY x.n DESC, x.account_name, x.intent_rule)
+	FROM (SELECT account_id, account_name, intent_rule, route_state, COUNT(*) AS n FROM iq_showcase_answers
+	      WHERE run_id = r.id AND route_state <> '' GROUP BY 1, 2, 3, 4) x), '[]'::jsonb)`
+
+// RunRoutes prefers the stored summary, which outlives the answers. Until it
+// is written, the answers say what is known so far.
 func (r *iqShowcaseRepository) RunRoutes(ctx context.Context, runIDs []int64) (map[int64][]*service.IQShowcaseRouteSummary, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT run_id, account_id, account_name, intent_rule, route_state, COUNT(*) FROM iq_showcase_answers
-		WHERE run_id = ANY($1) AND route_state <> ''
-		GROUP BY run_id, account_id, account_name, intent_rule, route_state
-		ORDER BY run_id, COUNT(*) DESC, account_name, intent_rule`, pq.Array(runIDs))
+		SELECT r.id, COALESCE(r.routes, `+iqShowcaseRoutesSQL+`)::text FROM iq_showcase_runs r WHERE r.id = ANY($1)`, pq.Array(runIDs))
 	if err != nil {
 		return nil, err
 	}
@@ -504,13 +510,15 @@ func (r *iqShowcaseRepository) RunRoutes(ctx context.Context, runIDs []int64) (m
 	out := map[int64][]*service.IQShowcaseRouteSummary{}
 	for rows.Next() {
 		var run int64
-		var account sql.NullInt64
-		s := &service.IQShowcaseRouteSummary{}
-		if err := rows.Scan(&run, &account, &s.AccountName, &s.Rule, &s.State, &s.Count); err != nil {
+		var raw string
+		if err := rows.Scan(&run, &raw); err != nil {
 			return nil, err
 		}
-		s.AccountID = iqNullInt64(account)
-		out[run] = append(out[run], s)
+		var routes []*service.IQShowcaseRouteSummary
+		if err := json.Unmarshal([]byte(raw), &routes); err != nil {
+			return nil, err
+		}
+		out[run] = routes
 	}
 	return out, rows.Err()
 }
@@ -551,11 +559,7 @@ func (r *iqShowcaseRepository) ResolveRoutes(ctx context.Context) error {
 		   AND created_at < NOW() - CASE WHEN verdict = 'error' THEN INTERVAL '5 minutes' ELSE INTERVAL '1 hour' END`,
 		`UPDATE iq_showcase_results SET route_state = 'unknown' WHERE route_state = 'pending'
 		   AND created_at < NOW() - CASE WHEN success THEN INTERVAL '1 hour' ELSE INTERVAL '5 minutes' END`,
-		`UPDATE iq_showcase_runs r SET routes = COALESCE((
-			SELECT jsonb_agg(jsonb_build_object('account_id', x.account_id, 'account_name', x.account_name, 'rule', x.intent_rule,
-			                                    'state', x.route_state, 'count', x.n) ORDER BY x.n DESC, x.account_name, x.intent_rule)
-			FROM (SELECT account_id, account_name, intent_rule, route_state, COUNT(*) AS n FROM iq_showcase_answers
-			      WHERE run_id = r.id AND route_state <> '' GROUP BY 1, 2, 3, 4) x), '[]'::jsonb)
+		`UPDATE iq_showcase_runs r SET routes = ` + iqShowcaseRoutesSQL + `
 		 WHERE r.routes IS NULL
 		   AND NOT EXISTS (SELECT 1 FROM iq_showcase_answers a WHERE a.run_id = r.id AND a.route_state = 'pending')`,
 	} {
@@ -568,13 +572,25 @@ func (r *iqShowcaseRepository) ResolveRoutes(ctx context.Context) error {
 
 // ---- alerts ----
 
+// iqShowcaseAlertCurrent holds while an item still measures what its alert
+// state was counted on; the version is service.IQShowcaseMeasureVer.
+const iqShowcaseAlertCurrent = `EXISTS (SELECT 1 FROM iq_probe_question_sets s
+	WHERE CASE WHEN i.logic_set_id IS NULL THEN s.builtin ELSE s.id = i.logic_set_id END
+	  AND i.logic_state_ver = CONCAT(i.logic_rev, ':', s.id, ':', s.revision))`
+
+// ClaimPendingAlerts first drops the mails about questions that have changed
+// since: an edited set raises its revision without touching the items.
 func (r *iqShowcaseRepository) ClaimPendingAlerts(ctx context.Context) ([]*service.IQShowcasePendingAlert, error) {
+	if _, err := r.db.ExecContext(ctx, `UPDATE iq_showcase_items i SET `+iqShowcaseClearPending+`
+		WHERE i.alert_pending_kind <> '' AND NOT `+iqShowcaseAlertCurrent); err != nil {
+		return nil, err
+	}
 	rows, err := r.db.QueryContext(ctx, `
-		UPDATE iq_showcase_items SET alert_pending_attempts = alert_pending_attempts + 1,
+		UPDATE iq_showcase_items i SET alert_pending_attempts = alert_pending_attempts + 1,
 			alert_pending_next_at = NOW() + CASE alert_pending_attempts
 				WHEN 0 THEN INTERVAL '1 minute' WHEN 1 THEN INTERVAL '5 minutes' WHEN 2 THEN INTERVAL '15 minutes'
 				ELSE INTERVAL '1 hour' END
-		WHERE alert_pending_kind <> '' AND alert_pending_next_at <= NOW()
+		WHERE alert_pending_kind <> '' AND alert_pending_next_at <= NOW() AND `+iqShowcaseAlertCurrent+`
 		RETURNING id, alert_pending_body, alert_pending_attempts, alert_pending_at, alert_pending_at < NOW() - INTERVAL '24 hours'`)
 	if err != nil {
 		return nil, err

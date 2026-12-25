@@ -77,6 +77,30 @@ func TestIQShowcaseLogicRound(t *testing.T) {
 	require.Equal(t, IQProbeRunSkipped, run().Status)
 }
 
+func TestIQShowcaseLogicRound_KeyMovedMidRound(t *testing.T) {
+	for _, movedAt := range []string{"q1", "q2"} {
+		repo := newIQShowcaseFakeRepo()
+		asked := 0
+		gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			asked++
+			if strings.Contains(string(body), movedAt) {
+				repo.keys[9] = iqShowcaseTestKey(999)
+			}
+			_, _ = w.Write([]byte(chatSSE("答案：42")))
+		}))
+		newIQShowcaseTestService(repo, gw, true).executeRound(iqShowcaseTestItem(), IQShowcaseCheckLogic, "tok", iqShowcaseTriggerManual)
+		gw.Close()
+		got := repo.runs[len(repo.runs)-1]
+		require.Equal(t, IQProbeRunInvalid, got.Status, movedAt)
+		require.Nil(t, got.Score, movedAt)
+		require.Contains(t, got.Message, "Key", movedAt)
+		if movedAt == "q1" {
+			require.Equal(t, 1, asked, "nothing more is sent to the other group")
+		}
+	}
+}
+
 func TestIQShowcaseLogicRound_TimeLimitStopAndLostLease(t *testing.T) {
 	block := make(chan struct{})
 	defer close(block)

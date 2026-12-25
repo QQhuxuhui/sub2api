@@ -130,7 +130,7 @@ func (f *iqShowcaseFixture) round(id int64, score float64, meanwhile func()) (ru
 		IQShowcaseRoute: service.IQShowcaseRoute{RequestedAt: &now, RequestID: fmt.Sprintf("client:%d", now.UnixNano()), RouteState: "pending"}}},
 		func(cur *service.IQShowcaseItem) *service.IQShowcaseAlertUpdate {
 			advanced = true
-			return &service.IQShowcaseAlertUpdate{StateVer: "v", ConsecutiveLow: cur.ConsecutiveLow + 1, State: "low", Kind: "low", Body: "body"}
+			return &service.IQShowcaseAlertUpdate{StateVer: service.IQShowcaseMeasureVer(run), ConsecutiveLow: cur.ConsecutiveLow + 1, State: "low", Kind: "low", Body: "body"}
 		})
 	require.NoError(f.t, err)
 	require.True(f.t, ok)
@@ -357,11 +357,16 @@ func TestIQShowcaseCardsAndPrompts(t *testing.T) {
 	require.Nil(t, visible())
 	require.Equal(t, []int{0, 1}, []int{svgs(true), svgs(false)})
 	f.edit(it.ID, func(i *service.IQShowcaseItem) { i.Public = true })
-	require.False(t, visible().Restricted)
+	require.Equal(t, service.IQShowcaseAccessAll, visible().Access)
 	iqShowcaseExec(t, "UPDATE groups SET is_exclusive = TRUE WHERE id = $1", f.group)
-	require.True(t, visible().Restricted)
+	require.Equal(t, service.IQShowcaseAccessGranted, visible().Access)
 	iqShowcaseExec(t, "UPDATE groups SET is_exclusive = FALSE, subscription_type = 'subscription' WHERE id = $1", f.group)
-	require.True(t, visible().Restricted)
+	require.Equal(t, service.IQShowcaseAccessSubscription, visible().Access)
+	iqShowcaseExec(t, "UPDATE groups SET is_exclusive = TRUE WHERE id = $1", f.group)
+	require.Equal(t, service.IQShowcaseAccessSubscription, visible().Access, "a subscription group stays one when exclusive too")
+	byID, err := f.repo.GetCardSVGs(f.ctx, []int64{meta[0].ID}, true)
+	require.NoError(t, err)
+	require.Equal(t, service.IQShowcaseAccessSubscription, byID[0].Access)
 	cards, err := f.repo.ListRecentCards(f.ctx, 3)
 	require.NoError(t, err)
 	require.Len(t, cards[it.ID], 3)
@@ -513,6 +518,47 @@ func TestIQShowcaseAlertQueue(t *testing.T) {
 	f.round(it.ID, 0.1, nil)
 	f.edit(it.ID, func(i *service.IQShowcaseItem) { i.Enabled = false })
 	require.Nil(t, mine(), "stopping an item drops its mail")
+
+	// Editing the questions makes a waiting mail outdated.
+	set, err := f.probe.CreateSet(f.ctx, &service.IQProbeQuestionSet{Name: "mail"})
+	require.NoError(t, err)
+	q, err := f.probe.CreateQuestion(f.ctx, &service.IQProbeQuestion{SetID: set.ID, Title: "t", Prompt: "p", ExpectedAnswer: "1", JudgeType: "exact", Weight: 1, Enabled: true})
+	require.NoError(t, err)
+	it = f.item(func(i *service.IQShowcaseItem) { i.LogicSetID = set.ID })
+	t.Cleanup(func() {
+		_, _ = integrationDB.ExecContext(context.Background(), "DELETE FROM iq_showcase_items WHERE id = $1", it.ID)
+		_ = f.probe.DeleteSet(context.Background(), set.ID)
+	})
+	for _, change := range []func(){func() { q.ExpectedAnswer = "2" }, func() { q.Enabled = false }} {
+		f.round(it.ID, 0.1, nil)
+		change()
+		q, err = f.probe.UpdateQuestion(f.ctx, q)
+		require.NoError(t, err)
+		require.Nil(t, mine())
+		got, err := f.repo.GetItem(f.ctx, it.ID)
+		require.NoError(t, err)
+		require.Empty(t, got.AlertPendingKind, "dropped, not postponed")
+	}
+}
+
+// An older image may delete the built-in set; the one Seed then creates
+// starts at the same revision and must not inherit its scores.
+func TestIQShowcaseBuiltinSetRecreated(t *testing.T) {
+	f := newIQShowcaseFixture(t)
+	it := f.item(nil)
+	run, _ := f.round(it.ID, 0.9, nil)
+	require.Len(t, f.snap(it.ID).Scores, 1)
+	iqShowcaseExec(t, "DELETE FROM iq_probe_question_sets WHERE id = $1", f.builtin)
+	require.NoError(t, f.repo.Seed(f.ctx, &service.IQProbeQuestionSet{Name: "builtin"}, []*service.IQProbeQuestion{
+		{Title: "a", Prompt: "p", ExpectedAnswer: "1", JudgeType: "numeric", Weight: 1, Enabled: true},
+	}, "default prompt"))
+	iqShowcaseExec(t, "UPDATE iq_probe_question_sets SET revision = $1 WHERE builtin", run.SetRevision)
+	s := f.snap(it.ID)
+	require.NotEqual(t, run.SetID, s.SetID)
+	require.Equal(t, run.SetRevision, s.SetRevision)
+	require.Empty(t, s.Scores)
+	require.Empty(t, s.Trend)
+	require.Zero(t, s.LastRunID)
 }
 
 func TestIQShowcaseRoutes(t *testing.T) {
@@ -532,6 +578,9 @@ func TestIQShowcaseRoutes(t *testing.T) {
 		return list[0]
 	}
 	resolve := func() { require.NoError(t, f.repo.ResolveRoutes(f.ctx)) }
+	early, err := f.repo.RunRoutes(f.ctx, []int64{run.ID})
+	require.NoError(t, err)
+	require.Equal(t, "pending", early[run.ID][0].State, "known before the summary is stored")
 	iqShowcaseExec(t, `INSERT INTO usage_logs (user_id, api_key_id, account_id, group_id, request_id, model, created_at) VALUES ($1, $2, $3, $4, $5, 'gpt-x', NOW())`,
 		f.user, f.key, account.ID, f.group, answer().RequestID)
 	resolve()
@@ -577,6 +626,9 @@ func TestIQShowcaseRoutes(t *testing.T) {
 	list, err := f.repo.ListAnswers(f.ctx, run.ID)
 	require.NoError(t, err)
 	require.Empty(t, list)
+	routes, err = f.repo.RunRoutes(f.ctx, []int64{run.ID})
+	require.NoError(t, err)
+	require.Equal(t, "smart", routes[run.ID][0].Rule, "the summary outlives the answers")
 	_, total, err := f.repo.ListRuns(f.ctx, service.IQShowcaseRunFilter{ItemID: it.ID, Page: 1, PageSize: 1})
 	require.NoError(t, err)
 	require.Equal(t, int64(1), total)

@@ -70,7 +70,7 @@ type IQShowcaseItem struct {
 	// LogicRev goes up whenever what is measured changes. Rounds of another
 	// rev are history: they never count for the score, trend or suggestion.
 	LogicRev int `json:"logic_rev"`
-	// LogicStateVer is the measurement (iqShowcaseMeasureVer) the streaks and
+	// LogicStateVer is the measurement (IQShowcaseMeasureVer) the streaks and
 	// alert state belong to.
 	LogicStateVer string `json:"-"`
 
@@ -354,20 +354,28 @@ type IQShowcaseCardSVG struct {
 	ID  int64  `json:"id"`
 	SVG string `json:"svg"`
 
-	GroupID    int64 `json:"-"`
-	Restricted bool  `json:"-"`
+	GroupID int64            `json:"-"`
+	Access  IQShowcaseAccess `json:"-"`
 }
 
+// IQShowcaseAccess says who may see a group on the user page.
+type IQShowcaseAccess string
+
+const (
+	IQShowcaseAccessAll          IQShowcaseAccess = "all"
+	IQShowcaseAccessGranted      IQShowcaseAccess = "granted"      // exclusive: users it was granted to
+	IQShowcaseAccessSubscription IQShowcaseAccess = "subscription" // users with an active subscription, nobody else
+)
+
 // IQShowcaseVisibleItem is one row of the user view query: an enabled, public
-// item of a live group. Restricted groups (exclusive or subscription) are
-// only for users who were granted them.
+// item of a live group.
 type IQShowcaseVisibleItem struct {
 	ID           int64
 	Title        string
 	Model        string
 	GroupID      int64
 	GroupName    string
-	Restricted   bool
+	Access       IQShowcaseAccess
 	MaxCards     int
 	LogicEnabled bool
 	SVGEnabled   bool

@@ -26,9 +26,9 @@ const (
 	iqShowcaseSuggestReady      = "ready"
 )
 
-// iqShowcaseMeasureVer names what a round measured. Streaks and alert state
+// IQShowcaseMeasureVer names what a round measured. Streaks and alert state
 // only carry over between rounds of the same version.
-func iqShowcaseMeasureVer(run *IQShowcaseRun) string {
+func IQShowcaseMeasureVer(run *IQShowcaseRun) string {
 	return fmt.Sprintf("%d:%d:%d", run.LogicRev, run.SetID, run.SetRevision)
 }
 
@@ -39,7 +39,7 @@ func nextIQShowcaseAlert(it *IQShowcaseItem, run *IQShowcaseRun) *IQShowcaseAler
 	if run.Status != IQProbeRunInvalid && (run.Status != IQProbeRunScored || run.Score == nil) {
 		return nil
 	}
-	u := &IQShowcaseAlertUpdate{StateVer: iqShowcaseMeasureVer(run), ConsecutiveLow: it.ConsecutiveLow,
+	u := &IQShowcaseAlertUpdate{StateVer: IQShowcaseMeasureVer(run), ConsecutiveLow: it.ConsecutiveLow,
 		ConsecutiveInvalid: it.ConsecutiveInvalid, State: it.AlertState}
 	if it.LogicStateVer != u.StateVer {
 		u.ConsecutiveLow, u.ConsecutiveInvalid, u.State = 0, 0, IQProbeAlertOK
