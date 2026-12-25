@@ -221,3 +221,6 @@ require (
 )
 
 tool github.com/google/wire/cmd/wire
+
+// Limits JSON nesting in Valid/ValidBytes; see third_party/gjson/README.md.
+replace github.com/tidwall/gjson => ./third_party/gjson
