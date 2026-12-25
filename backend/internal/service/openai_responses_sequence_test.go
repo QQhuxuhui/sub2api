@@ -25,7 +25,7 @@ func seqTestFill(t *testing.T, f *responsesSequenceFiller, events ...string) []s
 	var got []string
 	for _, event := range events {
 		eventType := gjson.Get(event, "type").String()
-		out, changed := f.Fill([]byte(event), eventType)
+		out, changed := f.Fill([]byte(event), []byte(event), eventType)
 		if !changed {
 			require.Equal(t, event, string(out))
 		} else {
@@ -97,11 +97,14 @@ func TestResponsesSequenceFiller_PausesOnUnreadableNumber(t *testing.T) {
 		`{"type":"response.metadata","sequence_number":6,"x":`,
 		`{"type":"response.output_text.delta","delta":"h`,
 		`[1]`,
+		"null",
+		"\u00a0" + seqTestDelta,
+		seqTestDelta + "x",
 	} {
 		t.Run(frame, func(t *testing.T) {
 			f := &responsesSequenceFiller{}
 			seqTestFill(t, f, seqTestEvent("response.in_progress", "5"))
-			out, changed := f.Fill([]byte(frame), "response.output_text.delta")
+			out, changed := f.Fill([]byte(frame), []byte(frame), "response.output_text.delta")
 			require.False(t, changed)
 			require.Equal(t, frame, string(out))
 			require.Equal(t, []string{"", "8", "9"}, seqTestFill(t, f, seqTestDelta, seqTestEvent("response.metadata", "8"), seqTestDelta))
@@ -239,10 +242,46 @@ func TestHandleStreamingResponse_FilledDeltaCountsTowardStageLimit(t *testing.T)
 	}
 }
 
-func TestProxyOpenAIWSHTTPBridgeTurn_FillsDeltaSequenceNumbers(t *testing.T) {
+// A frame JSON does not allow reaches the client as it came, text included,
+// and pauses filling until the next real number.
+func TestHandleStreamingResponse_BrokenFramePausesSequence(t *testing.T) {
+	stream := seqTestStream("resp_1")
+	broken := "\u00a0" + seqTestDelta
+	c, rec := newKeepaliveForwardContext()
+	resp := seqTestResponse(stream[0])
+	resp.Body = io.NopCloser(strings.NewReader("data: " + stream[0] + "\n\nevent: response.output_text.delta\ndata: " + broken +
+		"\n\ndata: " + seqTestDelta + "\n\ndata: " + stream[2] + "\n\ndata: " + seqTestDelta + "\n\ndata: " + stream[6] + "\n\n"))
+	_, err := seqTestForward(t, newKeepaliveForwardService(0), c, resp)
+	require.NoError(t, err)
+	payloads := sseDataPayloads(rec.Body.String())
+	require.Len(t, payloads, 6)
+	require.Equal(t, broken, payloads[1])
+	require.Equal(t, seqTestDelta, payloads[2])
+	require.Equal(t, "3", gjson.Get(payloads[4], "sequence_number").Raw)
+}
+
+// The bridge adds the type from the event line, which turns these frames into
+// valid objects. Neither they nor a number in them may be counted on.
+func TestProxyOpenAIWSHTTPBridgeTurn_BrokenFramePausesSequence(t *testing.T) {
+	stream := seqTestStream("resp_ws")
+	for _, broken := range []string{"null", `{"sequence_number":7}x`} {
+		t.Run(broken, func(t *testing.T) {
+			events := seqTestBridge(t, stream[0], "BROKEN"+broken, seqTestDelta, stream[2], seqTestDelta, stream[6])
+			require.Len(t, events, 6)
+			require.False(t, gjson.Get(events[2], "sequence_number").Exists(), events[2])
+			require.Equal(t, "3", gjson.Get(events[4], "sequence_number").Raw)
+		})
+	}
+}
+
+func seqTestBridge(t *testing.T, payloads ...string) []string {
+	t.Helper()
+	resp := seqTestResponse()
+	body := strings.ReplaceAll("data: "+strings.Join(payloads, "\n\ndata: ")+"\n\n", "data: BROKEN", "event: response.metadata\ndata: ")
+	resp.Body = io.NopCloser(strings.NewReader(body))
 	svc := &OpenAIGatewayService{
 		cfg:          &config.Config{Gateway: config.GatewayConfig{MaxLineSize: defaultMaxLineSize}},
-		httpUpstream: &httpUpstreamRecorder{resp: seqTestResponse(seqTestStream("resp_ws")...)},
+		httpUpstream: &httpUpstreamRecorder{resp: resp},
 	}
 	account := &Account{ID: 1, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Concurrency: 1}
 	payload := []byte(`{"type":"response.create","model":"gpt-6.2-sol","stream":true,"input":"hi"}`)
@@ -254,7 +293,12 @@ func TestProxyOpenAIWSHTTPBridgeTurn_FillsDeltaSequenceNumbers(t *testing.T) {
 		func(message []byte) error { events = append(events, string(message)); return nil })
 	require.NoError(t, err)
 	require.Equal(t, 2, result.Usage.OutputTokens)
-	requireSeqTestStream(t, seqTestStream("resp_ws"), events)
+	return events
+}
+
+func TestProxyOpenAIWSHTTPBridgeTurn_FillsDeltaSequenceNumbers(t *testing.T) {
+	stream := seqTestStream("resp_ws")
+	requireSeqTestStream(t, stream, seqTestBridge(t, stream...))
 }
 
 func BenchmarkResponsesSequenceFiller(b *testing.B) {
@@ -268,7 +312,7 @@ func BenchmarkResponsesSequenceFiller(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
 				f.pending = false
-				f.Fill(payload, eventType)
+				f.Fill(payload, payload, eventType)
 			}
 		})
 	}

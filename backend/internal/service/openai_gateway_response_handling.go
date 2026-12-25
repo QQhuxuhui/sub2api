@@ -549,6 +549,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		// Extract data from SSE line (supports both "data: " and "data:" formats)
 		if data, ok := extractOpenAISSEDataLine(line); ok {
 			dataBytes := []byte(data)
+			upstreamData := dataBytes
 			eventType := effectiveOpenAISSEEventType(dataBytes, pendingSSEEventType)
 			if keepaliveEventDirect || forwardsKeepaliveDirect(eventType) {
 				keepaliveEventDirect = true
@@ -768,7 +769,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				data = string(stampedData)
 				line = "data: " + data
 			}
-			if filledData, filled := sequenceFiller.Fill(dataBytes, eventType); filled {
+			if filledData, filled := sequenceFiller.Fill(upstreamData, dataBytes, eventType); filled {
 				dataBytes = filledData
 				data = string(filledData)
 				line = "data: " + data

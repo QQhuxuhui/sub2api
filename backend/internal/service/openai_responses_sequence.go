@@ -38,16 +38,18 @@ func (f *responsesSequenceFiller) Observe(payload []byte) (missing bool) {
 	if f.stopped {
 		return false
 	}
-	trimmed := bytes.TrimSpace(payload)
-	if len(trimmed) == 0 || string(trimmed) == "[DONE]" {
+	if trimmed := bytes.TrimSpace(payload); len(trimmed) == 0 || string(trimmed) == "[DONE]" {
 		return false
 	}
-	if trimmed[0] != '{' || !gjson.ValidBytes(trimmed) {
+	// The payload itself is checked, not the trimmed copy: TrimSpace also
+	// drops Unicode spaces that JSON does not allow, and sjson replaces what
+	// it cannot read.
+	if !gjson.ValidBytes(payload) || !gjson.ParseBytes(payload).IsObject() {
 		// A cut-off frame may have used up a number nobody can read.
 		f.known = false
 		return false
 	}
-	value := gjson.GetBytes(trimmed, "sequence_number")
+	value := gjson.GetBytes(payload, "sequence_number")
 	if value.Type == gjson.Null {
 		return true
 	}
@@ -63,10 +65,12 @@ func (f *responsesSequenceFiller) Observe(payload []byte) (missing bool) {
 	return false
 }
 
-// Fill observes the event and, for a text delta without a number, adds the one
-// after the last.
-func (f *responsesSequenceFiller) Fill(payload []byte, eventType string) ([]byte, bool) {
-	if !f.Observe(payload) || eventType != "response.output_text.delta" || !f.known || f.last >= responsesSequenceMax {
+// Fill observes raw, the event as the upstream sent it, and for a text delta
+// without a number adds the one after the last to payload, the event as
+// rewritten so far. Rewrites can turn a broken frame into a valid object, so
+// only raw is trusted for the state.
+func (f *responsesSequenceFiller) Fill(raw, payload []byte, eventType string) ([]byte, bool) {
+	if !f.Observe(raw) || eventType != "response.output_text.delta" || !f.known || f.last >= responsesSequenceMax {
 		return payload, false
 	}
 	filled, err := sjson.SetBytes(payload, "sequence_number", f.last+1)

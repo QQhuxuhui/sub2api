@@ -868,7 +868,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		if stamped, changed := createdAtStamper.Stamp(upstreamMessage, eventType); changed {
 			upstreamMessage = stamped
 		}
-		if filled, changed := sequenceFiller.Fill(upstreamMessage, eventType); changed {
+		if filled, changed := sequenceFiller.Fill([]byte(data), upstreamMessage, eventType); changed {
 			upstreamMessage = filled
 		}
 		replayCollector.AddEvent(eventType, upstreamMessage)
