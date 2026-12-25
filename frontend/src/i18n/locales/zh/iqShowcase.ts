@@ -25,7 +25,7 @@ export default {
       IQ_SHOWCASE_TOO_MANY_IDS: '一次请求的卡片过多',
       IQ_SHOWCASE_ITEM_NOT_FOUND: '监控不存在，请刷新',
       IQ_SHOWCASE_ITEM_BUSY: '这个分组正在运行另一项检测，稍后再试',
-      IQ_SHOWCASE_ITEM_CHANGED: '监控刚被移到其他分组，请刷新后重试',
+      IQ_SHOWCASE_ITEM_CHANGED: '监控的分组或 Key 刚被改动，请刷新后重试',
       IQ_SHOWCASE_NO_SLOT: '同时运行的检测过多，稍后再试',
       IQ_SHOWCASE_SUGGESTION_STALE: '监控或题目已变化，请刷新后重试',
       IQ_SHOWCASE_KEY_NOT_ALLOWED: '无法为你在该分组创建 Key，请在「高级」中手动选择',

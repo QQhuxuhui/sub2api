@@ -34,6 +34,7 @@ var (
 	ErrIQShowcaseRunNotFound     = infraerrors.NotFound("IQ_SHOWCASE_RUN_NOT_FOUND", "showcase round not found")
 	ErrIQShowcaseItemBusy        = infraerrors.Conflict("IQ_SHOWCASE_ITEM_BUSY", "another probe of this group is running")
 	ErrIQShowcaseNoSlot          = infraerrors.TooManyRequests("IQ_SHOWCASE_NO_SLOT", "too many showcase probes are running, try again later")
+	ErrIQShowcaseItemChanged     = infraerrors.Conflict("IQ_SHOWCASE_ITEM_CHANGED", "the group or key of the item was just changed, refresh and try again")
 	ErrIQShowcaseSuggestionStale = infraerrors.Conflict("IQ_SHOWCASE_SUGGESTION_STALE", "the item or its questions changed, refresh and try again")
 )
 
@@ -84,6 +85,7 @@ type IQShowcaseItem struct {
 	ConsecutiveLow      int     `json:"consecutive_low"`
 	ConsecutiveInvalid  int     `json:"consecutive_invalid"`
 	AlertPendingKind    string  `json:"-"`
+	AlertTold           bool    `json:"-"` // the last delivered mail reported a problem
 
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
@@ -250,10 +252,13 @@ type IQShowcaseAlertUpdate struct {
 
 type IQShowcasePendingAlert struct {
 	ItemID   int64
+	Kind     string
 	Body     string
 	Attempts int
 	QueuedAt time.Time
 	Expired  bool
+	AlertRev int
+	StateVer string
 }
 
 // IQShowcaseDue is one check whose time has come.
@@ -472,10 +477,11 @@ type IQShowcaseRepository interface {
 	ResolveRoutes(ctx context.Context) error
 	// ClaimPendingAlerts takes the alert mails that are due and pushes their
 	// next attempt back; FinishAlert drops one that was sent or given up.
+	// When a problem was delivered but is over by now, it queues recovered.
 	// AlertStillPending tells whether a claimed mail is still worth sending.
 	ClaimPendingAlerts(ctx context.Context) ([]*IQShowcasePendingAlert, error)
 	AlertStillPending(ctx context.Context, itemID int64, queuedAt time.Time) (bool, error)
-	FinishAlert(ctx context.Context, itemID int64, queuedAt time.Time) error
+	FinishAlert(ctx context.Context, a *IQShowcasePendingAlert, delivered bool, recovered string) error
 
 	// Seed makes sure the built-in set and a site-wide prompt exist, and
 	// repairs what an older image may have edited without knowing the new

@@ -545,14 +545,46 @@ func TestIQShowcaseAlertQueue(t *testing.T) {
 	iqShowcaseExec(t, "UPDATE iq_showcase_items SET alert_pending_next_at = NOW(), alert_pending_at = NOW() - INTERVAL '25 hours' WHERE id = $1", it.ID)
 	b := mine()
 	require.True(t, b.Expired)
-	require.NoError(t, f.repo.FinishAlert(f.ctx, it.ID, a.QueuedAt))
+	require.NoError(t, f.repo.FinishAlert(f.ctx, a, false, ""))
 	got, _ := f.repo.GetItem(f.ctx, it.ID)
 	require.Equal(t, "low", got.AlertPendingKind, "a newer mail is not dropped for an older one")
-	require.NoError(t, f.repo.FinishAlert(f.ctx, it.ID, b.QueuedAt))
+	require.NoError(t, f.repo.FinishAlert(f.ctx, b, false, ""))
 	require.Nil(t, mine())
 	f.round(it.ID, 0.1, nil)
 	f.edit(it.ID, func(i *service.IQShowcaseItem) { i.Enabled = false })
 	require.Nil(t, mine(), "stopping an item drops its mail")
+
+	// Recovered while the mail was being sent: the recovery follows.
+	f.edit(it.ID, func(i *service.IQShowcaseItem) { i.Enabled = true })
+	recover := func() {
+		iqShowcaseExec(t, "UPDATE iq_showcase_items SET alert_state = 'ok', alert_pending_kind = '', alert_pending_at = NULL, alert_pending_next_at = NULL WHERE id = $1", it.ID)
+	}
+	f.round(it.ID, 0.1, nil)
+	a = mine()
+	recover()
+	require.NoError(t, f.repo.FinishAlert(f.ctx, a, true, "recovered"))
+	b = mine()
+	require.Equal(t, []any{"ok", "recovered"}, []any{b.Kind, b.Body})
+	got, _ = f.repo.GetItem(f.ctx, it.ID)
+	require.True(t, got.AlertTold)
+	require.NoError(t, f.repo.FinishAlert(f.ctx, b, true, ""))
+	got, _ = f.repo.GetItem(f.ctx, it.ID)
+	require.False(t, got.AlertTold)
+	require.Nil(t, mine())
+	// Still bad when it was sent: nothing follows yet.
+	f.round(it.ID, 0.1, nil)
+	require.NoError(t, f.repo.FinishAlert(f.ctx, mine(), true, "recovered"))
+	require.Nil(t, mine())
+	got, _ = f.repo.GetItem(f.ctx, it.ID)
+	require.True(t, got.AlertTold)
+	// Changed while it was sent: it starts over.
+	f.round(it.ID, 0.1, nil)
+	a = mine()
+	f.edit(it.ID, func(i *service.IQShowcaseItem) { i.Model = "gpt-new" })
+	require.NoError(t, f.repo.FinishAlert(f.ctx, a, true, "recovered"))
+	require.Nil(t, mine())
+	got, _ = f.repo.GetItem(f.ctx, it.ID)
+	require.False(t, got.AlertTold)
 
 	// Editing the questions makes a waiting mail outdated.
 	set, err := f.probe.CreateSet(f.ctx, &service.IQProbeQuestionSet{Name: "mail"})

@@ -69,7 +69,7 @@ const iqShowcaseItemColumns = `i.id, i.title, i.group_id, i.api_key_id, i.protoc
 	i.enabled, i.public, i.sort_order, i.config_rev,
 	i.logic_enabled, COALESCE(i.logic_set_id, 0), i.logic_interval_minutes, i.logic_next_run_at, i.logic_rev, i.logic_state_ver,
 	i.alert_low_enabled, i.alert_invalid_enabled, i.alert_threshold, i.alert_low_rounds, i.alert_invalid_rounds,
-	i.alert_state, i.alert_rev, i.consecutive_low, i.consecutive_invalid, i.alert_pending_kind,
+	i.alert_state, i.alert_rev, i.consecutive_low, i.consecutive_invalid, i.alert_pending_kind, i.alert_told,
 	i.created_at, i.updated_at`
 
 const iqShowcaseItemSelect = `
@@ -106,7 +106,7 @@ func scanIQShowcaseItemCore(row rowScanner, extra ...any) (*service.IQShowcaseIt
 		&it.Enabled, &it.Public, &it.SortOrder, &it.ConfigRev,
 		&it.LogicEnabled, &it.LogicSetID, &it.LogicIntervalMinutes, &it.LogicNextRunAt, &it.LogicRev, &it.LogicStateVer,
 		&it.AlertLowEnabled, &it.AlertInvalidEnabled, &it.AlertThreshold, &it.AlertLowRounds, &it.AlertInvalidRounds,
-		&it.AlertState, &it.AlertRev, &it.ConsecutiveLow, &it.ConsecutiveInvalid, &it.AlertPendingKind,
+		&it.AlertState, &it.AlertRev, &it.ConsecutiveLow, &it.ConsecutiveInvalid, &it.AlertPendingKind, &it.AlertTold,
 		&it.CreatedAt, &it.UpdatedAt}
 	if err := row.Scan(append(dest, extra...)...); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -317,7 +317,7 @@ func writeIQShowcaseItem(ctx context.Context, tx *sql.Tx, before, next *service.
 	}
 	if change.Measurement || change.Alert {
 		_, err = tx.ExecContext(ctx, `
-			UPDATE iq_showcase_items SET consecutive_low = 0, consecutive_invalid = 0, alert_state = 'ok',
+			UPDATE iq_showcase_items SET consecutive_low = 0, consecutive_invalid = 0, alert_state = 'ok', alert_told = FALSE,
 				`+iqShowcaseClearPending+` WHERE id = $1`, before.ID)
 	}
 	return err

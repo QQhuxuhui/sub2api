@@ -64,7 +64,7 @@ func (s *IQShowcaseService) ask(ctx context.Context, apiKey string, item *IQShow
 	st := &iqShowcaseStreamState{protocol: item.Protocol, apiKey: apiKey}
 	err = st.read(resp.Body)
 	// PostgreSQL refuses NUL and invalid UTF-8, which would lose the whole round.
-	ex.Model, ex.InputTokens, ex.OutputTokens, ex.ReasoningTokens = intentHitDBText(st.model), st.inputTokens, st.outputTokens, st.reasoningTokens
+	ex.Model, ex.InputTokens, ex.OutputTokens, ex.ReasoningTokens = intentHitDBText(redactIQShowcaseKey(st.model, apiKey)), st.inputTokens, st.outputTokens, st.reasoningTokens
 	if !st.firstText.IsZero() {
 		ex.FirstTokenMs = st.firstText.Sub(started).Milliseconds()
 	}
@@ -169,6 +169,8 @@ func (s *IQShowcaseService) recheckRunKey(ctx context.Context, item *IQShowcaseI
 func newIQShowcaseAnswer(q *IQProbeQuestion, ex *iqShowcaseExchange, err error, apiKey string) *IQShowcaseAnswer {
 	res := &AccountProbeResult{Success: err == nil, ResponseText: ex.Text}
 	verdict, extracted := iqProbeVerdict(q, res)
+	// Extracting removes Markdown marks, which may put a key back together.
+	extracted = redactIQShowcaseKey(extracted, apiKey)
 	a := &IQShowcaseAnswer{QuestionID: q.ID, QuestionTitle: q.Title, ExpectedAnswer: q.ExpectedAnswer, JudgeType: q.JudgeType,
 		Weight: q.Weight, Verdict: verdict, ExtractedAnswer: truncateIQProbeText(extracted), ResponseText: truncateIQProbeText(ex.Text),
 		HTTPStatus: ex.HTTPStatus, ResponseModel: truncateIQShowcaseModel(ex.Model), InputTokens: ex.InputTokens, OutputTokens: ex.OutputTokens,

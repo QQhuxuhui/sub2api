@@ -38,6 +38,9 @@ type iqShowcaseFakeRepo struct {
 	answers              []*IQShowcaseAnswer
 	pending              []*IQShowcasePendingAlert
 	dropped              map[int64]bool
+	beforeEdit           func(*IQShowcaseItem) // someone else's edit, saved in between
+	delivered            []int64
+	recovered            string
 	finished             []int64
 	monitored            int64 // existing monitor key
 	done                 chan struct{}
@@ -86,6 +89,9 @@ func (r *iqShowcaseFakeRepo) UpdateItem(_ context.Context, id int64, edit func(*
 		return nil, ErrIQShowcaseItemNotFound
 	}
 	cp := *cur
+	if r.beforeEdit != nil {
+		r.beforeEdit(&cp)
+	}
 	next, global, err := edit(&cp)
 	if err != nil {
 		return nil, err
@@ -161,8 +167,11 @@ func (r *iqShowcaseFakeRepo) ClaimPendingAlerts(context.Context) ([]*IQShowcaseP
 func (r *iqShowcaseFakeRepo) AlertStillPending(_ context.Context, id int64, _ time.Time) (bool, error) {
 	return !r.dropped[id], nil
 }
-func (r *iqShowcaseFakeRepo) FinishAlert(_ context.Context, id int64, _ time.Time) error {
-	r.finished = append(r.finished, id)
+func (r *iqShowcaseFakeRepo) FinishAlert(_ context.Context, a *IQShowcasePendingAlert, delivered bool, recovered string) error {
+	r.finished = append(r.finished, a.ItemID)
+	if delivered {
+		r.delivered, r.recovered = append(r.delivered, a.ItemID), recovered
+	}
 	return nil
 }
 func (r *iqShowcaseFakeRepo) ListPrompts(context.Context) ([]*IQShowcasePrompt, error) {
@@ -383,11 +392,8 @@ func TestIQShowcaseRunNow_RunsAndReleasesSlot(t *testing.T) {
 
 func TestIQShowcaseNormalizeItem(t *testing.T) {
 	it := iqShowcaseTestItem()
-	it.IntervalMinutes, it.LogicIntervalMinutes, it.MaxCards, it.Title = 0, 0, 0, " "
+	it.Title = " "
 	require.NoError(t, normalizeIQShowcaseItem(it, false))
-	require.Equal(t, 10, it.IntervalMinutes)
-	require.Equal(t, 10, it.LogicIntervalMinutes)
-	require.Equal(t, iqShowcaseDefaultMaxCards, it.MaxCards)
 	require.Equal(t, "gpt-x", it.Title, "an empty title falls back to the model")
 
 	bad := map[string]func(*IQShowcaseItem){
@@ -401,7 +407,7 @@ func TestIQShowcaseNormalizeItem(t *testing.T) {
 		"IQ_SHOWCASE_MAX_CARDS_INVALID":  func(i *IQShowcaseItem) { i.MaxCards = 101 },
 		"IQ_SHOWCASE_ALERT_INVALID":      func(i *IQShowcaseItem) { i.AlertThreshold = 0 },
 	}
-	for minutes, ok := range map[int]bool{1: false, 9: false, 10: true, 10080: true, 10081: false} {
+	for minutes, ok := range map[int]bool{0: false, 1: false, 9: false, 10: true, 10080: true, 10081: false} {
 		it := iqShowcaseTestItem()
 		it.LogicIntervalMinutes = minutes
 		require.Equal(t, ok, normalizeIQShowcaseItem(it, false) == nil, "logic interval %d", minutes)
@@ -475,6 +481,40 @@ func TestIQShowcaseUpdate_KeepsWhatIsNotSent(t *testing.T) {
 	require.NotNil(t, got.PromptRev)
 	_, err = s.UpdateItem(context.Background(), 1, 1, &IQShowcaseItemInput{LogicSetID: ptr(int64(404))})
 	require.Equal(t, "IQ_SHOWCASE_SET_INVALID", infraerrors.Reason(err))
+}
+
+func TestIQShowcaseIntervals_ZeroIsNotADefault(t *testing.T) {
+	repo := newIQShowcaseFakeRepo()
+	s := newIQShowcaseTestService(repo, nil, true)
+	it := iqShowcaseTestItem()
+	it.LogicIntervalMinutes = 10080
+	repo.items[1] = it
+	for _, in := range []*IQShowcaseItemInput{{LogicIntervalMinutes: ptr(0)}, {IntervalMinutes: ptr(0)}} {
+		_, err := s.UpdateItem(context.Background(), 1, 1, in)
+		require.Equal(t, "IQ_SHOWCASE_INTERVAL_INVALID", infraerrors.Reason(err))
+		in.GroupID, in.Model = ptr(int64(5)), ptr("gpt-x")
+		_, err = s.CreateItem(context.Background(), 1, in)
+		require.Equal(t, "IQ_SHOWCASE_INTERVAL_INVALID", infraerrors.Reason(err))
+	}
+	got, err := s.UpdateItem(context.Background(), 1, 1, &IQShowcaseItemInput{Title: ptr("x")})
+	require.NoError(t, err)
+	require.Equal(t, 10080, got.LogicIntervalMinutes)
+}
+
+// Another administrator saves between the check and the lock.
+func TestIQShowcaseUpdate_ConcurrentTargetChange(t *testing.T) {
+	repo := newIQShowcaseFakeRepo()
+	s := newIQShowcaseTestService(repo, nil, true)
+	repo.items[1] = iqShowcaseTestItem()
+	repo.keys[10] = iqShowcaseTestKey(5)
+	repo.beforeEdit = func(i *IQShowcaseItem) { i.GroupID, i.APIKeyID = 6, ptr(int64(60)) }
+	for _, in := range []*IQShowcaseItemInput{{APIKeyID: ptr(int64(10))}, {GroupID: ptr(int64(5)), Title: ptr("x")}} {
+		_, err := s.UpdateItem(context.Background(), 1, 1, in)
+		require.Equal(t, "IQ_SHOWCASE_ITEM_CHANGED", infraerrors.Reason(err))
+	}
+	got, err := s.UpdateItem(context.Background(), 1, 1, &IQShowcaseItemInput{Title: ptr("x")})
+	require.NoError(t, err, "an edit of something else goes on top")
+	require.Equal(t, []any{int64(6), int64(60), "x"}, []any{got.GroupID, *got.APIKeyID, got.Title})
 }
 
 func TestCompareIQShowcaseItems(t *testing.T) {

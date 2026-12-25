@@ -121,6 +121,10 @@ func CompareIQShowcaseItems(a, b *IQShowcaseItem) IQShowcaseChange {
 	}
 }
 
+func sameIQShowcaseTarget(a, b *IQShowcaseItem) bool {
+	return a.GroupID == b.GroupID && equalPtr(a.APIKeyID, b.APIKeyID)
+}
+
 func equalPtr[T comparable](a, b *T) bool {
 	return (a == nil) == (b == nil) && (a == nil || *a == *b)
 }
@@ -157,19 +161,11 @@ func normalizeIQShowcaseItem(item *IQShowcaseItem, globalPrompt bool) error {
 	if item.MaxOutputTokens < 0 || item.MaxOutputTokens > iqShowcaseMaxOutputTokensCap {
 		return iqShowcaseBadRequest("IQ_SHOWCASE_MAX_TOKENS_INVALID", "max_output_tokens must be 0..%d", iqShowcaseMaxOutputTokensCap)
 	}
-	for _, minutes := range []*int{&item.IntervalMinutes, &item.LogicIntervalMinutes} {
-		if *minutes == 0 {
-			*minutes = iqShowcaseDefaultInterval
-		}
-	}
 	if item.IntervalMinutes < 1 || item.IntervalMinutes > iqShowcaseMaxInterval {
 		return iqShowcaseBadRequest("IQ_SHOWCASE_INTERVAL_INVALID", "the drawing interval must be 1..%d minutes", iqShowcaseMaxInterval)
 	}
 	if item.LogicIntervalMinutes < iqShowcaseMinLogicInterval || item.LogicIntervalMinutes > iqShowcaseMaxLogicInterval {
 		return iqShowcaseBadRequest("IQ_SHOWCASE_INTERVAL_INVALID", "the logic interval must be %d..%d minutes", iqShowcaseMinLogicInterval, iqShowcaseMaxLogicInterval)
-	}
-	if item.MaxCards == 0 {
-		item.MaxCards = iqShowcaseDefaultMaxCards
 	}
 	if item.MaxCards < 1 || item.MaxCards > iqShowcaseMaxMaxCards {
 		return iqShowcaseBadRequest("IQ_SHOWCASE_MAX_CARDS_INVALID", "max_cards must be 1..%d", iqShowcaseMaxMaxCards)
@@ -282,10 +278,15 @@ func (s *IQShowcaseService) UpdateItem(ctx context.Context, adminID, id int64, i
 	keyChanged := !equalPtr(old.APIKeyID, next.APIKeyID)
 	return s.repo.UpdateItem(ctx, id, func(cur *IQShowcaseItem) (*IQShowcaseItem, bool, error) {
 		// The row may have changed since it was checked; only what was sent
-		// goes over it.
+		// goes over it. The group and key were checked as a pair, so they
+		// must not be laid over a pair someone else has set since.
+		locked := *cur
 		globalPrompt := in.apply(cur, false)
 		if keyChanged {
 			cur.APIKeyID = next.APIKeyID
+		}
+		if !sameIQShowcaseTarget(cur, &locked) && !sameIQShowcaseTarget(old, &locked) {
+			return nil, false, ErrIQShowcaseItemChanged
 		}
 		return cur, globalPrompt, normalizeIQShowcaseItem(cur, globalPrompt)
 	})

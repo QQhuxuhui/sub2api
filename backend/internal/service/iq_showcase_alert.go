@@ -49,6 +49,7 @@ func nextIQShowcaseAlert(it *IQShowcaseItem, run *IQShowcaseRun) *IQShowcaseAler
 		u.ConsecutiveLow, u.ConsecutiveInvalid, u.State = 0, 0, IQProbeAlertOK
 		u.ClearPending = it.AlertPendingKind != ""
 	}
+	told := it.AlertTold && it.LogicStateVer == u.StateVer
 	passed := false
 	if run.Status == IQProbeRunScored {
 		u.ConsecutiveInvalid = 0
@@ -69,9 +70,10 @@ func nextIQShowcaseAlert(it *IQShowcaseItem, run *IQShowcaseRun) *IQShowcaseAler
 		kind = IQProbeAlertInvalid
 	case passed && u.State != IQProbeAlertOK:
 		u.State = IQProbeAlertOK
-		// Recovered before anyone was told: say neither.
-		if it.AlertPendingKind == IQProbeAlertLow || it.AlertPendingKind == IQProbeAlertInvalid {
-			u.ClearPending = true
+		// Recovered before anyone was told: say neither. A mail that is just
+		// being sent makes up for it in FinishAlert.
+		if !told {
+			u.ClearPending = it.AlertPendingKind != ""
 			return u
 		}
 		u.Kind, u.Body = IQProbeAlertOK, iqShowcaseAlertMail(it, run, u, IQProbeAlertOK)
@@ -87,6 +89,8 @@ func nextIQShowcaseAlert(it *IQShowcaseItem, run *IQShowcaseRun) *IQShowcaseAler
 type iqShowcaseMail struct {
 	Subject string `json:"subject"`
 	HTML    string `json:"html"`
+	// Recovered follows a problem that was over before its mail arrived.
+	Recovered *iqShowcaseMail `json:"recovered,omitempty"`
 }
 
 func iqShowcaseAlertMail(it *IQShowcaseItem, run *IQShowcaseRun, u *IQShowcaseAlertUpdate, kind string) string {
@@ -109,7 +113,12 @@ func iqShowcaseAlertMail(it *IQShowcaseItem, run *IQShowcaseRun, u *IQShowcaseAl
 	if run.Message != "" {
 		body += "<p>" + html.EscapeString(run.Message) + "</p>"
 	}
-	out, _ := json.Marshal(iqShowcaseMail{Subject: "[智力监测] " + label + ": " + target, HTML: body})
+	mail := iqShowcaseMail{Subject: "[智力监测] " + label + ": " + target, HTML: body}
+	if kind != IQProbeAlertOK {
+		mail.Recovered = &iqShowcaseMail{Subject: "[智力监测] 已恢复: " + target,
+			HTML: fmt.Sprintf(`<p>最新一轮已恢复正常。</p><ul><li>监控：%s</li></ul>`, html.EscapeString(target))}
+	}
+	out, _ := json.Marshal(mail)
 	return string(out)
 }
 
@@ -130,21 +139,34 @@ func (s *IQShowcaseService) SendPendingAlerts(ctx context.Context) error {
 			continue
 		}
 		var mail iqShowcaseMail
-		if err := json.Unmarshal([]byte(a.Body), &mail); err == nil {
-			err = s.sendMail(ctx, mail.Subject, mail.HTML)
-			if err != nil && !a.Expired {
-				logger.LegacyPrintf("service.iq_showcase", "[IQShowcase] item=%d alert mail attempt %d: %v", a.ItemID, a.Attempts, err)
-				continue
+		if err := json.Unmarshal([]byte(a.Body), &mail); err != nil || a.Expired {
+			logger.LegacyPrintf("service.iq_showcase", "[IQShowcase] item=%d alert mail given up after %d attempts", a.ItemID, a.Attempts-1)
+			if err := s.repo.FinishAlert(ctx, a, false, ""); err != nil {
+				return err
 			}
-			if err != nil {
-				logger.LegacyPrintf("service.iq_showcase", "[IQShowcase] item=%d alert mail given up after %d attempts: %v", a.ItemID, a.Attempts, err)
-			}
+			continue
 		}
-		if err := s.repo.FinishAlert(ctx, a.ItemID, a.QueuedAt); err != nil {
+		if err := s.sendMail(ctx, mail.Subject, mail.HTML); err != nil {
+			logger.LegacyPrintf("service.iq_showcase", "[IQShowcase] item=%d alert mail attempt %d: %v", a.ItemID, a.Attempts, err)
+			continue
+		}
+		recovered := ""
+		if mail.Recovered != nil {
+			raw, _ := json.Marshal(mail.Recovered)
+			recovered = string(raw)
+		}
+		if err := s.finishDelivered(ctx, a, recovered); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// finishDelivered records a sent mail even when sending used up ctx.
+func (s *IQShowcaseService) finishDelivered(ctx context.Context, a *IQShowcasePendingAlert, recovered string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	return s.repo.FinishAlert(ctx, a, true, recovered)
 }
 
 // IQShowcaseSuggestion is the low-score threshold the recent rounds suggest.

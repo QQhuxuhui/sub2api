@@ -102,6 +102,26 @@ func TestIQShowcaseLogicRound_KeyMovedMidRound(t *testing.T) {
 	}
 }
 
+func TestIQShowcaseAnswer_NeverKeepsTheKey(t *testing.T) {
+	const key = "sk-secret-key-123456"
+	q := &IQProbeQuestion{ExpectedAnswer: "42", JudgeType: "exact", Weight: 1}
+	a := newIQShowcaseAnswer(q, &iqShowcaseExchange{Text: "答案：sk-secret-**key-123456**"}, nil, key)
+	require.NotEmpty(t, a.ExtractedAnswer)
+	require.NotContains(t, a.ExtractedAnswer, key)
+
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`data: {"model":"` + key + `","choices":[{"delta":{"content":"答案：42"}}]}` + "\n\n" + chatSSE("")))
+	}))
+	defer gw.Close()
+	repo := newIQShowcaseFakeRepo()
+	newIQShowcaseTestService(repo, gw, true).executeRound(iqShowcaseTestItem(), IQShowcaseCheckLogic, "tok", iqShowcaseTriggerManual)
+	require.NotEmpty(t, repo.answers)
+	for _, a := range repo.answers {
+		require.NotEmpty(t, a.ResponseModel)
+		require.NotContains(t, a.ResponseModel, key)
+	}
+}
+
 // PostgreSQL refuses NUL and invalid UTF-8 in text columns.
 func TestIQShowcaseLogicRound_StorableText(t *testing.T) {
 	for _, status := range []int{200, 500} {
@@ -220,6 +240,7 @@ func TestNextIQShowcaseAlert(t *testing.T) {
 		}
 		u := nextIQShowcaseAlert(it, run)
 		if u != nil {
+			it.AlertTold = it.AlertTold && it.LogicStateVer == u.StateVer
 			it.LogicStateVer, it.ConsecutiveLow, it.ConsecutiveInvalid, it.AlertState = u.StateVer, u.ConsecutiveLow, u.ConsecutiveInvalid, u.State
 			if u.ClearPending {
 				it.AlertPendingKind = ""
@@ -244,17 +265,17 @@ func TestNextIQShowcaseAlert(t *testing.T) {
 	require.True(t, u.ClearPending, "recovered before the mail went out: neither is sent")
 	step(IQProbeRunScored, 0.1, 1)
 	step(IQProbeRunScored, 0.1, 1)
-	it.AlertPendingKind = "" // sent
+	it.AlertPendingKind, it.AlertTold = "", true // sent
 	require.Equal(t, IQProbeAlertOK, step(IQProbeRunScored, 0.9, 1).Kind)
 
-	it.AlertPendingKind = ""
+	it.AlertPendingKind, it.AlertTold = "", false
 	step(IQProbeRunInvalid, 0, 1)
 	step(IQProbeRunInvalid, 0, 1)
 	require.Equal(t, 1, step(IQProbeRunInvalid, 0, 2).ConsecutiveInvalid, "edited questions start the count again")
 	step(IQProbeRunInvalid, 0, 2)
 	require.Equal(t, IQProbeAlertInvalid, step(IQProbeRunInvalid, 0, 2).Kind)
 
-	it.AlertLowEnabled, it.AlertPendingKind = false, ""
+	it.AlertLowEnabled, it.AlertPendingKind, it.AlertTold = false, "", true
 	require.Equal(t, IQProbeAlertOK, step(IQProbeRunScored, 0.1, 2).Kind, "without the low alert any score is a recovery")
 
 	for _, stop := range []func(*IQShowcaseItem){func(i *IQShowcaseItem) { i.Enabled = false }, func(i *IQShowcaseItem) { i.LogicEnabled = false }} {
@@ -291,13 +312,19 @@ func TestIQShowcaseSendPendingAlerts(t *testing.T) {
 	s.sendMail = func(context.Context, string, string) error { return errors.New("smtp down") }
 	require.NoError(t, s.SendPendingAlerts(context.Background()))
 	require.Equal(t, []int64{2}, repo.finished, "a failed mail stays queued until it expires")
+	require.Empty(t, repo.delivered)
 	s.sendMail = func(_ context.Context, subject, html string) error {
 		require.Equal(t, "s/h", subject+"/"+html)
 		return nil
 	}
-	repo.pending = repo.pending[:1]
+	repo.pending, repo.finished = repo.pending[1:], nil
+	require.NoError(t, s.SendPendingAlerts(context.Background()))
+	require.Empty(t, repo.delivered, "too old to send even when mail works again")
+	repo.pending = []*IQShowcasePendingAlert{{ItemID: 1, Body: `{"subject":"s","html":"h","recovered":{"subject":"r","html":"ok"}}`}}
 	require.NoError(t, s.SendPendingAlerts(context.Background()))
 	require.Equal(t, []int64{2, 1}, repo.finished)
+	require.Equal(t, []int64{1}, repo.delivered)
+	require.JSONEq(t, `{"subject":"r","html":"ok"}`, repo.recovered)
 	// The second mail is dropped while the first one is being sent.
 	repo.dropped, repo.finished = map[int64]bool{}, nil
 	repo.pending = []*IQShowcasePendingAlert{{ItemID: 1, Body: body}, {ItemID: 2, Body: body}}

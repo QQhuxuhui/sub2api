@@ -25,7 +25,7 @@ export default {
       IQ_SHOWCASE_TOO_MANY_IDS: 'Too many cards in one request',
       IQ_SHOWCASE_ITEM_NOT_FOUND: 'The monitor does not exist; refresh the page',
       IQ_SHOWCASE_ITEM_BUSY: 'Another check of this group is running, try again later',
-      IQ_SHOWCASE_ITEM_CHANGED: 'The monitor was just moved to another group; refresh and try again',
+      IQ_SHOWCASE_ITEM_CHANGED: 'The group or key of the monitor was just changed; refresh and try again',
       IQ_SHOWCASE_NO_SLOT: 'Too many checks are running, try again later',
       IQ_SHOWCASE_SUGGESTION_STALE: 'The monitor or its questions changed; refresh and try again',
       IQ_SHOWCASE_KEY_NOT_ALLOWED: 'A key cannot be created for you in this group; pick one under Advanced',

@@ -233,7 +233,7 @@ func writeIQShowcaseAlert(ctx context.Context, tx *sql.Tx, itemID int64, u *serv
 		return nil
 	}
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE iq_showcase_items SET logic_state_ver = $2, consecutive_low = $3, consecutive_invalid = $4, alert_state = $5
+		UPDATE iq_showcase_items SET alert_told = alert_told AND logic_state_ver = $2, logic_state_ver = $2, consecutive_low = $3, consecutive_invalid = $4, alert_state = $5
 		WHERE id = $1`, itemID, u.StateVer, u.ConsecutiveLow, u.ConsecutiveInvalid, u.State); err != nil {
 		return err
 	}
@@ -591,7 +591,8 @@ func (r *iqShowcaseRepository) ClaimPendingAlerts(ctx context.Context) ([]*servi
 				WHEN 0 THEN INTERVAL '1 minute' WHEN 1 THEN INTERVAL '5 minutes' WHEN 2 THEN INTERVAL '15 minutes'
 				ELSE INTERVAL '1 hour' END
 		WHERE alert_pending_kind <> '' AND alert_pending_next_at <= NOW() AND `+iqShowcaseAlertCurrent+`
-		RETURNING id, alert_pending_body, alert_pending_attempts, alert_pending_at, alert_pending_at < NOW() - INTERVAL '24 hours'`)
+		RETURNING id, alert_pending_kind, alert_pending_body, alert_pending_attempts, alert_pending_at,
+			alert_pending_at < NOW() - INTERVAL '24 hours', alert_rev, logic_state_ver`)
 	if err != nil {
 		return nil, err
 	}
@@ -599,7 +600,7 @@ func (r *iqShowcaseRepository) ClaimPendingAlerts(ctx context.Context) ([]*servi
 	out := []*service.IQShowcasePendingAlert{}
 	for rows.Next() {
 		a := &service.IQShowcasePendingAlert{}
-		if err := rows.Scan(&a.ItemID, &a.Body, &a.Attempts, &a.QueuedAt, &a.Expired); err != nil {
+		if err := rows.Scan(&a.ItemID, &a.Kind, &a.Body, &a.Attempts, &a.QueuedAt, &a.Expired, &a.AlertRev, &a.StateVer); err != nil {
 			return nil, err
 		}
 		out = append(out, a)
@@ -614,9 +615,28 @@ func (r *iqShowcaseRepository) AlertStillPending(ctx context.Context, itemID int
 	return ok, err
 }
 
-func (r *iqShowcaseRepository) FinishAlert(ctx context.Context, itemID int64, queuedAt time.Time) error {
-	_, err := r.db.ExecContext(ctx, `UPDATE iq_showcase_items SET `+iqShowcaseClearPending+` WHERE id = $1 AND alert_pending_at = $2`, itemID, queuedAt)
-	return err
+func (r *iqShowcaseRepository) FinishAlert(ctx context.Context, a *service.IQShowcasePendingAlert, delivered bool, recovered string) error {
+	return r.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `UPDATE iq_showcase_items SET `+iqShowcaseClearPending+`
+			WHERE id = $1 AND alert_pending_at = $2`, a.ItemID, a.QueuedAt); err != nil || !delivered {
+			return err
+		}
+		// A changed item starts over and owes nobody a recovery.
+		told := a.Kind != service.IQProbeAlertOK
+		res, err := tx.ExecContext(ctx, `UPDATE iq_showcase_items i SET alert_told = $4
+			WHERE i.id = $1 AND i.alert_rev = $2 AND i.logic_state_ver = $3 AND `+iqShowcaseAlertCurrent, a.ItemID, a.AlertRev, a.StateVer, told)
+		if err != nil || !told || recovered == "" {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil
+		}
+		_, err = tx.ExecContext(ctx, `
+			UPDATE iq_showcase_items SET alert_pending_kind = $2, alert_pending_body = $3, alert_pending_attempts = 0,
+				alert_pending_next_at = NOW(), alert_pending_at = clock_timestamp()
+			WHERE id = $1 AND alert_state = $2 AND alert_pending_kind = ''`, a.ItemID, service.IQProbeAlertOK, recovered)
+		return err
+	})
 }
 
 // ---- seed and maintenance ----
@@ -659,7 +679,7 @@ func (r *iqShowcaseRepository) Seed(ctx context.Context, set *service.IQProbeQue
 				ORDER BY r.started_at DESC, r.id DESC LIMIT 1) last
 			  WHERE last.total_count <> (SELECT COUNT(*) FROM iq_probe_questions q WHERE q.set_id = s.id AND q.enabled)
 			     OR EXISTS (SELECT 1 FROM iq_probe_questions q WHERE q.set_id = s.id AND q.updated_at > last.started_at))`, nil},
-			{`UPDATE iq_showcase_items i SET logic_rev = i.logic_rev + 1, consecutive_low = 0, consecutive_invalid = 0, alert_state = 'ok', ` + iqShowcaseClearPending + `
+			{`UPDATE iq_showcase_items i SET logic_rev = i.logic_rev + 1, consecutive_low = 0, consecutive_invalid = 0, alert_state = 'ok', alert_told = FALSE, ` + iqShowcaseClearPending + `
 			  FROM (SELECT DISTINCT ON (r.item_id) r.* FROM iq_showcase_runs r ORDER BY r.item_id, r.started_at DESC, r.id DESC) last
 			  WHERE last.item_id = i.id AND last.logic_rev = i.logic_rev
 			    AND (last.group_id, last.api_key_id, last.protocol, last.model, last.reasoning_effort, last.max_output_tokens)
