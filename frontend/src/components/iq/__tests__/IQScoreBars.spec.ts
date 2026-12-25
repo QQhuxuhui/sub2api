@@ -23,6 +23,19 @@ describe('IQScoreBars', () => {
     expect(bars.map((tone, i) => (tone === 'good' ? '' : `${i}:${tone}`)).filter(Boolean)).toEqual(['1:low', '13:idle'])
   })
 
+  it('names the start of the hour in the hint', () => {
+    vi.useFakeTimers({ now: new Date(2026, 0, 2, 12, 0) })
+    try {
+      const at = (minute: number) => new Date(2026, 0, 2, 11, minute).toISOString()
+      const wrapper = mount(IQScoreBars, { props: { trend: [{ at: at(40), score: 0.9 }, { at: at(50), score: 0.8 }], hourly: true } })
+      const hint = wrapper.get('[data-role="round"]').attributes('title')
+      expect(hint).toContain('11:00')
+      expect(hint).not.toContain('11:40')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('leaves hours without rounds blank', () => {
     const trend = day(() => 0.9).filter((p) => Date.now() - Date.parse(p.at) < 125 * MINUTE || Date.now() - Date.parse(p.at) > 600 * MINUTE)
     const wrapper = mount(IQScoreBars, { props: { trend, hourly: true } })

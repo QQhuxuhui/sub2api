@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { iqAccountHealth, iqGroupHealth, iqRequestsPerDay } from '../iqStatus'
+import { iqAccountHealth, iqGroupHealth, iqHourlyBars, iqRequestsPerDay } from '../iqStatus'
 
 const ok = {
   enabled: true, logic_enabled: true, svg_enabled: true, logic_status: 'scored', last_success: true, key_problem: '',
@@ -25,6 +25,24 @@ describe('iqGroupHealth', () => {
     ['good', { score: 0.55, alert_low_enabled: true, alert_threshold: 0.5 }],
   ])('%s for %o', (want, change) => {
     expect(iqGroupHealth({ ...ok, ...change })).toBe(want)
+  })
+})
+
+describe('iqHourlyBars', () => {
+  it('labels an hour by where it begins, not by its first round', () => {
+    const bars = iqHourlyBars(
+      [
+        { at: '2026-01-02T10:50:00.000Z', score: 0.4 },
+        { at: '2026-01-02T11:40:00.000Z', score: 0.9 },
+        { at: '2026-01-02T11:50:00.000Z', score: null },
+      ],
+      Date.parse('2026-01-02T12:00:00.000Z'),
+    )
+    expect(bars.slice(0, 22).every((b) => b === null)).toBe(true)
+    expect(bars.slice(22)).toEqual([
+      { at: '2026-01-02T10:50:00.000Z', from: '2026-01-02T10:00:00.000Z', score: 0.4, rounds: 1, invalid: 0 },
+      { at: '2026-01-02T11:40:00.000Z', from: '2026-01-02T11:00:00.000Z', score: 0.9, rounds: 2, invalid: 1 },
+    ])
   })
 })
 

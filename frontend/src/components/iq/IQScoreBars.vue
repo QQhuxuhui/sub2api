@@ -40,6 +40,6 @@ function tone(b: IQBar) {
 function label(b: IQBar) {
   const time = formatDateTimeToMinute(b.at)
   if (b.rounds === 1) return b.score === null ? t('iqShowcase.roundInvalid', { time }) : t('iqShowcase.roundScore', { time, score: iqPoints(b.score) })
-  return t('iqShowcase.hourScore', { time, rounds: b.rounds, invalid: b.invalid, score: b.score === null ? '—' : iqPoints(b.score) })
+  return t('iqShowcase.hourScore', { time: formatDateTimeToMinute(b.from ?? b.at), rounds: b.rounds, invalid: b.invalid, score: b.score === null ? '—' : iqPoints(b.score) })
 }
 </script>

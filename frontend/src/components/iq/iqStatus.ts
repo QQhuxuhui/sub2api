@@ -32,7 +32,10 @@ export function iqScoreTone(score: number | null, threshold = IQ_LOW_SCORE): 'go
 
 /** One bar: a round, or everything that ran in one hour. */
 export interface IQBar {
+  /** The (first) round. */
   at: string
+  /** Of an hour: where it begins. */
+  from?: string
   /** Of an hour: the lowest score, so a short dip still shows. */
   score: number | null
   rounds: number
@@ -45,7 +48,7 @@ export function iqHourlyBars(points: IQShowcaseTrendPoint[], now: number): (IQBa
   for (const p of points) {
     const ago = Math.max(0, Math.floor((now - Date.parse(p.at)) / 3_600_000))
     if (!(ago < 24)) continue
-    const bar = (bars[23 - ago] ??= { at: p.at, score: null, rounds: 0, invalid: 0 })
+    const bar = (bars[23 - ago] ??= { at: p.at, from: new Date(now - (ago + 1) * 3_600_000).toISOString(), score: null, rounds: 0, invalid: 0 })
     bar.rounds++
     if (p.score === null) bar.invalid++
     else bar.score = bar.score === null ? p.score : Math.min(bar.score, p.score)

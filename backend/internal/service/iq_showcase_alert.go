@@ -152,7 +152,7 @@ func (s *IQShowcaseService) sendAlert(ctx context.Context, a *IQShowcasePendingA
 	err := json.Unmarshal([]byte(a.Body), &mail)
 	if err == nil {
 		sendCtx, cancel := context.WithTimeout(ctx, iqShowcaseMailTimeout)
-		left, err = s.sendMail(sendCtx, a.To, mail.Subject, mail.HTML)
+		left, err = s.sendMail(sendCtx, a.To, a.Attempts-1, mail.Subject, mail.HTML)
 		cancel()
 	}
 	if err != nil {

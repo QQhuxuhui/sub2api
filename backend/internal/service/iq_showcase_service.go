@@ -58,7 +58,7 @@ type IQShowcaseService struct {
 	repo     IQShowcaseRepository
 	settings *SettingService
 	apiKeys  iqShowcaseKeyService
-	sendMail func(ctx context.Context, only []string, subject, body string) (left []string, err error)
+	sendMail func(ctx context.Context, only []string, first int, subject, body string) (left []string, err error)
 	seeded   atomic.Bool // no round starts before Seed has succeeded
 	models   iqShowcaseModelCache
 	baseURL  string
@@ -90,8 +90,8 @@ func NewIQShowcaseService(repo IQShowcaseRepository, settings *SettingService, a
 			// Loopback never goes through a proxy; the context carries the deadline.
 			Transport: &http.Transport{Proxy: nil, ForceAttemptHTTP2: false, MaxIdleConnsPerHost: iqShowcaseMaxConcurrent},
 		},
-		sendMail: func(ctx context.Context, only []string, subject, body string) ([]string, error) {
-			return sendIQAlertMail(ctx, ops, email, only, subject, body)
+		sendMail: func(ctx context.Context, only []string, first int, subject, body string) ([]string, error) {
+			return sendIQAlertMail(ctx, ops, email, only, first, subject, body)
 		},
 		now:          time.Now,
 		svgTimeout:   iqShowcaseExecTimeout,

@@ -308,15 +308,15 @@ func TestIQShowcaseSendPendingAlerts(t *testing.T) {
 	repo := newIQShowcaseFakeRepo()
 	s := newIQShowcaseTestService(repo, nil, true)
 	mail := func(id int64) *IQShowcasePendingAlert {
-		return &IQShowcasePendingAlert{ItemID: id, Body: `{"subject":"s","html":"h"}`, To: []string{"b"}}
+		return &IQShowcasePendingAlert{ItemID: id, Attempts: 3, Body: `{"subject":"s","html":"h"}`, To: []string{"b"}}
 	}
 	repo.pending = []*IQShowcasePendingAlert{mail(1), {ItemID: 2, Expired: true}, mail(3), mail(4)}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sent := 0
-	s.sendMail = func(sendCtx context.Context, only []string, subject, html string) ([]string, error) {
+	s.sendMail = func(sendCtx context.Context, only []string, first int, subject, html string) ([]string, error) {
 		sent++
-		require.Equal(t, []any{[]string{"b"}, "s", "h"}, []any{only, subject, html})
+		require.Equal(t, []any{[]string{"b"}, 2, "s", "h"}, []any{only, first, subject, html})
 		if sent == 1 {
 			return nil, errors.New("smtp down")
 		}
@@ -327,7 +327,7 @@ func TestIQShowcaseSendPendingAlerts(t *testing.T) {
 	require.NoError(t, s.SendPendingAlerts(ctx))
 	require.Equal(t, []string{"1 false [] <nil>", "3 true [c] <nil>"}, repo.settled)
 	require.Len(t, repo.pending, 1, "out of time: the rest is not touched")
-	_, err := sendIQAlertMail(context.Background(), nil, nil, nil, "", "")
+	_, err := sendIQAlertMail(context.Background(), nil, nil, nil, 0, "", "")
 	require.Error(t, err, "no mail service counts as not sent")
 }
 
@@ -340,19 +340,41 @@ func TestSendIQMailTo(t *testing.T) {
 		}
 		return nil
 	}
-	left, err := sendIQMailTo([]string{"a", " bad1 ", "", "b"}, nil, send)
+	left, err := sendIQMailTo([]string{"a", " bad1 ", "", "b"}, nil, 0, send)
 	require.NoError(t, err)
 	require.Equal(t, []string{"bad1"}, left)
 	tried = nil
-	left, err = sendIQMailTo([]string{"a", "bad1", "b"}, left, send)
+	left, err = sendIQMailTo([]string{"a", "bad1", "b"}, left, 0, send)
 	require.Error(t, err)
 	require.Empty(t, left)
 	require.Equal(t, []string{"bad1"}, tried, "nobody gets it twice")
-	left, err = sendIQMailTo([]string{"a"}, []string{"bad1"}, send)
+	left, err = sendIQMailTo([]string{"a"}, []string{"bad1"}, 0, send)
 	require.NoError(t, err, "whoever was missing is no longer a recipient")
 	require.Empty(t, left)
-	_, err = sendIQMailTo([]string{" "}, nil, send)
+	_, err = sendIQMailTo([]string{" "}, nil, 0, send)
 	require.Error(t, err)
+}
+
+// Three recipients use up the time of an attempt; the fourth still gets its
+// turn on a later one.
+func TestSendIQMailTo_SlowRecipientsDoNotBlockTheRest(t *testing.T) {
+	recipients, got := []string{"slow1", "slow2", "slow3", "ok"}, 0
+	for attempt := 1; attempt <= len(recipients) && got == 0; attempt++ {
+		slow := 0
+		_, err := sendIQMailTo(recipients, nil, attempt-1, func(to string) error {
+			if slow == 3 {
+				return context.DeadlineExceeded
+			}
+			if to != "ok" {
+				slow++
+				return errors.New("timeout")
+			}
+			got = attempt
+			return nil
+		})
+		require.Equal(t, got == 0, err != nil)
+	}
+	require.Equal(t, 2, got)
 }
 
 func TestBuiltinIQProbeSet(t *testing.T) {

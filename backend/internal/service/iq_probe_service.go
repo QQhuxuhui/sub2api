@@ -808,15 +808,17 @@ func (s *IQProbeService) sendAlert(ctx context.Context, m *IQProbeMonitor, run *
 	if run.Message != "" {
 		body += "<p>" + run.Message + "</p>"
 	}
-	if _, err := sendIQAlertMail(ctx, s.opsService, s.emailService, nil, subject, body); err != nil {
+	if _, err := sendIQAlertMail(ctx, s.opsService, s.emailService, nil, 0, subject, body); err != nil {
 		logger.LegacyPrintf("service.iq_probe", "[IQProbe] monitor=%d alert=%s not sent: %v", m.ID, kind, err)
 	}
 }
 
 // sendIQAlertMail mails the ops alert recipients, or just those of them named
 // in only. It fails when nobody got the mail; otherwise left names the
-// recipients it could not be sent to.
-func sendIQAlertMail(ctx context.Context, ops *OpsService, email *EmailService, only []string, subject, body string) (left []string, err error) {
+// recipients it could not be sent to. ctx covers all of them together, so a
+// retry passes another first to begin with somebody else: slow recipients at
+// the front must not keep the others from ever being tried.
+func sendIQAlertMail(ctx context.Context, ops *OpsService, email *EmailService, only []string, first int, subject, body string) (left []string, err error) {
 	if ops == nil || email == nil {
 		return nil, errors.New("ops alert e-mail is not available")
 	}
@@ -827,13 +829,14 @@ func sendIQAlertMail(ctx context.Context, ops *OpsService, email *EmailService, 
 	if cfg == nil || !cfg.Alert.Enabled {
 		return nil, errors.New("ops alert e-mail disabled")
 	}
-	return sendIQMailTo(cfg.Alert.Recipients, only, func(to string) error {
+	return sendIQMailTo(cfg.Alert.Recipients, only, first, func(to string) error {
 		return email.SendEmail(ctx, to, subject, body)
 	})
 }
 
-func sendIQMailTo(recipients, only []string, send func(to string) error) (left []string, err error) {
+func sendIQMailTo(recipients, only []string, first int, send func(to string) error) (left []string, err error) {
 	sent, configured := 0, 0
+	var targets []string
 	for _, to := range recipients {
 		to = strings.TrimSpace(to)
 		if to == "" {
@@ -843,6 +846,10 @@ func sendIQMailTo(recipients, only []string, send func(to string) error) (left [
 		if only != nil && !slices.Contains(only, to) {
 			continue
 		}
+		targets = append(targets, to)
+	}
+	for i := range targets {
+		to := targets[(first+i)%len(targets)]
 		if sendErr := send(to); sendErr != nil {
 			logger.LegacyPrintf("service.iq_probe", "[IQProbe] alert mail to %s failed: %v", to, sendErr)
 			left, err = append(left, to), sendErr
