@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -97,6 +98,31 @@ func TestIQShowcaseLogicRound_KeyMovedMidRound(t *testing.T) {
 		require.Contains(t, got.Message, "Key", movedAt)
 		if movedAt == "q1" {
 			require.Equal(t, 1, asked, "nothing more is sent to the other group")
+		}
+	}
+}
+
+// PostgreSQL refuses NUL and invalid UTF-8 in text columns.
+func TestIQShowcaseLogicRound_StorableText(t *testing.T) {
+	for _, status := range []int{200, 500} {
+		gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(status)
+			if status != 200 {
+				_, _ = w.Write([]byte("bad\x00 \xff body"))
+				return
+			}
+			_, _ = w.Write([]byte(`data: {"model":"m\u0000","choices":[{"delta":{"content":"答案：4\u00002"}}]}` + "\n\n" + chatSSE("")))
+		}))
+		repo := newIQShowcaseFakeRepo()
+		newIQShowcaseTestService(repo, gw, true).executeRound(iqShowcaseTestItem(), IQShowcaseCheckLogic, "tok", iqShowcaseTriggerManual)
+		gw.Close()
+		require.Len(t, repo.answers, 2)
+		for _, a := range repo.answers {
+			require.NotEmpty(t, a.ResponseText+a.ErrorMessage)
+			for _, text := range []string{a.ResponseText, a.ExtractedAnswer, a.ResponseModel, a.ErrorMessage, repo.runs[0].Message} {
+				require.NotContains(t, text, "\x00")
+				require.True(t, utf8.ValidString(text))
+			}
 		}
 	}
 }
@@ -230,6 +256,15 @@ func TestNextIQShowcaseAlert(t *testing.T) {
 
 	it.AlertLowEnabled, it.AlertPendingKind = false, ""
 	require.Equal(t, IQProbeAlertOK, step(IQProbeRunScored, 0.1, 2).Kind, "without the low alert any score is a recovery")
+
+	for _, stop := range []func(*IQShowcaseItem){func(i *IQShowcaseItem) { i.Enabled = false }, func(i *IQShowcaseItem) { i.LogicEnabled = false }} {
+		stopped := iqShowcaseTestItem()
+		stopped.AlertInvalidEnabled, stopped.AlertInvalidRounds = true, 1
+		run := &IQShowcaseRun{Status: IQProbeRunInvalid}
+		require.Equal(t, IQProbeAlertInvalid, nextIQShowcaseAlert(stopped, run).Kind)
+		stop(stopped)
+		require.Nil(t, nextIQShowcaseAlert(stopped, run), "a manual round of a stopped item is history only")
+	}
 }
 
 func TestSuggestIQShowcaseThreshold(t *testing.T) {
@@ -263,6 +298,18 @@ func TestIQShowcaseSendPendingAlerts(t *testing.T) {
 	repo.pending = repo.pending[:1]
 	require.NoError(t, s.SendPendingAlerts(context.Background()))
 	require.Equal(t, []int64{2, 1}, repo.finished)
+	// The second mail is dropped while the first one is being sent.
+	repo.dropped, repo.finished = map[int64]bool{}, nil
+	repo.pending = []*IQShowcasePendingAlert{{ItemID: 1, Body: body}, {ItemID: 2, Body: body}}
+	sent := 0
+	s.sendMail = func(context.Context, string, string) error {
+		sent++
+		repo.dropped[2] = true
+		return nil
+	}
+	require.NoError(t, s.SendPendingAlerts(context.Background()))
+	require.Equal(t, 1, sent)
+	require.Equal(t, []int64{1}, repo.finished)
 	require.Error(t, sendIQAlertMail(context.Background(), nil, nil, "", ""), "no mail service counts as not sent")
 }
 

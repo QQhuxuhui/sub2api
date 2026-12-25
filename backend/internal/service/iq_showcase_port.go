@@ -472,7 +472,9 @@ type IQShowcaseRepository interface {
 	ResolveRoutes(ctx context.Context) error
 	// ClaimPendingAlerts takes the alert mails that are due and pushes their
 	// next attempt back; FinishAlert drops one that was sent or given up.
+	// AlertStillPending tells whether a claimed mail is still worth sending.
 	ClaimPendingAlerts(ctx context.Context) ([]*IQShowcasePendingAlert, error)
+	AlertStillPending(ctx context.Context, itemID int64, queuedAt time.Time) (bool, error)
 	FinishAlert(ctx context.Context, itemID int64, queuedAt time.Time) error
 
 	// Seed makes sure the built-in set and a site-wide prompt exist, and

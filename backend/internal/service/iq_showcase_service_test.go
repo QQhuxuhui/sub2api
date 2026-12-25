@@ -37,6 +37,7 @@ type iqShowcaseFakeRepo struct {
 	runs                 []*IQShowcaseRun
 	answers              []*IQShowcaseAnswer
 	pending              []*IQShowcasePendingAlert
+	dropped              map[int64]bool
 	finished             []int64
 	monitored            int64 // existing monitor key
 	done                 chan struct{}
@@ -156,6 +157,9 @@ func (r *iqShowcaseFakeRepo) CompleteLogicRound(_ context.Context, _ IQShowcaseL
 }
 func (r *iqShowcaseFakeRepo) ClaimPendingAlerts(context.Context) ([]*IQShowcasePendingAlert, error) {
 	return r.pending, nil
+}
+func (r *iqShowcaseFakeRepo) AlertStillPending(_ context.Context, id int64, _ time.Time) (bool, error) {
+	return !r.dropped[id], nil
 }
 func (r *iqShowcaseFakeRepo) FinishAlert(_ context.Context, id int64, _ time.Time) error {
 	r.finished = append(r.finished, id)
@@ -393,9 +397,14 @@ func TestIQShowcaseNormalizeItem(t *testing.T) {
 		"IQ_SHOWCASE_PROMPT_INVALID":     func(i *IQShowcaseItem) { i.Prompt = strings.Repeat("a", iqShowcaseMaxPromptBytes+1) },
 		"IQ_SHOWCASE_REASONING_INVALID":  func(i *IQShowcaseItem) { i.ReasoningEffort = "max" },
 		"IQ_SHOWCASE_MAX_TOKENS_INVALID": func(i *IQShowcaseItem) { i.MaxOutputTokens = -1 },
-		"IQ_SHOWCASE_INTERVAL_INVALID":   func(i *IQShowcaseItem) { i.LogicIntervalMinutes = 1441 },
+		"IQ_SHOWCASE_INTERVAL_INVALID":   func(i *IQShowcaseItem) { i.IntervalMinutes = 1441 },
 		"IQ_SHOWCASE_MAX_CARDS_INVALID":  func(i *IQShowcaseItem) { i.MaxCards = 101 },
 		"IQ_SHOWCASE_ALERT_INVALID":      func(i *IQShowcaseItem) { i.AlertThreshold = 0 },
+	}
+	for minutes, ok := range map[int]bool{1: false, 9: false, 10: true, 10080: true, 10081: false} {
+		it := iqShowcaseTestItem()
+		it.LogicIntervalMinutes = minutes
+		require.Equal(t, ok, normalizeIQShowcaseItem(it, false) == nil, "logic interval %d", minutes)
 	}
 	for reason, mutate := range bad {
 		it := iqShowcaseTestItem()

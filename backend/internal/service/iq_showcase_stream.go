@@ -413,7 +413,7 @@ func (st *iqShowcaseStreamState) read(body io.Reader) error {
 }
 
 func truncateIQShowcaseError(s string) string {
-	s = strings.TrimSpace(s)
+	s = strings.TrimSpace(intentHitDBText(s))
 	if len(s) <= iqShowcaseMaxErrorBytes {
 		return s
 	}

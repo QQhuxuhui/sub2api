@@ -572,9 +572,9 @@ func (r *iqShowcaseRepository) ResolveRoutes(ctx context.Context) error {
 
 // ---- alerts ----
 
-// iqShowcaseAlertCurrent holds while an item still measures what its alert
-// state was counted on; the version is service.IQShowcaseMeasureVer.
-const iqShowcaseAlertCurrent = `EXISTS (SELECT 1 FROM iq_probe_question_sets s
+// iqShowcaseAlertCurrent holds while an item is watched and still measures
+// what its alert state was counted on; the version is service.IQShowcaseMeasureVer.
+const iqShowcaseAlertCurrent = `i.enabled AND i.logic_enabled AND EXISTS (SELECT 1 FROM iq_probe_question_sets s
 	WHERE CASE WHEN i.logic_set_id IS NULL THEN s.builtin ELSE s.id = i.logic_set_id END
 	  AND i.logic_state_ver = CONCAT(i.logic_rev, ':', s.id, ':', s.revision))`
 
@@ -582,7 +582,7 @@ const iqShowcaseAlertCurrent = `EXISTS (SELECT 1 FROM iq_probe_question_sets s
 // since: an edited set raises its revision without touching the items.
 func (r *iqShowcaseRepository) ClaimPendingAlerts(ctx context.Context) ([]*service.IQShowcasePendingAlert, error) {
 	if _, err := r.db.ExecContext(ctx, `UPDATE iq_showcase_items i SET `+iqShowcaseClearPending+`
-		WHERE i.alert_pending_kind <> '' AND NOT `+iqShowcaseAlertCurrent); err != nil {
+		WHERE i.alert_pending_kind <> '' AND NOT (`+iqShowcaseAlertCurrent+`)`); err != nil {
 		return nil, err
 	}
 	rows, err := r.db.QueryContext(ctx, `
@@ -605,6 +605,13 @@ func (r *iqShowcaseRepository) ClaimPendingAlerts(ctx context.Context) ([]*servi
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+func (r *iqShowcaseRepository) AlertStillPending(ctx context.Context, itemID int64, queuedAt time.Time) (bool, error) {
+	var ok bool
+	err := r.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM iq_showcase_items i
+		WHERE i.id = $1 AND i.alert_pending_kind <> '' AND i.alert_pending_at = $2 AND `+iqShowcaseAlertCurrent+`)`, itemID, queuedAt).Scan(&ok)
+	return ok, err
 }
 
 func (r *iqShowcaseRepository) FinishAlert(ctx context.Context, itemID int64, queuedAt time.Time) error {

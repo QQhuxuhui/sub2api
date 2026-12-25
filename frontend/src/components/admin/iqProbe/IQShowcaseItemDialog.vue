@@ -93,7 +93,7 @@
                 </div>
                 <div>
                   <label class="input-label" for="iq-showcase-f-logic-interval">{{ t('iqShowcase.admin.fields.interval') }}</label>
-                  <input id="iq-showcase-f-logic-interval" v-model.number="form.logic_interval_minutes" data-test="iq-showcase-logic-interval" type="number" min="1" max="1440" class="input" />
+                  <input id="iq-showcase-f-logic-interval" v-model.number="form.logic_interval_minutes" data-test="iq-showcase-logic-interval" type="number" min="10" max="10080" class="input" />
                 </div>
               </div>
               <div class="grid gap-4 md:grid-cols-2">

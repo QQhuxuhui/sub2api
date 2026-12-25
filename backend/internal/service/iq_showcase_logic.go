@@ -63,11 +63,12 @@ func (s *IQShowcaseService) ask(ctx context.Context, apiKey string, item *IQShow
 	}
 	st := &iqShowcaseStreamState{protocol: item.Protocol, apiKey: apiKey}
 	err = st.read(resp.Body)
-	ex.Model, ex.InputTokens, ex.OutputTokens, ex.ReasoningTokens = st.model, st.inputTokens, st.outputTokens, st.reasoningTokens
+	// PostgreSQL refuses NUL and invalid UTF-8, which would lose the whole round.
+	ex.Model, ex.InputTokens, ex.OutputTokens, ex.ReasoningTokens = intentHitDBText(st.model), st.inputTokens, st.outputTokens, st.reasoningTokens
 	if !st.firstText.IsZero() {
 		ex.FirstTokenMs = st.firstText.Sub(started).Milliseconds()
 	}
-	ex.Text = redactIQShowcaseKey(st.text.String(), apiKey)
+	ex.Text = intentHitDBText(redactIQShowcaseKey(st.text.String(), apiKey))
 	if err != nil && httpCtx.Err() != nil {
 		return ex, fmt.Errorf("timeout or cancelled: %w", err)
 	}

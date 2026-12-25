@@ -39,7 +39,7 @@ export default {
       IQ_SHOWCASE_MODEL_INVALID: '请填写模型（最多 200 字符）',
       IQ_SHOWCASE_TITLE_INVALID: '标题最多 100 个字符',
       IQ_SHOWCASE_PROMPT_INVALID: '提示词不能为空，且不超过 32 KB',
-      IQ_SHOWCASE_INTERVAL_INVALID: '间隔需在 1–1440 分钟',
+      IQ_SHOWCASE_INTERVAL_INVALID: '绘图间隔需在 1–1440 分钟，逻辑题间隔需在 10–10080 分钟',
       IQ_SHOWCASE_MAX_CARDS_INVALID: '展示张数需在 1–100',
       IQ_SHOWCASE_MAX_TOKENS_INVALID: '输出上限需在 0–200000',
       IQ_SHOWCASE_PROTOCOL_INVALID: '未知的协议',

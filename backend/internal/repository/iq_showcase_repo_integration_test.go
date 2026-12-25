@@ -246,6 +246,31 @@ func TestIQShowcaseLeases(t *testing.T) {
 	require.Nil(t, it, "not due any more")
 }
 
+// An item moved while it runs keeps the lease of the old group and can take
+// one in the new group; it is still one item.
+func TestIQShowcaseMovedWhileRunning(t *testing.T) {
+	f := newIQShowcaseFixture(t)
+	it := f.item(nil)
+	got, _ := f.claim(it.ID, service.IQShowcaseCheckLogic, "old")
+	require.NotNil(t, got)
+	f.edit(it.ID, func(i *service.IQShowcaseItem) { i.GroupID = f.other })
+	got, _ = f.claim(it.ID, service.IQShowcaseCheckSVG, "new")
+	require.NotNil(t, got)
+	list, err := f.repo.ListItems(f.ctx)
+	require.NoError(t, err)
+	n := 0
+	for _, i := range list {
+		if i.ID == it.ID {
+			n++
+			require.Equal(t, service.IQShowcaseCheckSVG, i.RunningCheck, "the current group wins")
+		}
+	}
+	require.Equal(t, 1, n)
+	got, err = f.repo.GetItem(f.ctx, it.ID)
+	require.NoError(t, err)
+	require.Equal(t, service.IQShowcaseCheckSVG, got.RunningCheck)
+}
+
 func TestIQShowcaseCardsAndPrompts(t *testing.T) {
 	f := newIQShowcaseFixture(t)
 	it := f.item(nil)
@@ -505,6 +530,16 @@ func TestIQShowcaseAlertQueue(t *testing.T) {
 	}
 	a := mine()
 	require.NotNil(t, a)
+	pending := func(at time.Time) bool {
+		ok, err := f.repo.AlertStillPending(f.ctx, it.ID, at)
+		require.NoError(t, err)
+		return ok
+	}
+	require.True(t, pending(a.QueuedAt))
+	require.False(t, pending(a.QueuedAt.Add(time.Second)), "another mail took its place")
+	iqShowcaseExec(t, "UPDATE iq_showcase_items SET logic_enabled = FALSE WHERE id = $1", it.ID)
+	require.False(t, pending(a.QueuedAt), "stopped while an earlier mail was being sent")
+	iqShowcaseExec(t, "UPDATE iq_showcase_items SET logic_enabled = TRUE WHERE id = $1", it.ID)
 	require.Equal(t, []any{"body", 1, false}, []any{a.Body, a.Attempts, a.Expired})
 	require.Nil(t, mine(), "the next attempt waits")
 	iqShowcaseExec(t, "UPDATE iq_showcase_items SET alert_pending_next_at = NOW(), alert_pending_at = NOW() - INTERVAL '25 hours' WHERE id = $1", it.ID)

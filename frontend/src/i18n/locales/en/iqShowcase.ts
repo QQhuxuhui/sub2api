@@ -39,7 +39,7 @@ export default {
       IQ_SHOWCASE_MODEL_INVALID: 'Enter a model (at most 200 characters)',
       IQ_SHOWCASE_TITLE_INVALID: 'The title is at most 100 characters',
       IQ_SHOWCASE_PROMPT_INVALID: 'The prompt is required and at most 32 KB',
-      IQ_SHOWCASE_INTERVAL_INVALID: 'Intervals must be 1 to 1440 minutes',
+      IQ_SHOWCASE_INTERVAL_INVALID: 'The drawing interval must be 1 to 1440 minutes, the logic interval 10 to 10080',
       IQ_SHOWCASE_MAX_CARDS_INVALID: 'Cards shown must be 1 to 100',
       IQ_SHOWCASE_MAX_TOKENS_INVALID: 'The output limit must be 0 to 200000',
       IQ_SHOWCASE_PROTOCOL_INVALID: 'Unknown protocol',

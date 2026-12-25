@@ -34,8 +34,12 @@ func IQShowcaseMeasureVer(run *IQShowcaseRun) string {
 
 // nextIQShowcaseAlert advances an item's alert state by one finished round
 // and queues at most one mail. Low score and invalid rounds are separate
-// alerts with their own switch. Skipped rounds change nothing.
+// alerts with their own switch. Skipped rounds change nothing, and neither
+// does a manual round of a stopped item.
 func nextIQShowcaseAlert(it *IQShowcaseItem, run *IQShowcaseRun) *IQShowcaseAlertUpdate {
+	if !it.Enabled || !it.LogicEnabled {
+		return nil
+	}
 	if run.Status != IQProbeRunInvalid && (run.Status != IQProbeRunScored || run.Score == nil) {
 		return nil
 	}
@@ -117,6 +121,14 @@ func (s *IQShowcaseService) SendPendingAlerts(ctx context.Context) error {
 		return err
 	}
 	for _, a := range alerts {
+		// The mails before this one may have taken a while.
+		current, err := s.repo.AlertStillPending(ctx, a.ItemID, a.QueuedAt)
+		if err != nil {
+			return err
+		}
+		if !current {
+			continue
+		}
 		var mail iqShowcaseMail
 		if err := json.Unmarshal([]byte(a.Body), &mail); err == nil {
 			err = s.sendMail(ctx, mail.Subject, mail.HTML)

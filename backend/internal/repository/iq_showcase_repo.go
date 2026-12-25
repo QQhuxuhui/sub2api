@@ -86,7 +86,12 @@ const iqShowcaseItemSelect = `
 	LEFT JOIN groups g ON g.id = i.group_id
 	LEFT JOIN api_keys k ON k.id = i.api_key_id AND k.deleted_at IS NULL
 	LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
-	LEFT JOIN iq_showcase_group_leases l ON l.item_id = i.id AND l.lease_until > NOW()
+	LEFT JOIN LATERAL (
+	    -- An item that was moved while running may hold a lease in both groups.
+	    SELECT gl.check_kind FROM iq_showcase_group_leases gl
+	    WHERE gl.item_id = i.id AND gl.lease_until > NOW()
+	    ORDER BY gl.group_id = i.group_id DESC, gl.group_id LIMIT 1
+	) l ON TRUE
 	LEFT JOIN LATERAL (
 	    SELECT r.created_at, r.success, r.error FROM iq_showcase_results r
 	    WHERE r.item_id = i.id AND r.group_id = i.group_id AND r.config_rev = i.config_rev

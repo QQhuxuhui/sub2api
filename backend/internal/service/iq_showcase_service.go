@@ -30,6 +30,8 @@ const (
 	iqShowcaseDueBatch           = 20
 	iqShowcaseDefaultInterval    = 10
 	iqShowcaseMaxInterval        = 1440
+	iqShowcaseMinLogicInterval   = 10 // a round asks every question of the set
+	iqShowcaseMaxLogicInterval   = 7 * 1440
 	iqShowcaseDefaultMaxCards    = 12
 	iqShowcaseMaxMaxCards        = 100
 	iqShowcaseMaxPromptBytes     = 32 << 10

@@ -161,9 +161,12 @@ func normalizeIQShowcaseItem(item *IQShowcaseItem, globalPrompt bool) error {
 		if *minutes == 0 {
 			*minutes = iqShowcaseDefaultInterval
 		}
-		if *minutes < 1 || *minutes > iqShowcaseMaxInterval {
-			return iqShowcaseBadRequest("IQ_SHOWCASE_INTERVAL_INVALID", "intervals must be 1..%d minutes", iqShowcaseMaxInterval)
-		}
+	}
+	if item.IntervalMinutes < 1 || item.IntervalMinutes > iqShowcaseMaxInterval {
+		return iqShowcaseBadRequest("IQ_SHOWCASE_INTERVAL_INVALID", "the drawing interval must be 1..%d minutes", iqShowcaseMaxInterval)
+	}
+	if item.LogicIntervalMinutes < iqShowcaseMinLogicInterval || item.LogicIntervalMinutes > iqShowcaseMaxLogicInterval {
+		return iqShowcaseBadRequest("IQ_SHOWCASE_INTERVAL_INVALID", "the logic interval must be %d..%d minutes", iqShowcaseMinLogicInterval, iqShowcaseMaxLogicInterval)
 	}
 	if item.MaxCards == 0 {
 		item.MaxCards = iqShowcaseDefaultMaxCards
