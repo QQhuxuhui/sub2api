@@ -219,3 +219,6 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect
 )
+
+// Limits JSON nesting in Valid/ValidBytes; see third_party/gjson/README.md.
+replace github.com/tidwall/gjson => ./third_party/gjson
