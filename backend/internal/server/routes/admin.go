@@ -183,10 +183,21 @@ func registerIQShowcaseRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		g.POST("/items", h.Admin.IQShowcase.CreateItem)
 		g.PUT("/items/:id", h.Admin.IQShowcase.UpdateItem)
 		g.PUT("/items/:id/enabled", h.Admin.IQShowcase.SetEnabled)
+		g.PUT("/items/:id/public", h.Admin.IQShowcase.SetPublic)
+		g.POST("/items/:id/rebind-key", h.Admin.IQShowcase.RebindKey)
+		g.POST("/items/:id/adopt-threshold", h.Admin.IQShowcase.AdoptThreshold)
 		g.DELETE("/items/:id", h.Admin.IQShowcase.DeleteItem)
 		g.POST("/items/:id/run", h.Admin.IQShowcase.RunItem)
 		g.GET("/items/:id/results", h.Admin.IQShowcase.ListResults)
 		g.GET("/key-options", h.Admin.IQShowcase.ListKeyOptions)
+		g.GET("/overview", h.Admin.IQShowcase.Overview)
+		g.GET("/cards", h.Admin.IQShowcase.Cards)
+		g.GET("/runs", h.Admin.IQShowcase.ListRuns)
+		g.GET("/runs/:id/answers", h.Admin.IQShowcase.ListAnswers)
+		g.GET("/models", h.Admin.IQShowcase.ListModels)
+		g.GET("/prompts", h.Admin.IQShowcase.ListPrompts)
+		g.POST("/prompts", h.Admin.IQShowcase.SavePrompt)
+		g.POST("/prompts/reset", h.Admin.IQShowcase.ResetPrompt)
 	}
 }
 

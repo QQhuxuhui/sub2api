@@ -39,10 +39,10 @@ export default {
             '开启后，用户端渠道监控 V2 不再显示「用户排行」页，用户 API 也不返回排行数据。管理员仍可查看。',
         },
         iqShowcase: {
-          title: '智力展示',
-          description: '向已登录用户展示各分组模型画的图，默认关闭',
-          configureLink: '前往 智力探测 > 分组智力展示 配置探测项',
-          enabled: '启用智力展示页',
+          title: '分组智力',
+          description: '向已登录用户展示各分组的逻辑题得分和绘图，默认关闭',
+          configureLink: '前往 智力监测 配置',
+          enabled: '启用分组智力页',
           enabledHint: '关闭后用户端入口隐藏',
         },
         availableChannels: {

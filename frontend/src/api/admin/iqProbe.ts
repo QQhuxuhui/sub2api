@@ -10,6 +10,9 @@ export interface IQProbeQuestionSet {
   id: number
   name: string
   description: string
+  /** Ships with the server; can be edited but not deleted. */
+  builtin: boolean
+  revision: number
   question_count: number
   enabled_count: number
   monitor_count: number

@@ -22,15 +22,16 @@ func NewIQProbeRepository(db *sql.DB) service.IQProbeRepository {
 // ---- question sets ----
 
 const iqProbeSetSelect = `
-	SELECT s.id, s.name, s.description, s.created_at, s.updated_at,
+	SELECT s.id, s.name, s.description, s.revision, s.builtin, s.created_at, s.updated_at,
 	       (SELECT COUNT(*) FROM iq_probe_questions q WHERE q.set_id = s.id),
 	       (SELECT COUNT(*) FROM iq_probe_questions q WHERE q.set_id = s.id AND q.enabled),
 	       (SELECT COUNT(*) FROM iq_probe_monitors m WHERE m.set_id = s.id)
+	         + (SELECT COUNT(*) FROM iq_showcase_items i WHERE i.logic_set_id = s.id OR (s.builtin AND i.logic_set_id IS NULL))
 	FROM iq_probe_question_sets s`
 
 func scanIQProbeSet(row rowScanner) (*service.IQProbeQuestionSet, error) {
 	s := &service.IQProbeQuestionSet{}
-	err := row.Scan(&s.ID, &s.Name, &s.Description, &s.CreatedAt, &s.UpdatedAt, &s.QuestionCount, &s.EnabledCount, &s.MonitorCount)
+	err := row.Scan(&s.ID, &s.Name, &s.Description, &s.Revision, &s.Builtin, &s.CreatedAt, &s.UpdatedAt, &s.QuestionCount, &s.EnabledCount, &s.MonitorCount)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, service.ErrIQProbeSetNotFound
 	}
@@ -128,8 +129,8 @@ func (r *iqProbeRepository) GetQuestion(ctx context.Context, id int64) (*service
 	return scanIQProbeQuestion(r.db.QueryRowContext(ctx, `SELECT `+iqProbeQuestionColumns+` FROM iq_probe_questions WHERE id = $1`, id))
 }
 
-func (r *iqProbeRepository) CreateQuestion(ctx context.Context, q *service.IQProbeQuestion) (*service.IQProbeQuestion, error) {
-	return scanIQProbeQuestion(r.db.QueryRowContext(ctx, `
+func insertIQProbeQuestion(ctx context.Context, tx *sql.Tx, q *service.IQProbeQuestion) (*service.IQProbeQuestion, error) {
+	return scanIQProbeQuestion(tx.QueryRowContext(ctx, `
 		INSERT INTO iq_probe_questions (set_id, title, prompt, system_prompt, expected_answer, judge_type,
 			numeric_tolerance, weight, enabled, note, sort_order)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
@@ -138,20 +139,82 @@ func (r *iqProbeRepository) CreateQuestion(ctx context.Context, q *service.IQPro
 		q.NumericTolerance, q.Weight, q.Enabled, q.Note, q.SortOrder))
 }
 
+// editQuestions runs one change of a set's questions. The set row is locked
+// first, so a round being completed sees either all of the change and its new
+// revision or none of it. change reports whether answers or scoring differ.
+func (r *iqProbeRepository) editQuestions(ctx context.Context, setID int64, change func(tx *sql.Tx) (bool, error)) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var id int64
+	err = tx.QueryRowContext(ctx, `SELECT id FROM iq_probe_question_sets WHERE id = $1 FOR UPDATE`, setID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return service.ErrIQProbeSetNotFound
+	}
+	if err != nil {
+		return err
+	}
+	measured, err := change(tx)
+	if err != nil {
+		return err
+	}
+	if measured {
+		if _, err := tx.ExecContext(ctx, `UPDATE iq_probe_question_sets SET revision = revision + 1, updated_at = NOW() WHERE id = $1`, setID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (r *iqProbeRepository) CreateQuestion(ctx context.Context, q *service.IQProbeQuestion) (*service.IQProbeQuestion, error) {
+	var out *service.IQProbeQuestion
+	err := r.editQuestions(ctx, q.SetID, func(tx *sql.Tx) (bool, error) {
+		var err error
+		out, err = insertIQProbeQuestion(ctx, tx, q)
+		return true, err
+	})
+	return out, err
+}
+
 func (r *iqProbeRepository) UpdateQuestion(ctx context.Context, q *service.IQProbeQuestion) (*service.IQProbeQuestion, error) {
-	return scanIQProbeQuestion(r.db.QueryRowContext(ctx, `
-		UPDATE iq_probe_questions SET title = $2, prompt = $3, system_prompt = $4, expected_answer = $5,
-			judge_type = $6, numeric_tolerance = $7, weight = $8, enabled = $9, note = $10, sort_order = $11,
-			updated_at = NOW()
-		WHERE id = $1
-		RETURNING `+iqProbeQuestionColumns,
-		q.ID, q.Title, q.Prompt, q.SystemPrompt, q.ExpectedAnswer, q.JudgeType,
-		q.NumericTolerance, q.Weight, q.Enabled, q.Note, q.SortOrder))
+	var out *service.IQProbeQuestion
+	err := r.editQuestions(ctx, q.SetID, func(tx *sql.Tx) (bool, error) {
+		old, err := scanIQProbeQuestion(tx.QueryRowContext(ctx, `SELECT `+iqProbeQuestionColumns+` FROM iq_probe_questions WHERE id = $1`, q.ID))
+		if err != nil {
+			return false, err
+		}
+		measured := old.Prompt != q.Prompt || old.SystemPrompt != q.SystemPrompt || old.ExpectedAnswer != q.ExpectedAnswer ||
+			old.JudgeType != q.JudgeType || old.NumericTolerance != q.NumericTolerance || old.Weight != q.Weight ||
+			old.Enabled != q.Enabled || old.SortOrder != q.SortOrder
+		// updated_at only moves with the revision: Seed uses it to find edits
+		// an older image made without raising the revision.
+		out, err = scanIQProbeQuestion(tx.QueryRowContext(ctx, `
+			UPDATE iq_probe_questions SET title = $2, prompt = $3, system_prompt = $4, expected_answer = $5,
+				judge_type = $6, numeric_tolerance = $7, weight = $8, enabled = $9, note = $10, sort_order = $11,
+				updated_at = CASE WHEN $12 THEN NOW() ELSE updated_at END
+			WHERE id = $1
+			RETURNING `+iqProbeQuestionColumns,
+			q.ID, q.Title, q.Prompt, q.SystemPrompt, q.ExpectedAnswer, q.JudgeType,
+			q.NumericTolerance, q.Weight, q.Enabled, q.Note, q.SortOrder, measured))
+		return measured, err
+	})
+	return out, err
 }
 
 func (r *iqProbeRepository) DeleteQuestion(ctx context.Context, id int64) error {
-	_, err := r.db.ExecContext(ctx, `DELETE FROM iq_probe_questions WHERE id = $1`, id)
-	return err
+	q, err := r.GetQuestion(ctx, id)
+	if errors.Is(err, service.ErrIQProbeQuestionNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return r.editQuestions(ctx, q.SetID, func(tx *sql.Tx) (bool, error) {
+		_, err := tx.ExecContext(ctx, `DELETE FROM iq_probe_questions WHERE id = $1`, id)
+		return true, err
+	})
 }
 
 // ---- monitors ----

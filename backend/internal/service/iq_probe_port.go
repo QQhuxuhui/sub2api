@@ -37,9 +37,13 @@ const (
 )
 
 type IQProbeQuestionSet struct {
-	ID            int64     `json:"id"`
-	Name          string    `json:"name"`
-	Description   string    `json:"description"`
+	ID          int64  `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	// Revision goes up with every change that affects answers or scoring.
+	Revision int `json:"revision"`
+	// Builtin marks the set that ships with the server; it cannot be deleted.
+	Builtin       bool      `json:"builtin"`
 	QuestionCount int       `json:"question_count"`
 	EnabledCount  int       `json:"enabled_count"`
 	MonitorCount  int       `json:"monitor_count"`

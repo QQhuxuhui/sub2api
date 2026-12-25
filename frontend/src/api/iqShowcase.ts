@@ -1,6 +1,6 @@
 /**
- * User-facing IQ showcase: SVG cards that admin-configured probes drew
- * through the real gateway. Both endpoints answer 404 IQ_SHOWCASE_DISABLED
+ * User-facing group intelligence page: scores and drawings of the monitored
+ * models, measured through the real gateway. Both endpoints answer 404 IQ_SHOWCASE_DISABLED
  * while the feature is switched off.
  */
 import { apiClient } from './client'
@@ -8,12 +8,29 @@ import { apiClient } from './client'
 export interface IQShowcaseCardMeta {
   id: number
   model: string
+  /** Site-wide prompt version it was drawn with; null for a custom prompt. */
+  prompt_rev: number | null
   created_at: string
 }
+
+/** One round of logic questions; an invalid round has no score. Scores are 0..1. */
+export interface IQShowcaseTrendPoint {
+  at: string
+  score: number | null
+}
+
+export type IQShowcaseState = 'normal' | 'abnormal' | 'idle'
 
 export interface IQShowcaseUserItem {
   id: number
   title: string
+  model: string
+  score: number | null
+  score_at: string | null
+  /** Oldest first. */
+  trend: IQShowcaseTrendPoint[]
+  logic_state: IQShowcaseState
+  svg_state: IQShowcaseState
   cards: IQShowcaseCardMeta[]
 }
 
@@ -25,6 +42,9 @@ export interface IQShowcaseUserGroup {
 
 export interface IQShowcaseView {
   groups: IQShowcaseUserGroup[]
+  prompt_rev: number
+  current_prompt_rev: number
+  prompt_revs: number[]
 }
 
 export interface IQShowcaseCardSVG {
@@ -36,8 +56,8 @@ export interface IQShowcaseCardSVG {
 export const IQ_SHOWCASE_SVG_BATCH = 24
 
 export const iqShowcaseAPI = {
-  view() {
-    return apiClient.get<IQShowcaseView>('/iq-showcase')
+  view(promptRev?: number) {
+    return apiClient.get<IQShowcaseView>('/iq-showcase', { params: { prompt_rev: promptRev } })
   },
   cards(ids: number[]) {
     return apiClient.get<{ cards: IQShowcaseCardSVG[] }>('/iq-showcase/cards', { params: { ids: ids.join(',') } })

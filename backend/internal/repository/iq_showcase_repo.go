@@ -4,13 +4,21 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/lib/pq"
 )
 
-const iqShowcaseFailureKeep = 100
+const (
+	iqShowcaseFailureKeep = 100
+	// iqShowcasePromptRevKeep is how many site-wide prompt versions an item
+	// keeps cards of.
+	iqShowcasePromptRevKeep = 5
+	iqShowcaseTxAttempts    = 3
+	iqShowcasePromptLock    = `SELECT pg_advisory_xact_lock(hashtextextended('iq_showcase_prompt', 0))`
+)
 
 type iqShowcaseRepository struct {
 	db *sql.DB
@@ -20,72 +28,139 @@ func NewIQShowcaseRepository(db *sql.DB) service.IQShowcaseRepository {
 	return &iqShowcaseRepository{db: db}
 }
 
+// inTx runs fn in a transaction and repeats it when PostgreSQL picked it as
+// a deadlock or serialization victim, so a paid round is not lost to one.
+//
+// Lock order everywhere: prompt advisory lock, item row, question set row,
+// group lease row.
+func (r *iqShowcaseRepository) inTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	var err error
+	for attempt := 0; attempt < iqShowcaseTxAttempts; attempt++ {
+		err = r.tryTx(ctx, fn)
+		var pqErr *pq.Error
+		if !errors.As(err, &pqErr) || (pqErr.Code != "40P01" && pqErr.Code != "40001") {
+			return err
+		}
+	}
+	return err
+}
+
+func (r *iqShowcaseRepository) tryTx(ctx context.Context, fn func(tx *sql.Tx) error) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+type iqShowcaseQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
 // ---- items ----
 
-const iqShowcaseItemColumns = `i.id, i.title, i.group_id, i.api_key_id, i.protocol, i.model, i.prompt,
-	i.reasoning_effort, i.max_output_tokens, i.interval_minutes, i.max_cards, i.enabled, i.sort_order,
-	i.next_run_at, i.lease_until, i.config_rev, i.created_at, i.updated_at`
+const iqShowcaseItemColumns = `i.id, i.title, i.group_id, i.api_key_id, i.protocol, i.model, i.prompt, i.prompt_rev,
+	i.reasoning_effort, i.max_output_tokens, i.svg_enabled, i.interval_minutes, i.next_run_at, i.max_cards,
+	i.enabled, i.public, i.sort_order, i.config_rev,
+	i.logic_enabled, COALESCE(i.logic_set_id, 0), i.logic_interval_minutes, i.logic_next_run_at, i.logic_rev, i.logic_state_ver,
+	i.alert_low_enabled, i.alert_invalid_enabled, i.alert_threshold, i.alert_low_rounds, i.alert_invalid_rounds,
+	i.alert_state, i.alert_rev, i.consecutive_low, i.consecutive_invalid, i.alert_pending_kind,
+	i.created_at, i.updated_at`
 
 const iqShowcaseItemSelect = `
 	SELECT ` + iqShowcaseItemColumns + `,
-	       COALESCE(g.name, ''), COALESCE(g.platform, ''), COALESCE(k.name, ''), COALESCE(k.key, ''),
-	       lr.created_at, lr.success,
+	       COALESCE(g.name, ''), COALESCE(g.platform, ''),
+	       k.name, k.key, k.group_id, k.status, k.expires_at, k.quota, k.quota_used, COALESCE(u.role, ''), COALESCE(u.status, ''),
+	       COALESCE(l.check_kind, ''),
+	       lr.created_at, lr.success, COALESCE(lr.error, ''),
 	       (SELECT COUNT(*) FROM iq_showcase_results r
 	         WHERE r.item_id = i.id AND r.success AND r.group_id = i.group_id),
 	       (SELECT COUNT(*) FROM iq_showcase_results r
 	         WHERE r.item_id = i.id AND NOT r.success AND r.created_at > NOW() - INTERVAL '24 hours')
 	FROM iq_showcase_items i
 	LEFT JOIN groups g ON g.id = i.group_id
-	LEFT JOIN api_keys k ON k.id = i.api_key_id
+	LEFT JOIN api_keys k ON k.id = i.api_key_id AND k.deleted_at IS NULL
+	LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
+	LEFT JOIN iq_showcase_group_leases l ON l.item_id = i.id AND l.lease_until > NOW()
 	LEFT JOIN LATERAL (
-	    SELECT r.created_at, r.success FROM iq_showcase_results r
-	    WHERE r.item_id = i.id ORDER BY r.created_at DESC, r.id DESC LIMIT 1
+	    SELECT r.created_at, r.success, r.error FROM iq_showcase_results r
+	    WHERE r.item_id = i.id AND r.group_id = i.group_id AND r.config_rev = i.config_rev
+	    ORDER BY r.created_at DESC, r.id DESC LIMIT 1
 	) lr ON TRUE`
 
 func scanIQShowcaseItemCore(row rowScanner, extra ...any) (*service.IQShowcaseItem, error) {
 	it := &service.IQShowcaseItem{}
-	var keyID sql.NullInt64
-	var lease sql.NullTime
-	dest := []any{&it.ID, &it.Title, &it.GroupID, &keyID, &it.Protocol, &it.Model, &it.Prompt,
-		&it.ReasoningEffort, &it.MaxOutputTokens, &it.IntervalMinutes, &it.MaxCards, &it.Enabled, &it.SortOrder,
-		&it.NextRunAt, &lease, &it.ConfigRev, &it.CreatedAt, &it.UpdatedAt}
+	var keyID, promptRev sql.NullInt64
+	dest := []any{&it.ID, &it.Title, &it.GroupID, &keyID, &it.Protocol, &it.Model, &it.Prompt, &promptRev,
+		&it.ReasoningEffort, &it.MaxOutputTokens, &it.SVGEnabled, &it.IntervalMinutes, &it.NextRunAt, &it.MaxCards,
+		&it.Enabled, &it.Public, &it.SortOrder, &it.ConfigRev,
+		&it.LogicEnabled, &it.LogicSetID, &it.LogicIntervalMinutes, &it.LogicNextRunAt, &it.LogicRev, &it.LogicStateVer,
+		&it.AlertLowEnabled, &it.AlertInvalidEnabled, &it.AlertThreshold, &it.AlertLowRounds, &it.AlertInvalidRounds,
+		&it.AlertState, &it.AlertRev, &it.ConsecutiveLow, &it.ConsecutiveInvalid, &it.AlertPendingKind,
+		&it.CreatedAt, &it.UpdatedAt}
 	if err := row.Scan(append(dest, extra...)...); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, service.ErrIQShowcaseItemNotFound
 		}
 		return nil, err
 	}
-	if keyID.Valid {
-		id := keyID.Int64
-		it.APIKeyID = &id
-	}
-	if lease.Valid {
-		t := lease.Time
-		it.LeaseUntil = &t
-	}
+	it.APIKeyID, it.PromptRev = iqNullInt64(keyID), iqNullInt(promptRev)
 	return it, nil
 }
 
+func iqNullInt64(v sql.NullInt64) *int64 {
+	if !v.Valid {
+		return nil
+	}
+	return &v.Int64
+}
+
+func iqNullInt(v sql.NullInt64) *int {
+	if !v.Valid {
+		return nil
+	}
+	n := int(v.Int64)
+	return &n
+}
+
+func iqNullTime(v sql.NullTime) *time.Time {
+	if !v.Valid {
+		return nil
+	}
+	return &v.Time
+}
+
 func scanIQShowcaseItem(row rowScanner) (*service.IQShowcaseItem, error) {
-	var rawKey string
-	var lastAt sql.NullTime
+	var groupName, groupPlatform, role, userStatus, running, lastError string
+	var keyName, rawKey, keyStatus sql.NullString
+	var keyGroup sql.NullInt64
+	var keyExpires, lastAt sql.NullTime
+	var quota, quotaUsed sql.NullFloat64
 	var lastOK sql.NullBool
-	var groupName, groupPlatform, keyName string
 	var successCards, failures int
-	it, err := scanIQShowcaseItemCore(row, &groupName, &groupPlatform, &keyName, &rawKey,
-		&lastAt, &lastOK, &successCards, &failures)
+	it, err := scanIQShowcaseItemCore(row, &groupName, &groupPlatform,
+		&keyName, &rawKey, &keyGroup, &keyStatus, &keyExpires, &quota, &quotaUsed, &role, &userStatus,
+		&running, &lastAt, &lastOK, &lastError, &successCards, &failures)
 	if err != nil {
 		return nil, err
 	}
-	it.GroupName, it.GroupPlatform, it.APIKeyName = groupName, groupPlatform, keyName
-	it.APIKeyMasked = maskIQShowcaseKey(rawKey)
-	if lastAt.Valid {
-		t := lastAt.Time
-		it.LastResultAt = &t
+	it.GroupName, it.GroupPlatform, it.APIKeyName = groupName, groupPlatform, keyName.String
+	it.APIKeyMasked = maskIQShowcaseKey(rawKey.String)
+	var key *service.IQShowcaseRunKey
+	if rawKey.Valid {
+		key = &service.IQShowcaseRunKey{GroupID: iqNullInt64(keyGroup), Status: keyStatus.String, ExpiresAt: iqNullTime(keyExpires),
+			Quota: quota.Float64, QuotaUsed: quotaUsed.Float64, UserRole: role, UserStatus: userStatus}
 	}
+	it.KeyProblem = service.IQShowcaseKeyProblem(key, it.GroupID, time.Now())
+	it.RunningCheck = running
+	it.LastResultAt, it.LastError = iqNullTime(lastAt), lastError
 	if lastOK.Valid {
-		ok := lastOK.Bool
-		it.LastSuccess = &ok
+		it.LastSuccess = &lastOK.Bool
 	}
 	it.SuccessCards, it.RecentFailures = successCards, failures
 	return it, nil
@@ -127,65 +202,124 @@ func (r *iqShowcaseRepository) GetItem(ctx context.Context, id int64) (*service.
 	return scanIQShowcaseItem(r.db.QueryRowContext(ctx, iqShowcaseItemSelect+` WHERE i.id = $1`, id))
 }
 
-func (r *iqShowcaseRepository) CreateItem(ctx context.Context, it *service.IQShowcaseItem) (*service.IQShowcaseItem, error) {
+// useCurrentPrompt points the item at the current site-wide prompt. The
+// caller holds the prompt lock.
+func useCurrentPrompt(ctx context.Context, tx *sql.Tx, it *service.IQShowcaseItem) error {
+	p, err := currentIQShowcasePrompt(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if p == nil {
+		return errors.New("the site-wide drawing prompt is not set up yet")
+	}
+	it.Prompt, it.PromptRev = p.Prompt, &p.Rev
+	return nil
+}
+
+func (r *iqShowcaseRepository) CreateItem(ctx context.Context, it *service.IQShowcaseItem, globalPrompt bool) (*service.IQShowcaseItem, error) {
 	var id int64
-	err := r.db.QueryRowContext(ctx, `
-		INSERT INTO iq_showcase_items (title, group_id, api_key_id, protocol, model, prompt, reasoning_effort,
-			max_output_tokens, interval_minutes, max_cards, enabled, sort_order)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id`,
-		it.Title, it.GroupID, it.APIKeyID, it.Protocol, it.Model, it.Prompt, it.ReasoningEffort,
-		it.MaxOutputTokens, it.IntervalMinutes, it.MaxCards, it.Enabled, it.SortOrder).Scan(&id)
+	err := r.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, iqShowcasePromptLock); err != nil {
+			return err
+		}
+		it.PromptRev = nil
+		if globalPrompt {
+			if err := useCurrentPrompt(ctx, tx, it); err != nil {
+				return err
+			}
+		}
+		return tx.QueryRowContext(ctx, `
+			INSERT INTO iq_showcase_items (title, group_id, api_key_id, protocol, model, prompt, prompt_rev, reasoning_effort,
+				max_output_tokens, svg_enabled, interval_minutes, max_cards, enabled, public, sort_order,
+				logic_enabled, logic_set_id, logic_interval_minutes,
+				alert_low_enabled, alert_invalid_enabled, alert_threshold, alert_low_rounds, alert_invalid_rounds)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, NULLIF($17::bigint, 0), $18, $19, $20, $21, $22, $23)
+			RETURNING id`,
+			it.Title, it.GroupID, it.APIKeyID, it.Protocol, it.Model, it.Prompt, it.PromptRev, it.ReasoningEffort,
+			it.MaxOutputTokens, it.SVGEnabled, it.IntervalMinutes, it.MaxCards, it.Enabled, it.Public, it.SortOrder,
+			it.LogicEnabled, it.LogicSetID, it.LogicIntervalMinutes,
+			it.AlertLowEnabled, it.AlertInvalidEnabled, it.AlertThreshold, it.AlertLowRounds, it.AlertInvalidRounds).Scan(&id)
+	})
 	if err != nil {
 		return nil, err
 	}
 	return r.GetItem(ctx, id)
 }
 
-func (r *iqShowcaseRepository) UpdateItem(ctx context.Context, it *service.IQShowcaseItem) (*service.IQShowcaseItem, error) {
-	tx, err := r.db.BeginTx(ctx, nil)
+func lockIQShowcaseItem(ctx context.Context, tx *sql.Tx, id int64) (*service.IQShowcaseItem, error) {
+	return scanIQShowcaseItemCore(tx.QueryRowContext(ctx, `SELECT `+iqShowcaseItemColumns+` FROM iq_showcase_items i WHERE i.id = $1 FOR UPDATE`, id))
+}
+
+func (r *iqShowcaseRepository) UpdateItem(ctx context.Context, id int64, edit func(*service.IQShowcaseItem) (*service.IQShowcaseItem, bool, error)) (*service.IQShowcaseItem, error) {
+	err := r.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, iqShowcasePromptLock); err != nil {
+			return err
+		}
+		cur, err := lockIQShowcaseItem(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		before := *cur
+		next, globalPrompt, err := edit(cur)
+		if err != nil {
+			return err
+		}
+		if globalPrompt {
+			if err := useCurrentPrompt(ctx, tx, next); err != nil {
+				return err
+			}
+		} else {
+			next.PromptRev = nil
+		}
+		if err := writeIQShowcaseItem(ctx, tx, &before, next); err != nil {
+			return err
+		}
+		return pruneIQShowcaseCards(ctx, tx, id)
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = tx.Rollback() }()
-	// SET expressions see the row as it is when the UPDATE takes its lock,
-	// so the rev decision cannot rest on a stale read of another edit.
-	res, err := tx.ExecContext(ctx, `
+	return r.GetItem(ctx, id)
+}
+
+// writeIQShowcaseItem stores next over before (the locked row).
+func writeIQShowcaseItem(ctx context.Context, tx *sql.Tx, before, next *service.IQShowcaseItem) error {
+	change := service.CompareIQShowcaseItems(before, next)
+	_, err := tx.ExecContext(ctx, `
 		UPDATE iq_showcase_items SET
-			config_rev = config_rev + CASE WHEN
-				(group_id, api_key_id, protocol, model, prompt, reasoning_effort, max_output_tokens)
-				IS DISTINCT FROM ($3::bigint, $4::bigint, $5::varchar, $6::varchar, $7::text, $8::varchar, $9::integer)
-				THEN 1 ELSE 0 END,
-			title = $2, group_id = $3, api_key_id = $4, protocol = $5, model = $6,
-			prompt = $7, reasoning_effort = $8, max_output_tokens = $9, interval_minutes = $10, max_cards = $11,
-			enabled = $12, sort_order = $13, updated_at = NOW()
+			title = $2, group_id = $3, api_key_id = $4, protocol = $5, model = $6, prompt = $7, prompt_rev = $8,
+			reasoning_effort = $9, max_output_tokens = $10, svg_enabled = $11, max_cards = $12, enabled = $13,
+			public = $14, sort_order = $15, logic_enabled = $16, logic_set_id = NULLIF($17::bigint, 0),
+			alert_low_enabled = $18, alert_invalid_enabled = $19, alert_threshold = $20, alert_low_rounds = $21,
+			alert_invalid_rounds = $22,
+			next_run_at = LEAST(next_run_at, NOW() + make_interval(mins => $23::int)), interval_minutes = $23,
+			logic_next_run_at = CASE WHEN $26 THEN NOW()
+				ELSE LEAST(logic_next_run_at, NOW() + make_interval(mins => $24::int)) END,
+			logic_interval_minutes = $24,
+			config_rev = config_rev + CASE WHEN $25 THEN 1 ELSE 0 END,
+			logic_rev = logic_rev + CASE WHEN $26 THEN 1 ELSE 0 END,
+			alert_rev = alert_rev + CASE WHEN $27 THEN 1 ELSE 0 END,
+			updated_at = NOW()
 		WHERE id = $1`,
-		it.ID, it.Title, it.GroupID, it.APIKeyID, it.Protocol, it.Model, it.Prompt, it.ReasoningEffort,
-		it.MaxOutputTokens, it.IntervalMinutes, it.MaxCards, it.Enabled, it.SortOrder)
+		before.ID, next.Title, next.GroupID, next.APIKeyID, next.Protocol, next.Model, next.Prompt, next.PromptRev,
+		next.ReasoningEffort, next.MaxOutputTokens, next.SVGEnabled, next.MaxCards, next.Enabled,
+		next.Public, next.SortOrder, next.LogicEnabled, next.LogicSetID,
+		next.AlertLowEnabled, next.AlertInvalidEnabled, next.AlertThreshold, next.AlertLowRounds, next.AlertInvalidRounds,
+		next.IntervalMinutes, next.LogicIntervalMinutes,
+		change.Drawing, change.Measurement, change.Alert)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return nil, service.ErrIQShowcaseItemNotFound
+	if change.Measurement || change.Alert {
+		_, err = tx.ExecContext(ctx, `
+			UPDATE iq_showcase_items SET consecutive_low = 0, consecutive_invalid = 0, alert_state = 'ok',
+				`+iqShowcaseClearPending+` WHERE id = $1`, before.ID)
 	}
-	if err := pruneIQShowcaseCards(ctx, tx, it.ID); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return r.GetItem(ctx, it.ID)
+	return err
 }
 
-func (r *iqShowcaseRepository) SetEnabled(ctx context.Context, id int64, enabled bool) (*service.IQShowcaseItem, error) {
-	res, err := r.db.ExecContext(ctx, `UPDATE iq_showcase_items SET enabled = $2, updated_at = NOW() WHERE id = $1`, id, enabled)
-	if err != nil {
-		return nil, err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return nil, service.ErrIQShowcaseItemNotFound
-	}
-	return r.GetItem(ctx, id)
-}
+const iqShowcaseClearPending = `alert_pending_kind = '', alert_pending_body = '', alert_pending_attempts = 0,
+	alert_pending_next_at = NULL, alert_pending_at = NULL`
 
 func (r *iqShowcaseRepository) DeleteItem(ctx context.Context, id int64) error {
 	res, err := r.db.ExecContext(ctx, `DELETE FROM iq_showcase_items WHERE id = $1`, id)
@@ -217,31 +351,27 @@ func (r *iqShowcaseRepository) GetRunKey(ctx context.Context, id int64) (*servic
 	k := &service.IQShowcaseRunKey{}
 	var groupID sql.NullInt64
 	var expires sql.NullTime
-	err := r.db.QueryRowContext(ctx, `SELECT key, group_id, status, expires_at FROM api_keys WHERE id = $1 AND deleted_at IS NULL`, id).
-		Scan(&k.Key, &groupID, &k.Status, &expires)
+	err := r.db.QueryRowContext(ctx, `
+		SELECT k.key, k.group_id, k.status, k.expires_at, k.quota, k.quota_used, COALESCE(u.role, ''), COALESCE(u.status, '')
+		FROM api_keys k LEFT JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
+		WHERE k.id = $1 AND k.deleted_at IS NULL`, id).
+		Scan(&k.Key, &groupID, &k.Status, &expires, &k.Quota, &k.QuotaUsed, &k.UserRole, &k.UserStatus)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if groupID.Valid {
-		g := groupID.Int64
-		k.GroupID = &g
-	}
-	if expires.Valid {
-		t := expires.Time
-		k.ExpiresAt = &t
-	}
+	k.GroupID, k.ExpiresAt = iqNullInt64(groupID), iqNullTime(expires)
 	return k, nil
 }
 
 func (r *iqShowcaseRepository) ListKeyOptions(ctx context.Context, groupID int64) ([]*service.IQShowcaseKeyOption, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT k.id, k.name, k.key, k.status, COALESCE(u.email, '')
-		FROM api_keys k LEFT JOIN users u ON u.id = k.user_id
+		SELECT k.id, k.name, k.key, k.status, u.email
+		FROM api_keys k JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL AND u.role = $2
 		WHERE k.group_id = $1 AND k.deleted_at IS NULL
-		ORDER BY k.id`, groupID)
+		ORDER BY k.id`, groupID, service.RoleAdmin)
 	if err != nil {
 		return nil, err
 	}
@@ -259,97 +389,128 @@ func (r *iqShowcaseRepository) ListKeyOptions(ctx context.Context, groupID int64
 	return out, rows.Err()
 }
 
-// ---- running ----
+func (r *iqShowcaseRepository) WithMonitorKey(ctx context.Context, userID, groupID int64, name string, create func(context.Context) (int64, error)) (int64, error) {
+	// A session lock on its own connection: create runs its own transaction.
+	conn, err := r.db.Conn(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = conn.Close() }()
+	lockKey := fmt.Sprintf("iq_showcase_key:%d:%d", userID, groupID)
+	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, lockKey); err != nil {
+		return 0, err
+	}
+	defer func() {
+		bg, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := conn.ExecContext(bg, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, lockKey); err != nil {
+			// Never hand a connection that may still hold the lock back to the pool.
+			_ = conn.Raw(func(any) error { return errBadIQShowcaseConn })
+		}
+	}()
+	var id int64
+	err = conn.QueryRowContext(ctx, `
+		SELECT k.id FROM api_keys k JOIN users u ON u.id = k.user_id AND u.deleted_at IS NULL
+		WHERE k.user_id = $1 AND k.group_id = $2 AND k.name = $3 AND k.deleted_at IS NULL AND k.status = 'active'
+		  AND (k.expires_at IS NULL OR k.expires_at > NOW()) AND (k.quota <= 0 OR k.quota_used < k.quota)
+		  AND u.role = $4 AND u.status = 'active'
+		ORDER BY k.id LIMIT 1`, userID, groupID, name, service.RoleAdmin).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return create(ctx)
+	}
+	return id, err
+}
 
-func (r *iqShowcaseRepository) ListDueItemIDs(ctx context.Context, limit int) ([]int64, error) {
-	rows, err := r.db.QueryContext(ctx, `
-		SELECT id FROM iq_showcase_items
-		WHERE enabled AND next_run_at <= NOW() AND (lease_until IS NULL OR lease_until < NOW())
-		ORDER BY next_run_at, id LIMIT $1`, limit)
+// ---- prompts ----
+
+func currentIQShowcasePrompt(ctx context.Context, q iqShowcaseQuerier) (*service.IQShowcasePrompt, error) {
+	p := &service.IQShowcasePrompt{}
+	err := q.QueryRowContext(ctx, `SELECT rev, prompt, created_at FROM iq_showcase_prompts ORDER BY rev DESC LIMIT 1`).
+		Scan(&p.Rev, &p.Prompt, &p.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return p, err
+}
+
+func (r *iqShowcaseRepository) ListPrompts(ctx context.Context) ([]*service.IQShowcasePrompt, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT rev, prompt, created_at FROM iq_showcase_prompts ORDER BY rev DESC LIMIT 50`)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	ids := []int64{}
+	out := []*service.IQShowcasePrompt{}
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
+		p := &service.IQShowcasePrompt{}
+		if err := rows.Scan(&p.Rev, &p.Prompt, &p.CreatedAt); err != nil {
 			return nil, err
 		}
-		ids = append(ids, id)
+		out = append(out, p)
 	}
-	return ids, rows.Err()
+	return out, rows.Err()
 }
 
-func (r *iqShowcaseRepository) ClaimItem(ctx context.Context, id int64, token string, lease time.Duration, due bool) (*service.IQShowcaseItem, error) {
-	query := `
-		UPDATE iq_showcase_items i SET lease_until = NOW() + make_interval(secs => $3), lease_token = $2
-		WHERE i.id = $1 AND (i.lease_until IS NULL OR i.lease_until < NOW())
-		RETURNING ` + iqShowcaseItemColumns
-	if due {
-		query = `
-		UPDATE iq_showcase_items i SET lease_until = NOW() + make_interval(secs => $3), lease_token = $2,
-			next_run_at = NOW() + make_interval(mins => i.interval_minutes)
-		WHERE i.id = $1 AND i.enabled AND i.next_run_at <= NOW() AND (i.lease_until IS NULL OR i.lease_until < NOW())
-		RETURNING ` + iqShowcaseItemColumns
-	}
-	it, err := scanIQShowcaseItemCore(r.db.QueryRowContext(ctx, query, id, token, lease.Seconds()))
-	if errors.Is(err, service.ErrIQShowcaseItemNotFound) {
-		return nil, nil
-	}
-	return it, err
-}
-
-func (r *iqShowcaseRepository) CompleteRound(ctx context.Context, itemID int64, token string, res *service.IQShowcaseResult) (bool, error) {
-	tx, err := r.db.BeginTx(ctx, nil)
+func (r *iqShowcaseRepository) SavePrompt(ctx context.Context, prompt string) (*service.IQShowcasePrompt, error) {
+	var out *service.IQShowcasePrompt
+	err := r.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, iqShowcasePromptLock); err != nil {
+			return err
+		}
+		cur, err := currentIQShowcasePrompt(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if cur != nil && cur.Prompt == prompt {
+			out = cur
+			return nil
+		}
+		out = &service.IQShowcasePrompt{Prompt: prompt}
+		if err := tx.QueryRowContext(ctx, `INSERT INTO iq_showcase_prompts (prompt) VALUES ($1) RETURNING rev, created_at`, prompt).
+			Scan(&out.Rev, &out.CreatedAt); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `
+			UPDATE iq_showcase_items SET prompt = $1, prompt_rev = $2, config_rev = config_rev + 1, updated_at = NOW()
+			WHERE prompt_rev IS NOT NULL`, prompt, out.Rev)
+		return err
+	})
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	defer func() { _ = tx.Rollback() }()
-	var locked int64
-	err = tx.QueryRowContext(ctx, `
-		SELECT id FROM iq_showcase_items
-		WHERE id = $1 AND lease_token = $2 AND lease_until > NOW()
-		FOR UPDATE`, itemID, token).Scan(&locked)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO iq_showcase_results (item_id, config_rev, group_id, model, success, svg, error, http_status, latency_ms)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-		itemID, res.ConfigRev, res.GroupID, res.Model, res.Success, res.SVG, res.Error, res.HTTPStatus, res.LatencyMs); err != nil {
-		return false, err
-	}
-	if err := pruneIQShowcaseCards(ctx, tx, itemID); err != nil {
-		return false, err
-	}
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM iq_showcase_results WHERE item_id = $1 AND NOT success AND id NOT IN (
-			SELECT id FROM iq_showcase_results WHERE item_id = $1 AND NOT success
-			ORDER BY created_at DESC, id DESC LIMIT $2)`, itemID, iqShowcaseFailureKeep); err != nil {
-		return false, err
-	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE iq_showcase_items SET lease_until = NULL, lease_token = NULL
-		WHERE id = $1 AND lease_token = $2`, itemID, token); err != nil {
-		return false, err
-	}
-	if err := tx.Commit(); err != nil {
-		return false, err
-	}
-	return true, nil
+	return out, nil
 }
 
-// pruneIQShowcaseCards keeps the item's newest max_cards success cards of its
-// current group. Cards drawn before an edit of the prompt or model stay: the
-// page is a history of what the group answered, and each card keeps the model
-// it ran with. Only cards of a group the item moved away from go.
+func (r *iqShowcaseRepository) TopModels(ctx context.Context, groupID int64, since time.Time, limit int) ([]*service.IQShowcaseModelUsage, error) {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT m, COUNT(*) FROM (
+			SELECT COALESCE(NULLIF(BTRIM(requested_model), ''), model) AS m FROM usage_logs
+			WHERE group_id = $1 AND created_at >= $2
+			  AND api_key_id NOT IN (SELECT api_key_id FROM iq_showcase_items WHERE api_key_id IS NOT NULL)
+		) x WHERE m <> '' GROUP BY m ORDER BY COUNT(*) DESC, m LIMIT $3`, groupID, since, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []*service.IQShowcaseModelUsage{}
+	for rows.Next() {
+		m := &service.IQShowcaseModelUsage{}
+		if err := rows.Scan(&m.Model, &m.Requests); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// ---- cards ----
+
+// pruneIQShowcaseCards keeps, per prompt version and for custom prompts, the
+// item's newest max_cards success cards of its current group. Cards drawn
+// before an edit of the model stay: the page is a history of what the group
+// answered, and each card keeps the model it ran with.
 func pruneIQShowcaseCards(ctx context.Context, tx *sql.Tx, itemID int64) error {
-	_, err := tx.ExecContext(ctx, iqShowcasePruneCardsSQL+` AND r2.item_id = $1) x
-		WHERE r.id = x.id AND (x.stale OR x.rn > x.max_cards)`, itemID)
+	_, err := tx.ExecContext(ctx, iqShowcasePruneCardsSQL+` AND r2.item_id = $2) x
+		WHERE r.id = x.id AND `+iqShowcasePruneCardsWhere, iqShowcasePromptRevKeep, itemID)
 	return err
 }
 
@@ -357,21 +518,25 @@ func pruneIQShowcaseCards(ctx context.Context, tx *sql.Tx, itemID int64) error {
 // current group apart from stale ones; callers close the subquery and filter.
 const iqShowcasePruneCardsSQL = `
 	DELETE FROM iq_showcase_results r USING (
-		SELECT r2.id, r2.group_id <> i.group_id AS stale,
-		       ROW_NUMBER() OVER (PARTITION BY r2.item_id, r2.group_id = i.group_id
+		SELECT r2.id, r2.prompt_rev, r2.group_id <> i.group_id AS stale,
+		       ROW_NUMBER() OVER (PARTITION BY r2.item_id, r2.group_id = i.group_id, r2.prompt_rev
 		                          ORDER BY r2.created_at DESC, r2.id DESC) AS rn,
+		       DENSE_RANK() OVER (PARTITION BY r2.item_id, r2.group_id = i.group_id, r2.prompt_rev IS NULL
+		                          ORDER BY r2.prompt_rev DESC) AS version_rank,
 		       i.max_cards
 		FROM iq_showcase_results r2 JOIN iq_showcase_items i ON i.id = r2.item_id
 		WHERE r2.success`
 
-// ---- results ----
+const iqShowcasePruneCardsWhere = `(x.stale OR x.rn > x.max_cards OR (x.prompt_rev IS NOT NULL AND x.version_rank > $1))`
+
+const iqShowcaseResultColumns = `r.id, r.item_id, r.config_rev, r.prompt_rev, r.group_id, r.model, r.success, r.error,
+	r.http_status, r.latency_ms, r.created_at, r.request_id, r.account_id, r.account_name, r.intent_rule, r.route_state`
 
 func (r *iqShowcaseRepository) ListResults(ctx context.Context, itemID int64, success *bool, limit int) ([]*service.IQShowcaseResult, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT id, item_id, config_rev, group_id, model, success, svg, error, http_status, latency_ms, created_at
-		FROM iq_showcase_results
-		WHERE item_id = $1 AND ($2::boolean IS NULL OR success = $2)
-		ORDER BY created_at DESC, id DESC LIMIT $3`, itemID, success, limit)
+		SELECT `+iqShowcaseResultColumns+`, r.svg FROM iq_showcase_results r
+		WHERE r.item_id = $1 AND ($2::boolean IS NULL OR r.success = $2)
+		ORDER BY r.created_at DESC, r.id DESC LIMIT $3`, itemID, success, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -379,21 +544,54 @@ func (r *iqShowcaseRepository) ListResults(ctx context.Context, itemID int64, su
 	out := []*service.IQShowcaseResult{}
 	for rows.Next() {
 		res := &service.IQShowcaseResult{}
-		if err := rows.Scan(&res.ID, &res.ItemID, &res.ConfigRev, &res.GroupID, &res.Model, &res.Success,
-			&res.SVG, &res.Error, &res.HTTPStatus, &res.LatencyMs, &res.CreatedAt); err != nil {
+		var promptRev, account sql.NullInt64
+		if err := rows.Scan(&res.ID, &res.ItemID, &res.ConfigRev, &promptRev, &res.GroupID, &res.Model, &res.Success, &res.Error,
+			&res.HTTPStatus, &res.LatencyMs, &res.CreatedAt, &res.RequestID, &account, &res.AccountName, &res.IntentRule, &res.RouteState,
+			&res.SVG); err != nil {
 			return nil, err
 		}
+		res.PromptRev, res.AccountID = iqNullInt(promptRev), iqNullInt64(account)
 		out = append(out, res)
+	}
+	return out, rows.Err()
+}
+
+func (r *iqShowcaseRepository) ListRecentCards(ctx context.Context, limit int) (map[int64][]*service.IQShowcaseAdminCard, error) {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT i.id, c.id, c.model, c.prompt_rev, c.created_at, c.success, c.error, c.account_name, c.intent_rule, c.route_state
+		FROM iq_showcase_items i JOIN LATERAL (
+			SELECT * FROM iq_showcase_results r WHERE r.item_id = i.id AND r.group_id = i.group_id
+			ORDER BY r.created_at DESC, r.id DESC LIMIT $1
+		) c ON TRUE
+		ORDER BY i.id, c.created_at DESC, c.id DESC`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[int64][]*service.IQShowcaseAdminCard{}
+	for rows.Next() {
+		var item int64
+		var promptRev sql.NullInt64
+		c := &service.IQShowcaseAdminCard{}
+		if err := rows.Scan(&item, &c.ID, &c.Model, &promptRev, &c.CreatedAt, &c.Success, &c.Error, &c.AccountName, &c.IntentRule, &c.RouteState); err != nil {
+			return nil, err
+		}
+		c.PromptRev = iqNullInt(promptRev)
+		out[item] = append(out[item], c)
 	}
 	return out, rows.Err()
 }
 
 func (r *iqShowcaseRepository) ListVisibleItems(ctx context.Context) ([]*service.IQShowcaseVisibleItem, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT i.id, i.title, i.group_id, g.name, i.config_rev, i.max_cards
+		SELECT i.id, i.title, i.model, i.group_id, g.name, (g.is_exclusive OR g.subscription_type = $1),
+		       i.max_cards, i.logic_enabled, i.svg_enabled,
+		       (SELECT r.success FROM iq_showcase_results r
+		         WHERE r.item_id = i.id AND r.group_id = i.group_id AND r.config_rev = i.config_rev
+		         ORDER BY r.created_at DESC, r.id DESC LIMIT 1)
 		FROM iq_showcase_items i JOIN groups g ON g.id = i.group_id AND g.deleted_at IS NULL
-		WHERE i.enabled
-		ORDER BY g.sort_order, g.id, i.sort_order, i.id`)
+		WHERE i.enabled AND i.public
+		ORDER BY g.sort_order, g.id, i.sort_order, i.id`, service.SubscriptionTypeSubscription)
 	if err != nil {
 		return nil, err
 	}
@@ -401,19 +599,30 @@ func (r *iqShowcaseRepository) ListVisibleItems(ctx context.Context) ([]*service
 	out := []*service.IQShowcaseVisibleItem{}
 	for rows.Next() {
 		v := &service.IQShowcaseVisibleItem{}
-		if err := rows.Scan(&v.ID, &v.Title, &v.GroupID, &v.GroupName, &v.ConfigRev, &v.MaxCards); err != nil {
+		var last sql.NullBool
+		if err := rows.Scan(&v.ID, &v.Title, &v.Model, &v.GroupID, &v.GroupName, &v.Restricted,
+			&v.MaxCards, &v.LogicEnabled, &v.SVGEnabled, &last); err != nil {
 			return nil, err
+		}
+		if last.Valid {
+			v.LastDrawing = &last.Bool
 		}
 		out = append(out, v)
 	}
 	return out, rows.Err()
 }
 
-func (r *iqShowcaseRepository) ListCardMeta(ctx context.Context, itemID, groupID int64, limit int) ([]*service.IQShowcaseCardMeta, error) {
+func (r *iqShowcaseRepository) ListCardMeta(ctx context.Context, itemID, groupID int64, promptRev, limit int) ([]*service.IQShowcaseCardMeta, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT id, model, created_at FROM iq_showcase_results
-		WHERE item_id = $1 AND group_id = $2 AND success
-		ORDER BY created_at DESC, id DESC LIMIT $3`, itemID, groupID, limit)
+		SELECT id, model, prompt_rev, created_at FROM (
+			(SELECT id, model, prompt_rev, created_at FROM iq_showcase_results
+			 WHERE item_id = $1 AND group_id = $2 AND success AND prompt_rev = $3
+			 ORDER BY created_at DESC, id DESC LIMIT $4)
+			UNION ALL
+			(SELECT id, model, prompt_rev, created_at FROM iq_showcase_results
+			 WHERE item_id = $1 AND group_id = $2 AND success AND prompt_rev IS NULL
+			 ORDER BY created_at DESC, id DESC LIMIT $4)
+		) c ORDER BY created_at DESC, id DESC`, itemID, groupID, promptRev, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -421,20 +630,44 @@ func (r *iqShowcaseRepository) ListCardMeta(ctx context.Context, itemID, groupID
 	out := []*service.IQShowcaseCardMeta{}
 	for rows.Next() {
 		c := &service.IQShowcaseCardMeta{}
-		if err := rows.Scan(&c.ID, &c.Model, &c.CreatedAt); err != nil {
+		var rev sql.NullInt64
+		if err := rows.Scan(&c.ID, &c.Model, &rev, &c.CreatedAt); err != nil {
 			return nil, err
 		}
+		c.PromptRev = iqNullInt(rev)
 		out = append(out, c)
 	}
 	return out, rows.Err()
 }
 
-func (r *iqShowcaseRepository) GetCardSVGs(ctx context.Context, ids []int64) ([]*service.IQShowcaseCardSVG, error) {
+func (r *iqShowcaseRepository) ListCardPromptRevs(ctx context.Context, itemIDs []int64) ([]int, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT r.id, r.svg FROM iq_showcase_results r
-		JOIN iq_showcase_items i ON i.id = r.item_id AND i.enabled AND i.group_id = r.group_id
-		JOIN groups g ON g.id = i.group_id AND g.deleted_at IS NULL
-		WHERE r.id = ANY($1) AND r.success`, pq.Array(ids))
+		SELECT DISTINCT r.prompt_rev FROM iq_showcase_results r
+		JOIN iq_showcase_items i ON i.id = r.item_id AND i.group_id = r.group_id
+		WHERE r.item_id = ANY($1) AND r.success AND r.prompt_rev IS NOT NULL`, pq.Array(itemIDs))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []int{}
+	for rows.Next() {
+		var v int
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (r *iqShowcaseRepository) GetCardSVGs(ctx context.Context, ids []int64, publicOnly bool) ([]*service.IQShowcaseCardSVG, error) {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT r.id, r.svg, r.group_id, (g.is_exclusive OR g.subscription_type = $3) FROM iq_showcase_results r
+		JOIN iq_showcase_items i ON i.id = r.item_id AND i.group_id = r.group_id
+		JOIN groups g ON g.id = i.group_id
+		WHERE r.id = ANY($1) AND r.success
+		  AND (NOT $2 OR (i.enabled AND i.public AND g.deleted_at IS NULL))`,
+		pq.Array(ids), publicOnly, service.SubscriptionTypeSubscription)
 	if err != nil {
 		return nil, err
 	}
@@ -442,21 +675,10 @@ func (r *iqShowcaseRepository) GetCardSVGs(ctx context.Context, ids []int64) ([]
 	out := []*service.IQShowcaseCardSVG{}
 	for rows.Next() {
 		c := &service.IQShowcaseCardSVG{}
-		if err := rows.Scan(&c.ID, &c.SVG); err != nil {
+		if err := rows.Scan(&c.ID, &c.SVG, &c.GroupID, &c.Restricted); err != nil {
 			return nil, err
 		}
 		out = append(out, c)
 	}
 	return out, rows.Err()
-}
-
-func (r *iqShowcaseRepository) Maintenance(ctx context.Context, failRetention time.Duration) error {
-	if _, err := r.db.ExecContext(ctx, `
-		DELETE FROM iq_showcase_results WHERE NOT success AND created_at < NOW() - make_interval(secs => $1)`,
-		failRetention.Seconds()); err != nil {
-		return err
-	}
-	_, err := r.db.ExecContext(ctx, iqShowcasePruneCardsSQL+`) x
-		WHERE r.id = x.id AND (x.stale OR x.rn > x.max_cards)`)
-	return err
 }

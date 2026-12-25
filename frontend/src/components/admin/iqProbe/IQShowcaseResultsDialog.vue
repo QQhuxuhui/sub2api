@@ -33,7 +33,8 @@
               <span :class="r.success ? 'text-green-600' : 'text-red-600'">{{ r.success ? t('iqShowcase.admin.success') : t('iqShowcase.admin.failed') }}</span>
               <span>{{ formatDateTime(r.created_at) }}</span>
               <span>{{ r.model }}</span>
-              <span>rev {{ r.config_rev }}</span>
+              <span v-if="r.prompt_rev !== null">{{ t('iqShowcase.version', { n: r.prompt_rev }) }}</span>
+              <span v-if="routeOf(r)">{{ routeOf(r) }}</span>
               <span v-if="r.http_status">HTTP {{ r.http_status }}</span>
               <span>{{ (r.latency_ms / 1000).toFixed(1) }}s</span>
             </div>
@@ -52,6 +53,7 @@ import BaseDialog from '@/components/common/BaseDialog.vue'
 import { iqShowcaseAdminAPI } from '@/api/admin/iqShowcase'
 import type { IQShowcaseItem, IQShowcaseResult } from '@/api/admin/iqShowcase'
 import { iqShowcaseSVGDataURL } from '@/api/iqShowcase'
+import { routeText } from './iqRunDetail'
 import { useAppStore } from '@/stores/app'
 import { extractI18nErrorMessage } from '@/utils/apiError'
 import { formatDateTime } from '@/utils/format'
@@ -72,6 +74,10 @@ const filters = computed(() => [
   { key: 'success' as Filter, label: t('iqShowcase.admin.success') },
   { key: 'failed' as Filter, label: t('iqShowcase.admin.failed') },
 ])
+
+function routeOf(r: IQShowcaseResult) {
+  return routeText(t, { account_name: r.account_name, rule: r.intent_rule, state: r.route_state })
+}
 
 async function load() {
   if (!props.item) return

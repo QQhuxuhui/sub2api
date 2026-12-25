@@ -1,65 +1,76 @@
 <template>
-  <section class="space-y-4">
+  <section class="space-y-3">
     <div class="flex flex-wrap items-center justify-between gap-3">
-      <p class="text-sm text-gray-500 dark:text-gray-400">{{ t('iqShowcase.admin.hint') }}</p>
-      <div class="flex gap-2">
-        <button type="button" class="btn btn-secondary text-sm" @click="load">{{ t('common.refresh') }}</button>
-        <button type="button" class="btn btn-primary text-sm" data-test="iq-showcase-add" @click="openDialog(null)">{{ t('iqShowcase.admin.add') }}</button>
-      </div>
+      <h2 class="text-base font-semibold text-gray-900 dark:text-white">{{ t('iqProbe.scope.group') }}</h2>
+      <button type="button" class="btn btn-primary text-sm" data-test="iq-showcase-add" @click="openDialog(null)">{{ t('iqShowcase.admin.add') }}</button>
     </div>
-
-    <div class="overflow-x-auto rounded-xl border border-gray-200 bg-white dark:border-dark-700 dark:bg-dark-900">
-      <table class="min-w-[960px] w-full text-sm">
+    <div class="card overflow-x-auto">
+      <table class="min-w-full text-sm">
         <thead class="bg-gray-50 text-left text-xs text-gray-500 dark:bg-dark-800 dark:text-gray-400">
           <tr>
-            <th class="px-4 py-2.5 font-semibold">{{ t('iqShowcase.admin.columns.item') }}</th>
-            <th class="px-4 py-2.5 font-semibold">{{ t('iqShowcase.admin.columns.model') }}</th>
-            <th class="px-4 py-2.5 font-semibold">{{ t('iqShowcase.admin.columns.key') }}</th>
-            <th class="px-4 py-2.5 font-semibold">{{ t('iqShowcase.admin.columns.cards') }}</th>
-            <th class="px-4 py-2.5 font-semibold">{{ t('iqShowcase.admin.columns.last') }}</th>
-            <th class="px-4 py-2.5 font-semibold">{{ t('iqShowcase.admin.columns.interval') }}</th>
-            <th class="px-4 py-2.5 font-semibold">{{ t('iqShowcase.admin.columns.enabled') }}</th>
-            <th class="px-4 py-2.5"><span class="sr-only">{{ t('common.actions') }}</span></th>
+            <th v-for="c in columns" :key="c" class="whitespace-nowrap px-3 py-2">{{ t(`iqShowcase.admin.columns.${c}`) }}</th>
+            <th class="px-3 py-2 text-right">{{ t('common.actions') }}</th>
           </tr>
         </thead>
         <tbody class="divide-y divide-gray-100 dark:divide-dark-700">
-          <tr v-if="!loading && items.length === 0">
-            <td colspan="8" class="px-4 py-8 text-center text-gray-500">{{ t('iqShowcase.admin.empty') }}</td>
+          <tr v-if="items.length === 0">
+            <td :colspan="columns.length + 1" class="px-3 py-8 text-center text-gray-500">{{ t('iqShowcase.admin.empty') }}</td>
           </tr>
           <tr v-for="it in items" :key="it.id" :data-test="`iq-showcase-row-${it.id}`" class="hover:bg-gray-50 dark:hover:bg-dark-800">
-            <td class="px-4 py-3">
-              <div class="font-semibold text-gray-800 dark:text-gray-100">{{ it.title }}</div>
-              <div class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">{{ it.group_name || `#${it.group_id}` }}</div>
+            <td class="whitespace-nowrap px-3 py-2">
+              <span class="block font-medium text-gray-900 dark:text-white">{{ it.group_name || `#${it.group_id}` }}</span>
+              <span class="block font-mono text-xs text-gray-500 dark:text-gray-400">{{ it.model }}</span>
+              <span v-if="it.title !== it.model" class="block text-xs text-gray-500 dark:text-gray-400">{{ it.title }}</span>
             </td>
-            <td class="px-4 py-3">
-              <div class="font-mono text-xs text-gray-800 dark:text-gray-100">{{ it.model }}</div>
-              <div class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">{{ t(`iqShowcase.admin.protocols.${it.protocol}`) }}</div>
+            <td class="px-3 py-2"><Toggle :model-value="it.public" :data-test="`iq-showcase-public-${it.id}`" :aria-label="t('iqShowcase.admin.columns.public')" @update:model-value="(v: boolean) => update(it, iqShowcaseAdminAPI.setPublic(it.id, v))" /></td>
+            <td class="whitespace-nowrap px-3 py-2 text-xs">
+              <template v-if="it.key_problem">
+                <IQStatusLight :status="{ tone: 'bad', label: t(`iqShowcase.admin.keyProblem.${it.key_problem}`) }" />
+                <button type="button" :data-test="`iq-showcase-rebind-${it.id}`" class="mt-1 block text-primary-600 hover:underline disabled:opacity-50 dark:text-primary-400" :disabled="busy.has(it.id)" @click="update(it, iqShowcaseAdminAPI.rebindKey(it.id))">{{ t('iqShowcase.admin.rebindKey') }}</button>
+              </template>
+              <span v-else class="font-mono text-gray-500 dark:text-gray-400" :title="it.api_key_name">{{ it.api_key_masked }}</span>
             </td>
-            <td class="px-4 py-3 text-xs">
-              <span v-if="it.api_key_id">{{ it.api_key_name || `#${it.api_key_id}` }} · {{ it.api_key_masked }}</span>
-              <span v-else class="inline-flex items-center gap-1.5 text-red-600 dark:text-red-400" data-test="iq-showcase-key-missing">
-                <span class="h-1.5 w-1.5 rounded-full bg-red-500" aria-hidden="true"></span>{{ t('iqShowcase.admin.keyMissing') }}
-              </span>
+            <td class="px-3 py-2">
+              <div v-if="it.logic_enabled" class="w-36">
+                <div class="mb-1 flex items-center justify-between gap-2">
+                  <span class="font-semibold tabular-nums text-gray-900 dark:text-white">{{ it.score === null ? '—' : iqPoints(it.score) }}</span>
+                  <IQStatusLight :status="logicStatus(it)" :title="it.logic_message" :data-test="`iq-showcase-logic-${it.id}`" />
+                </div>
+                <IQScoreBars compact :trend="it.trend" :threshold="iqThreshold(it)" />
+              </div>
+              <span v-else class="text-xs text-gray-400">{{ t('iqShowcase.admin.off') }}</span>
             </td>
-            <td class="whitespace-nowrap px-4 py-3 text-xs tabular-nums">
-              {{ it.success_cards }} / {{ it.max_cards }}
-              <div v-if="it.recent_failures" class="mt-0.5 text-red-600 dark:text-red-400">{{ t('iqShowcase.admin.recentFailures', { n: it.recent_failures }) }}</div>
+            <td class="whitespace-nowrap px-3 py-2">
+              <IQStatusLight :status="svgStatus(it)" :title="it.last_success === false ? it.last_error : ''" :data-test="`iq-showcase-status-${it.id}`" />
+              <span v-if="it.last_result_at && it.svg_enabled" class="mt-0.5 block text-xs text-gray-500 dark:text-gray-400">{{ formatRelativeTime(it.last_result_at) }}</span>
             </td>
-            <td class="whitespace-nowrap px-4 py-3 text-xs">
-              <span :class="['inline-flex items-center gap-1.5', statusOf(it).text]" :data-test="`iq-showcase-status-${it.id}`" :data-status="statusOf(it).kind">
-                <span :class="['h-1.5 w-1.5 rounded-full', statusOf(it).dot]" aria-hidden="true"></span>{{ statusOf(it).label }}
-              </span>
-            </td>
-            <td class="whitespace-nowrap px-4 py-3 text-xs tabular-nums">{{ t('iqProbe.minutes', { n: it.interval_minutes }) }}</td>
-            <td class="px-4 py-3"><Toggle :model-value="it.enabled" @update:model-value="(v: boolean) => toggle(it, v)" /></td>
-            <td class="whitespace-nowrap px-4 py-3">
-              <div class="flex justify-end gap-1">
-                <button type="button" :data-test="`iq-showcase-run-${it.id}`" class="rounded-lg px-2 py-1 text-primary-700 hover:bg-primary-50 disabled:text-gray-400 disabled:hover:bg-transparent dark:text-primary-300 dark:hover:bg-primary-900/30" :disabled="isRunning(it)" @click="runNow(it)">
-                  {{ t('iqShowcase.admin.runNow') }}
+            <td class="whitespace-nowrap px-3 py-2 text-xs">
+              <template v-if="it.logic_enabled">
+                <IQStatusLight v-if="it.alert_low_enabled || it.alert_invalid_enabled" :status="alertStatus(it)" />
+                <span v-else class="text-gray-400">{{ t('iqProbe.alertState.off') }}</span>
+                <span v-if="it.alert_low_enabled" class="mt-0.5 block text-gray-500 dark:text-gray-400">{{ t('iqShowcase.admin.lowLine', { n: iqPoints(it.alert_threshold) }) }}</span>
+                <button
+                  v-else-if="it.suggestion.threshold !== null"
+                  type="button"
+                  :data-test="`iq-showcase-adopt-${it.id}`"
+                  class="mt-0.5 block text-primary-600 hover:underline disabled:opacity-50 dark:text-primary-400"
+                  :disabled="busy.has(it.id)"
+                  @click="update(it, iqShowcaseAdminAPI.adoptThreshold(it))"
+                >
+                  {{ t('iqShowcase.admin.adopt', { n: iqPoints(it.suggestion.threshold) }) }}
                 </button>
-                <button type="button" class="rounded-lg px-2 py-1 text-primary-700 hover:bg-primary-50 dark:text-primary-300 dark:hover:bg-primary-900/30" @click="openResults(it)">{{ t('iqShowcase.admin.results') }}</button>
-                <button type="button" class="rounded-lg px-2 py-1 text-primary-700 hover:bg-primary-50 dark:text-primary-300 dark:hover:bg-primary-900/30" @click="openDialog(it)">{{ t('common.edit') }}</button>
-                <button type="button" class="rounded-lg px-2 py-1 text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-900/30" @click="remove(it)">{{ t('common.delete') }}</button>
+                <span v-else class="mt-0.5 block text-gray-400">{{ it.suggestion.note === 'baseline_too_low' ? t('iqShowcase.admin.baselineLow') : t('iqShowcase.admin.collecting', { n: it.suggestion.rounds, total: it.suggestion.needed }) }}</span>
+              </template>
+              <span v-else class="text-gray-400">—</span>
+            </td>
+            <td class="px-3 py-2"><Toggle :model-value="it.enabled" :data-test="`iq-showcase-enabled-${it.id}`" :aria-label="t('iqShowcase.admin.columns.enabled')" @update:model-value="(v: boolean) => update(it, iqShowcaseAdminAPI.setEnabled(it.id, v))" /></td>
+            <td class="whitespace-nowrap px-3 py-2 text-right">
+              <div class="flex justify-end gap-3">
+                <button v-if="it.logic_enabled" type="button" :data-test="`iq-showcase-run-logic-${it.id}`" :class="link" :disabled="it.running_check !== ''" @click="runNow(it, 'logic')">{{ t('iqShowcase.admin.runLogic') }}</button>
+                <button v-if="it.svg_enabled" type="button" :data-test="`iq-showcase-run-svg-${it.id}`" :class="link" :disabled="it.running_check !== ''" @click="runNow(it, 'svg')">{{ t('iqShowcase.admin.runSvg') }}</button>
+                <button type="button" :class="link" @click="results = it">{{ t('iqShowcase.admin.results') }}</button>
+                <button type="button" :data-test="`iq-showcase-edit-${it.id}`" :class="link" @click="openDialog(it)">{{ t('common.edit') }}</button>
+                <button type="button" class="text-red-600 hover:underline dark:text-red-400" @click="remove(it)">{{ t('common.delete') }}</button>
               </div>
             </td>
           </tr>
@@ -67,99 +78,84 @@
       </table>
     </div>
 
-    <IQShowcaseItemDialog :show="dialog.show" :editing="dialog.editing" :groups="groups" @close="dialog.show = false" @saved="onSaved" />
-    <IQShowcaseResultsDialog :show="resultsDialog.show" :item="resultsDialog.item" @close="resultsDialog.show = false" />
+    <IQShowcaseItemDialog :show="dialog.show" :editing="dialog.editing" :groups="groups" :sets="sets" @close="dialog.show = false" @saved="onSaved" />
+    <IQShowcaseResultsDialog :show="results !== null" :item="results" @close="results = null" />
   </section>
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Toggle from '@/components/common/Toggle.vue'
+import IQScoreBars from '@/components/iq/IQScoreBars.vue'
+import IQStatusLight from '@/components/iq/IQStatusLight.vue'
+import { iqPoints, iqThreshold } from '@/components/iq/iqStatus'
+import type { IQStatus } from '@/components/iq/iqStatus'
 import IQShowcaseItemDialog from './IQShowcaseItemDialog.vue'
 import IQShowcaseResultsDialog from './IQShowcaseResultsDialog.vue'
+import { iqLogicStatus, iqSVGStatus } from './iqItemStatus'
 import { iqShowcaseAdminAPI } from '@/api/admin/iqShowcase'
-import type { IQShowcaseItem } from '@/api/admin/iqShowcase'
+import type { IQShowcaseCheck, IQShowcaseItem } from '@/api/admin/iqShowcase'
+import type { IQProbeQuestionSet } from '@/api/admin/iqProbe'
 import { useAppStore } from '@/stores/app'
 import { extractI18nErrorMessage } from '@/utils/apiError'
 import { formatRelativeTime } from '@/utils/format'
 
-defineProps<{ groups: Array<{ id: number; name: string; platform: string }> }>()
+const props = defineProps<{
+  items: IQShowcaseItem[]
+  groups: Array<{ id: number; name: string; platform: string }>
+  sets: IQProbeQuestionSet[]
+}>()
+/** Asks the page to load the items again. */
+const emit = defineEmits<{ changed: [] }>()
 
 const { t } = useI18n()
 const appStore = useAppStore()
-const items = ref<IQShowcaseItem[]>([])
-const loading = ref(false)
+const columns = ['target', 'public', 'key', 'score', 'drawing', 'alert', 'enabled']
+const link = 'text-primary-600 hover:underline disabled:opacity-50 dark:text-primary-400'
 const dialog = reactive<{ show: boolean; editing: IQShowcaseItem | null }>({ show: false, editing: null })
-const resultsDialog = reactive<{ show: boolean; item: IQShowcaseItem | null }>({ show: false, item: null })
+const results = ref<IQShowcaseItem | null>(null)
+const busy = reactive(new Set<number>())
 let pollTimer: ReturnType<typeof setInterval> | null = null
 
+const logicStatus = (it: IQShowcaseItem) => iqLogicStatus(t, it)
+const svgStatus = (it: IQShowcaseItem) => iqSVGStatus(t, it)
 
-function errorText(err: unknown) {
-  return extractI18nErrorMessage(err, t, 'iqShowcase.errors', t('common.error'))
+function alertStatus(it: IQShowcaseItem): IQStatus {
+  return { tone: { ok: 'good', low: 'low', invalid: 'bad' }[it.alert_state] as IQStatus['tone'], label: t(`iqProbe.alertState.${it.alert_state}`) }
 }
 
-function isRunning(it: IQShowcaseItem) {
-  return it.lease_until !== null && new Date(it.lease_until).getTime() > Date.now()
+function showError(err: unknown) {
+  appStore.showError(extractI18nErrorMessage(err, t, 'iqShowcase.errors', t('common.error')))
 }
 
-type ItemStatus = { kind: 'running' | 'ok' | 'failed' | 'none'; label: string; text: string; dot: string }
-
-// Running wins over the last result; an item that never ran shows a dash.
-function statusOf(it: IQShowcaseItem): ItemStatus {
-  if (isRunning(it)) {
-    return { kind: 'running', label: t('iqShowcase.admin.statusRunning'), text: 'text-primary-700 dark:text-primary-300', dot: 'bg-primary-500' }
-  }
-  if (it.last_result_at) {
-    const time = formatRelativeTime(it.last_result_at)
-    return it.last_success
-      ? { kind: 'ok', label: t('iqShowcase.admin.statusOk', { time }), text: 'text-green-700 dark:text-green-400', dot: 'bg-green-500' }
-      : { kind: 'failed', label: t('iqShowcase.admin.statusFailed', { time }), text: 'text-red-600 dark:text-red-400', dot: 'bg-red-500' }
-  }
-  return { kind: 'none', label: '—', text: 'text-gray-400', dot: 'bg-gray-300 dark:bg-dark-500' }
-}
-
-async function load() {
-  loading.value = true
+/** Every change ends with a reload, because it can also change scores and alerts. */
+async function update(it: IQShowcaseItem, request: Promise<unknown>) {
+  busy.add(it.id)
   try {
-    items.value = (await iqShowcaseAdminAPI.listItems()).data ?? []
-    if (items.value.some(isRunning)) startPolling()
-    else stopPolling()
+    await request
   } catch (err) {
-    appStore.showError(errorText(err))
+    showError(err)
   } finally {
-    loading.value = false
+    busy.delete(it.id)
+    emit('changed')
   }
 }
 
-async function toggle(it: IQShowcaseItem, enabled: boolean) {
+async function runNow(it: IQShowcaseItem, check: IQShowcaseCheck) {
   try {
-    Object.assign(it, (await iqShowcaseAdminAPI.setEnabled(it.id, enabled)).data)
-  } catch (err) {
-    appStore.showError(errorText(err))
-  }
-}
-
-async function runNow(it: IQShowcaseItem) {
-  try {
-    await iqShowcaseAdminAPI.runItem(it.id)
+    await iqShowcaseAdminAPI.runItem(it.id, check)
     appStore.showSuccess(t('iqShowcase.admin.runStarted'))
-    await load()
-    startPolling()
   } catch (err) {
-    appStore.showError(errorText(err))
+    showError(err)
+  } finally {
+    emit('changed')
   }
 }
 
 async function remove(it: IQShowcaseItem) {
-  if (!confirm(t('iqShowcase.admin.confirmDelete', { title: it.title }))) return
-  try {
-    await iqShowcaseAdminAPI.removeItem(it.id)
-    appStore.showSuccess(t('iqShowcase.admin.deleted'))
-    await load()
-  } catch (err) {
-    appStore.showError(errorText(err))
-  }
+  if (!confirm(t('iqShowcase.admin.confirmDelete', { title: `${it.group_name} / ${it.title}` }))) return
+  await update(it, iqShowcaseAdminAPI.removeItem(it.id))
 }
 
 function openDialog(it: IQShowcaseItem | null) {
@@ -167,19 +163,9 @@ function openDialog(it: IQShowcaseItem | null) {
   dialog.show = true
 }
 
-function openResults(it: IQShowcaseItem) {
-  resultsDialog.item = it
-  resultsDialog.show = true
-}
-
 function onSaved() {
   dialog.show = false
-  void load()
-}
-
-function startPolling() {
-  if (pollTimer) return
-  pollTimer = setInterval(() => void load(), 5000)
+  emit('changed')
 }
 
 function stopPolling() {
@@ -187,6 +173,15 @@ function stopPolling() {
   pollTimer = null
 }
 
-onMounted(load)
+watch(
+  () => props.items.some((it) => it.running_check !== ''),
+  (running) => {
+    if (!running) stopPolling()
+    else if (!pollTimer) pollTimer = setInterval(() => emit('changed'), 5000)
+  },
+  { immediate: true },
+)
 onBeforeUnmount(stopPolling)
+
+defineExpose({ add: () => openDialog(null) })
 </script>

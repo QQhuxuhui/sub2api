@@ -9,6 +9,10 @@ const api = vi.hoisted(() => ({
   matrix: vi.fn(), listRuns: vi.fn(), getRun: vi.fn(), listRunAnswers: vi.fn(), getAnswer: vi.fn(),
 }))
 const admin = vi.hoisted(() => ({ getAllIncludingInactive: vi.fn(), listAccounts: vi.fn(), getAvailableModels: vi.fn() }))
+const showcase = vi.hoisted(() => ({
+  listItems: vi.fn(), overview: vi.fn(), cards: vi.fn(), listPrompts: vi.fn(), listRuns: vi.fn(), listAnswers: vi.fn(), keyOptions: vi.fn(), models: vi.fn(),
+}))
+const nav = vi.hoisted(() => ({ route: { query: {} as Record<string, string> }, replace: vi.fn() }))
 const toast = vi.hoisted(() => ({ showSuccess: vi.fn(), showError: vi.fn() }))
 
 vi.mock('vue-i18n', async () => {
@@ -19,6 +23,15 @@ vi.mock('vue-i18n', async () => {
   }
 })
 vi.mock('@/api/admin/iqProbe', () => ({ iqProbeAPI: api, default: api }))
+vi.mock('@/api/admin/iqShowcase', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/api/admin/iqShowcase')>()
+  return { ...actual, iqShowcaseAdminAPI: showcase }
+})
+vi.mock('vue-router', async () => {
+  const { reactive } = await vi.importActual<typeof import('vue')>('vue')
+  nav.route = reactive(nav.route)
+  return { useRoute: () => nav.route, useRouter: () => ({ replace: nav.replace }) }
+})
 vi.mock('@/api/admin', () => ({
   adminAPI: {
     groups: { getAllIncludingInactive: admin.getAllIncludingInactive },
@@ -37,20 +50,36 @@ const monitor = {
   trend: [{ at: '2026-10-26T07:00:00Z', score: 0.9, status: 'scored' }, { at: '2026-10-26T08:00:00Z', score: 0.5, status: 'scored' }],
 }
 
-async function mountView() {
+let mounted: { unmount: () => void } | null = null
+
+async function mountView(tab = 'monitors') {
+  nav.route.query = tab ? { tab } : {}
   const wrapper = mount(IQProbeView, {
     global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, BaseDialog: { props: ['show'], template: '<div v-if="show"><slot /><slot name="footer" /></div>' } } },
   })
+  mounted = wrapper
   await flushPromises()
   return wrapper
 }
 
 describe('IQProbeView', () => {
-  afterEach(() => vi.useRealTimers())
+  // They share one reactive route, so a view left mounted would follow the next test.
+  afterEach(() => {
+    mounted?.unmount()
+    vi.useRealTimers()
+  })
   beforeEach(() => {
     Object.values(api).forEach((fn) => fn.mockReset())
     Object.values(admin).forEach((fn) => fn.mockReset())
     Object.values(toast).forEach((fn) => fn.mockReset())
+    Object.values(showcase).forEach((fn) => fn.mockReset())
+    nav.replace.mockReset().mockImplementation(async (to: { query: Record<string, string> }) => { nav.route.query = to.query })
+    showcase.listItems.mockResolvedValue({ data: [] })
+    showcase.overview.mockResolvedValue({ data: [] })
+    showcase.listPrompts.mockResolvedValue({ data: [{ rev: 1, prompt: 'draw', created_at: '' }] })
+    showcase.keyOptions.mockResolvedValue({ data: [] })
+    showcase.models.mockResolvedValue({ data: { models: [] } })
+    showcase.listRuns.mockResolvedValue({ data: { items: [], total: 0 } })
     admin.getAllIncludingInactive.mockResolvedValue([{ id: 4, name: '组4', platform: 'openai' }])
     admin.listAccounts.mockResolvedValue({ items: [
       { id: 42, name: 'cpa-codex', platform: 'openai', type: 'apikey', status: 'active' },
@@ -76,7 +105,6 @@ describe('IQProbeView', () => {
     await flushPromises()
     expect(api.runMonitor).toHaveBeenCalledWith(9)
     expect(wrapper.get('[data-test="iq-monitor-run-9"]').attributes('disabled')).toBeDefined()
-    wrapper.unmount()
   })
 
   it('unlocks a completed manual round even when an edit leaves last_run_at unchanged', async () => {
@@ -85,43 +113,35 @@ describe('IQProbeView', () => {
     api.getRun.mockResolvedValueOnce({ data: { id: 77, status: 'running' } })
       .mockResolvedValue({ data: { id: 77, status: 'scored' } })
     const wrapper = await mountView()
-    try {
-      await wrapper.get('[data-test="iq-monitor-run-9"]').trigger('click')
-      await flushPromises()
-      api.listMonitors.mockResolvedValue({ data: [{ ...monitor, model: 'changed-model', enabled: false }] })
-      await vi.advanceTimersByTimeAsync(5000)
-      await flushPromises()
-      expect(wrapper.get('[data-test="iq-monitor-run-9"]').attributes('disabled')).toBeDefined()
-      await vi.advanceTimersByTimeAsync(5000)
-      await flushPromises()
-      expect(api.getRun).toHaveBeenCalledWith(77)
-      expect(wrapper.get('[data-test="iq-monitor-run-9"]').attributes('disabled')).toBeUndefined()
-      const calls = api.listMonitors.mock.calls.length
-      await vi.advanceTimersByTimeAsync(10000)
-      expect(api.listMonitors).toHaveBeenCalledTimes(calls)
-    } finally {
-      wrapper.unmount()
-    }
+    await wrapper.get('[data-test="iq-monitor-run-9"]').trigger('click')
+    await flushPromises()
+    api.listMonitors.mockResolvedValue({ data: [{ ...monitor, model: 'changed-model', enabled: false }] })
+    await vi.advanceTimersByTimeAsync(5000)
+    await flushPromises()
+    expect(wrapper.get('[data-test="iq-monitor-run-9"]').attributes('disabled')).toBeDefined()
+    await vi.advanceTimersByTimeAsync(5000)
+    await flushPromises()
+    expect(api.getRun).toHaveBeenCalledWith(77)
+    expect(wrapper.get('[data-test="iq-monitor-run-9"]').attributes('disabled')).toBeUndefined()
+    const calls = api.listMonitors.mock.calls.length
+    await vi.advanceTimersByTimeAsync(10000)
+    expect(api.listMonitors).toHaveBeenCalledTimes(calls)
   })
 
   it('loads the final score after observing the round complete', async () => {
     vi.useFakeTimers()
     api.runMonitor.mockResolvedValue({ data: { started: true, run_id: 77 } })
     const wrapper = await mountView()
-    try {
-      await wrapper.get('[data-test="iq-monitor-run-9"]').trigger('click')
-      await flushPromises()
-      api.getRun.mockImplementation(async () => {
-        api.listMonitors.mockResolvedValue({ data: [{ ...monitor, last_score: 1, last_status: 'scored' }] })
-        return { data: { id: 77, status: 'scored' } }
-      })
-      await vi.advanceTimersByTimeAsync(5000)
-      await flushPromises()
-      expect(wrapper.get('[data-test="iq-monitor-row-9"]').text()).toContain('100%')
-      expect(wrapper.get('[data-test="iq-monitor-run-9"]').attributes('disabled')).toBeUndefined()
-    } finally {
-      wrapper.unmount()
-    }
+    await wrapper.get('[data-test="iq-monitor-run-9"]').trigger('click')
+    await flushPromises()
+    api.getRun.mockImplementation(async () => {
+      api.listMonitors.mockResolvedValue({ data: [{ ...monitor, last_score: 1, last_status: 'scored' }] })
+      return { data: { id: 77, status: 'scored' } }
+    })
+    await vi.advanceTimersByTimeAsync(5000)
+    await flushPromises()
+    expect(wrapper.get('[data-test="iq-monitor-row-9"]').text()).toContain('100%')
+    expect(wrapper.get('[data-test="iq-monitor-run-9"]').attributes('disabled')).toBeUndefined()
   })
 
   it('keeps polling after a run lookup fails and unlocks on retry', async () => {
@@ -130,18 +150,14 @@ describe('IQProbeView', () => {
     api.getRun.mockRejectedValueOnce(new Error('temporary failure'))
       .mockResolvedValue({ data: { id: 77, status: 'invalid' } })
     const wrapper = await mountView()
-    try {
-      await wrapper.get('[data-test="iq-monitor-run-9"]').trigger('click')
-      await flushPromises()
-      await vi.advanceTimersByTimeAsync(5000)
-      await flushPromises()
-      expect(wrapper.get('[data-test="iq-monitor-run-9"]').attributes('disabled')).toBeDefined()
-      await vi.advanceTimersByTimeAsync(5000)
-      await flushPromises()
-      expect(wrapper.get('[data-test="iq-monitor-run-9"]').attributes('disabled')).toBeUndefined()
-    } finally {
-      wrapper.unmount()
-    }
+    await wrapper.get('[data-test="iq-monitor-run-9"]').trigger('click')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(5000)
+    await flushPromises()
+    expect(wrapper.get('[data-test="iq-monitor-run-9"]').attributes('disabled')).toBeDefined()
+    await vi.advanceTimersByTimeAsync(5000)
+    await flushPromises()
+    expect(wrapper.get('[data-test="iq-monitor-run-9"]').attributes('disabled')).toBeUndefined()
   })
 
   it('applies completion when polling requests take longer than the interval', async () => {
@@ -151,15 +167,11 @@ describe('IQProbeView', () => {
       setTimeout(() => resolve({ data: { id: 77, status: 'scored' } }), 6000)
     }))
     const wrapper = await mountView()
-    try {
-      await wrapper.get('[data-test="iq-monitor-run-9"]').trigger('click')
-      await flushPromises()
-      await vi.advanceTimersByTimeAsync(11000)
-      await flushPromises()
-      expect(wrapper.get('[data-test="iq-monitor-run-9"]').attributes('disabled')).toBeUndefined()
-    } finally {
-      wrapper.unmount()
-    }
+    await wrapper.get('[data-test="iq-monitor-run-9"]').trigger('click')
+    await flushPromises()
+    await vi.advanceTimersByTimeAsync(11000)
+    await flushPromises()
+    expect(wrapper.get('[data-test="iq-monitor-run-9"]').attributes('disabled')).toBeUndefined()
   })
 
   it('creates one monitor per picked account from a group', async () => {
@@ -312,6 +324,8 @@ describe('IQProbeView', () => {
     const wrapper = await mountView()
     await wrapper.get('[data-test="iq-tab-runs"]').trigger('click')
     await flushPromises()
+    await wrapper.get('[data-test="iq-runs-scope-account"]').trigger('click')
+    await flushPromises()
 
     await wrapper.get('[data-test="iq-run-row-77"]').trigger('click')
     await flushPromises()
@@ -323,5 +337,85 @@ describe('IQProbeView', () => {
     expect(answer.text()).toContain('gpt-5.4-mini')
     expect(answer.get('details').attributes('open')).toBeDefined()
     expect(answer.get('pre').text()).toContain('答案：144')
+  })
+
+  const groupItem = {
+    id: 5, group_id: 4, group_name: '组4', title: 'gpt-x', model: 'gpt-x', enabled: true, public: true, svg_enabled: true, logic_enabled: true,
+    key_problem: '', running_check: '', logic_status: 'scored', logic_message: '', score: 0.9, score_at: '2026-12-25T08:00:00Z', trend: [],
+    last_success: true, last_result_at: null, last_error: '', alert_low_enabled: false, alert_invalid_enabled: true, alert_threshold: 0.7, alert_state: 'ok',
+    suggestion: { rounds: 3, needed: 20, threshold: null, note: 'collecting' }, cards: [], routes: [],
+  }
+  const groupRun = {
+    id: 88, item_id: 5, group_id: 4, model: 'gpt-x', set_name: '内置', trigger: 'schedule', status: 'scored', score: 1, total_count: 1, correct_count: 1,
+    wrong_count: 0, format_error_count: 0, error_count: 0, input_tokens: 10, output_tokens: 5, message: '', routes: [], item_title: 'gpt-x', group_name: '组4',
+    started_at: new Date().toISOString(), finished_at: '',
+  }
+
+  it('opens on the overview, counts groups and accounts together and filters both', async () => {
+    showcase.overview.mockResolvedValue({ data: [groupItem, { ...groupItem, id: 6, key_problem: 'expired' }] })
+    const wrapper = await mountView('')
+    expect(wrapper.get('[data-test="iq-health-good"]').text()).toContain('1')
+    expect(wrapper.get('[data-test="iq-health-bad"]').text()).toContain('1')
+    expect(wrapper.get('[data-test="iq-health-low"]').text()).toContain('1') // the account monitor
+    await wrapper.get('[data-test="iq-health-low"]').trigger('click')
+    expect(wrapper.find('[data-test="iq-overview-item-5"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="iq-overview-account-9"]').exists()).toBe(true)
+    await wrapper.get('[data-test="iq-health-bad"]').trigger('click')
+    expect(wrapper.get('[data-test="iq-overview-item-6"]').text()).toContain('iqShowcase.admin.keyProblem.expired')
+    expect(wrapper.find('[data-test="iq-overview-account-9"]').exists()).toBe(false)
+  })
+
+  it('goes from a group on the overview to its answers, with routes and without a cost', async () => {
+    showcase.overview.mockResolvedValue({ data: [groupItem] })
+    showcase.listItems.mockResolvedValue({ data: [groupItem] })
+    showcase.listRuns.mockResolvedValue({ data: { items: [groupRun], total: 1 } })
+    showcase.listAnswers.mockResolvedValue({ data: [
+      { id: 3, question_id: 1, question_title: '题一', expected_answer: '1', judge_type: 'exact', verdict: 'correct', extracted_answer: '1', response_text: '答案：1',
+        error_message: '', response_model: 'gpt-x', input_tokens: 1, output_tokens: 1, reasoning_tokens: 0, latency_ms: 1, first_token_ms: 1,
+        account_name: 'acc-42', intent_rule: '', route_state: 'resolved' },
+    ] })
+    const wrapper = await mountView('')
+    await wrapper.get('[data-test="iq-overview-runs-5"]').trigger('click')
+    await flushPromises()
+    expect(nav.route.query.tab).toBe('runs')
+    expect(showcase.listRuns).toHaveBeenLastCalledWith(expect.objectContaining({ item_id: 5 }))
+    await wrapper.get('[data-test="iq-run-row-88"]').trigger('click')
+    await flushPromises()
+    expect(showcase.listAnswers).toHaveBeenCalledWith(88)
+    expect(wrapper.get('[data-test="iq-run-answer-3"] [data-role="route"]').text()).toContain('acc-42 · iqProbe.route.noRule')
+    expect(wrapper.text()).not.toContain('iqProbe.detail.cost')
+    expect(wrapper.text()).not.toContain('iqProbe.detail.upstreamModel')
+  })
+
+  it('says why a round has no answers', async () => {
+    showcase.listAnswers.mockResolvedValue({ data: [] })
+    const old = new Date(Date.now() - 8 * 86_400_000).toISOString()
+    showcase.listRuns.mockResolvedValue({ data: { items: [
+      { ...groupRun, id: 1, started_at: old }, { ...groupRun, id: 2, status: 'skipped' }, { ...groupRun, id: 3 },
+    ], total: 3 } })
+    const wrapper = await mountView('runs')
+    const reasons = []
+    for (const id of [1, 2, 3]) {
+      await wrapper.get(`[data-test="iq-run-row-${id}"]`).trigger('click')
+      await flushPromises()
+      reasons.push(wrapper.get('[data-test="iq-run-no-answers"]').text().split(':')[0])
+    }
+    expect(reasons).toEqual(['iqProbe.runDialog.empty.expired', 'iqProbe.runDialog.empty.skipped', 'iqProbe.runDialog.empty.none'])
+  })
+
+  it('marks the built-in set and offers no way to delete it', async () => {
+    api.listSets.mockResolvedValue({ data: [{ ...set, builtin: true }] })
+    const wrapper = await mountView('sets')
+    expect(wrapper.find('[data-role="builtin"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="iq-set-delete"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="iq-prompt-card"]').text()).toContain('draw')
+  })
+
+  it('opens the group dialog from an empty overview', async () => {
+    const wrapper = await mountView('')
+    await wrapper.get('[data-test="iq-overview-add"]').trigger('click')
+    await flushPromises()
+    expect(nav.route.query.tab).toBe('monitors')
+    expect(wrapper.find('[data-test="iq-showcase-group"]').exists()).toBe(true)
   })
 })

@@ -3,15 +3,16 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import IQShowcaseItemDialog from '../IQShowcaseItemDialog.vue'
 
-const { keyOptions, createItem, updateItem } = vi.hoisted(() => ({
+const { keyOptions, models, createItem, updateItem } = vi.hoisted(() => ({
   keyOptions: vi.fn(),
+  models: vi.fn(),
   createItem: vi.fn(),
   updateItem: vi.fn(),
 }))
 
 vi.mock('@/api/admin/iqShowcase', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/admin/iqShowcase')>()
-  return { ...actual, iqShowcaseAdminAPI: { keyOptions, createItem, updateItem } }
+  return { ...actual, iqShowcaseAdminAPI: { keyOptions, models, createItem, updateItem } }
 })
 
 vi.mock('@/stores/app', () => ({
@@ -20,7 +21,7 @@ vi.mock('@/stores/app', () => ({
 
 vi.mock('vue-i18n', async (importOriginal) => {
   const actual = await importOriginal<typeof import('vue-i18n')>()
-  return { ...actual, useI18n: () => ({ t: (key: string) => key }) }
+  return { ...actual, useI18n: () => ({ t: (key: string, p?: Record<string, unknown>) => (p ? `${key}:${JSON.stringify(p)}` : key) }) }
 })
 
 const groups = [
@@ -28,9 +29,14 @@ const groups = [
   { id: 7, name: 'claude', platform: 'anthropic' },
 ]
 
+const sets = [
+  { id: 1, name: 'built in', builtin: true, enabled_count: 10 },
+  { id: 8, name: 'own', builtin: false, enabled_count: 4 },
+]
+
 function mountDialog(editing: Record<string, unknown> | null = null) {
   return mount(IQShowcaseItemDialog, {
-    props: { show: true, editing: editing as never, groups },
+    props: { show: true, editing: editing as never, groups, sets: sets as never },
     global: {
       stubs: {
         BaseDialog: { template: '<div><slot /><slot name="footer" /></div>' },
@@ -45,6 +51,8 @@ describe('IQShowcaseItemDialog', () => {
     vi.clearAllMocks()
     keyOptions.mockResolvedValue({ data: [{ id: 9, name: 'probe', masked: 'sk-…ABCD', status: 'active', user_email: 'a@b.c' }] })
     createItem.mockResolvedValue({ data: {} })
+    updateItem.mockResolvedValue({ data: {} })
+    models.mockResolvedValue({ data: { models: [{ model: 'gpt-top', requests: 9 }, { model: 'gpt-next', requests: 2 }] } })
   })
 
   it('loads masked keys for the picked group and presets the protocol', async () => {
@@ -58,52 +66,101 @@ describe('IQShowcaseItemDialog', () => {
     expect((wrapper.find('[data-test="iq-showcase-protocol"]').element as HTMLSelectElement).value).toBe('anthropic_messages')
   })
 
-  it('saves the form and drops reasoning effort for non-OpenAI protocols', async () => {
+  it('needs only a group and a model, and leaves the key to the server', async () => {
     const wrapper = mountDialog()
-    await wrapper.find('[data-test="iq-showcase-title"]').setValue('pelican')
-    await wrapper.find('[data-test="iq-showcase-group"]').setValue(7)
+    await wrapper.find('[data-test="iq-showcase-group"]').setValue(4)
     await flushPromises()
-    await wrapper.find('[data-test="iq-showcase-key"]').setValue(9)
-    await wrapper.find('[data-test="iq-showcase-model"]').setValue('claude-x')
-    await wrapper.find('[data-test="iq-showcase-prompt"]').setValue('draw a pelican as SVG')
+    expect((wrapper.find('[data-test="iq-showcase-model"]').element as HTMLInputElement).value).toBe('gpt-top')
     await wrapper.find('[data-test="iq-showcase-save"]').trigger('click')
     await flushPromises()
-    expect(createItem).toHaveBeenCalledTimes(1)
     const input = createItem.mock.calls[0][0]
-    expect(input).toMatchObject({ title: 'pelican', group_id: 7, api_key_id: 9, protocol: 'anthropic_messages', model: 'claude-x', reasoning_effort: '' })
+    expect(input).toMatchObject({
+      title: '', group_id: 4, model: 'gpt-top', protocol: 'openai_responses', public: true, use_global_prompt: true,
+      logic_enabled: true, logic_set_id: 0, logic_interval_minutes: 10, svg_enabled: true, interval_minutes: 10,
+    })
+    expect(input).not.toHaveProperty('api_key_id')
+    expect(input).not.toHaveProperty('prompt')
     expect(wrapper.emitted('saved')).toBeTruthy()
   })
 
-  const existing = {
-    id: 3, title: 'pelican', group_id: 4, api_key_id: 9, protocol: 'openai_responses', model: 'gpt-x', prompt: 'draw',
-    reasoning_effort: '', max_output_tokens: 0, interval_minutes: 60, max_cards: 12, enabled: true, sort_order: 0,
-  }
-
-  it('folds the advanced fields for new items and opens them when an item uses one', async () => {
-    const created = mountDialog()
+  it('clears the model on a group change and ignores the late answer for the old group', async () => {
+    let answerOld!: (v: unknown) => void
+    models.mockImplementation((id: number) => (id === 4 ? new Promise((resolve) => { answerOld = resolve }) : Promise.resolve({ data: { models: [{ model: 'claude-top', requests: 1 }] } })))
+    const wrapper = mountDialog()
+    const model = () => (wrapper.find('[data-test="iq-showcase-model"]').element as HTMLInputElement).value
+    await wrapper.find('[data-test="iq-showcase-group"]').setValue(4)
+    await wrapper.find('[data-test="iq-showcase-model"]').setValue('typed')
+    await wrapper.find('[data-test="iq-showcase-group"]').setValue(7)
     await flushPromises()
-    expect((created.find('[data-test="iq-showcase-advanced"]').element as HTMLDetailsElement).open).toBe(false)
-
-    const plain = mountDialog(existing)
+    expect(model()).toBe('claude-top')
+    answerOld({ data: { models: [{ model: 'gpt-top', requests: 9 }] } })
     await flushPromises()
-    expect((plain.find('[data-test="iq-showcase-advanced"]').element as HTMLDetailsElement).open).toBe(false)
-
-    const tuned = mountDialog({ ...existing, max_output_tokens: 4000 })
-    await flushPromises()
-    expect((tuned.find('[data-test="iq-showcase-advanced"]').element as HTMLDetailsElement).open).toBe(true)
+    expect(model()).toBe('claude-top')
+    expect(wrapper.find('[data-test="iq-showcase-models"]').text()).not.toContain('gpt-top')
   })
 
-  it('still saves the advanced fields while the section is folded', async () => {
-    updateItem.mockResolvedValue({ data: {} })
-    const wrapper = mountDialog({ ...existing, reasoning_effort: 'high', sort_order: 2 })
+  it('does not replace a model typed while the candidates load', async () => {
+    let answer!: (v: unknown) => void
+    models.mockReturnValue(new Promise((resolve) => { answer = resolve }))
+    const wrapper = mountDialog()
+    await wrapper.find('[data-test="iq-showcase-group"]').setValue(4)
+    await wrapper.find('[data-test="iq-showcase-model"]').setValue('typed')
+    answer({ data: { models: [{ model: 'gpt-top', requests: 9 }] } })
     await flushPromises()
-    const details = wrapper.find('[data-test="iq-showcase-advanced"]')
-    ;(details.element as HTMLDetailsElement).open = false
-    await details.trigger('toggle')
+    expect((wrapper.find('[data-test="iq-showcase-model"]').element as HTMLInputElement).value).toBe('typed')
+  })
+
+  it('estimates the billed requests as intervals and questions change', async () => {
+    const wrapper = mountDialog()
+    const estimate = () => wrapper.find('[data-test="iq-showcase-estimate"]').text()
+    expect(estimate()).toContain('1584')
+    await wrapper.find('[data-test="iq-showcase-set"]').setValue(8)
+    expect(estimate()).toContain('720')
+    await wrapper.find('[data-test="iq-showcase-logic-interval"]').setValue(60)
+    expect(estimate()).toContain('240')
+  })
+
+  const existing = {
+    id: 3, title: 'pelican', group_id: 4, group_platform: 'openai', api_key_id: 9, api_key_name: 'probe', api_key_masked: 'sk-…ABCD', protocol: 'openai_responses',
+    model: 'gpt-x', prompt: 'draw', prompt_rev: null, reasoning_effort: '', max_output_tokens: 0, svg_enabled: true, interval_minutes: 60, max_cards: 12,
+    enabled: true, public: false, sort_order: 0, logic_enabled: true, logic_set_id: 0, logic_interval_minutes: 10, alert_low_enabled: true,
+    alert_invalid_enabled: true, alert_threshold: 0.725, alert_low_rounds: 2, alert_invalid_rounds: 3,
+  }
+  const plain = { ...existing, title: 'gpt-x', prompt_rev: 2, interval_minutes: 10, public: true, alert_low_enabled: false, alert_threshold: 0.7 }
+  const isOpen = (w: ReturnType<typeof mountDialog>) => (w.find('[data-test="iq-showcase-advanced"]').element as HTMLDetailsElement).open
+
+  it('folds the advanced fields unless an item uses one', async () => {
+    expect(isOpen(mountDialog())).toBe(false)
+    expect(isOpen(mountDialog(plain))).toBe(false)
+    expect(isOpen(mountDialog({ ...plain, max_output_tokens: 4000 }))).toBe(true)
+    expect(isOpen(mountDialog({ ...plain, prompt_rev: null }))).toBe(true)
+    expect(isOpen(mountDialog({ ...plain, protocol: 'openai_chat' }))).toBe(true)
+  })
+
+  it('sends neither the key nor a rounded threshold when they were not touched', async () => {
+    const wrapper = mountDialog(existing)
+    await flushPromises()
     await wrapper.find('[data-test="iq-showcase-max-tokens"]').setValue(900)
     await wrapper.find('[data-test="iq-showcase-save"]').trigger('click')
     await flushPromises()
-    expect(updateItem).toHaveBeenCalledWith(3, expect.objectContaining({ reasoning_effort: 'high', max_output_tokens: 900, sort_order: 2 }))
+    const [id, input] = updateItem.mock.calls[0]
+    expect(id).toBe(3)
+    expect(input).toMatchObject({ max_output_tokens: 900, title: 'pelican', use_global_prompt: false, prompt: 'draw', public: false })
+    expect(input).not.toHaveProperty('api_key_id')
+    expect(input).not.toHaveProperty('alert_threshold')
+  })
+
+  it('drops reasoning effort for protocols without it', async () => {
+    const wrapper = mountDialog({ ...plain, protocol: 'anthropic_messages', reasoning_effort: 'high' })
+    await wrapper.find('[data-test="iq-showcase-save"]').trigger('click')
+    await flushPromises()
+    expect(updateItem.mock.calls[0][1].reasoning_effort).toBe('')
+  })
+
+  it('refuses to save an emptied number', async () => {
+    const wrapper = mountDialog(existing)
+    await wrapper.find('[data-test="iq-showcase-interval"]').setValue('')
+    expect(wrapper.find('[data-test="iq-showcase-save"]').attributes('disabled')).toBeDefined()
   })
 
   it('explains what 0 means for the output limit per protocol', async () => {

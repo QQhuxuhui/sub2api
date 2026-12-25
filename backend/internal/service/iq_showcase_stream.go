@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/tidwall/gjson"
 )
@@ -48,6 +49,9 @@ func BuildIQShowcaseRequest(ctx context.Context, baseURL, apiKey string, item *I
 			}},
 			"stream": true,
 		}
+		if item.System != "" {
+			payload["instructions"] = item.System
+		}
 		if item.ReasoningEffort != "" {
 			payload["reasoning"] = map[string]any{"effort": item.ReasoningEffort}
 		}
@@ -56,9 +60,13 @@ func BuildIQShowcaseRequest(ctx context.Context, baseURL, apiKey string, item *I
 		}
 	case IQShowcaseProtocolOpenAIChat:
 		path = "/v1/chat/completions"
+		messages := []map[string]any{{"role": "user", "content": item.Prompt}}
+		if item.System != "" {
+			messages = append([]map[string]any{{"role": "system", "content": item.System}}, messages...)
+		}
 		payload = map[string]any{
 			"model":    item.Model,
-			"messages": []map[string]any{{"role": "user", "content": item.Prompt}},
+			"messages": messages,
 			"stream":   true,
 		}
 		if item.ReasoningEffort != "" {
@@ -79,10 +87,16 @@ func BuildIQShowcaseRequest(ctx context.Context, baseURL, apiKey string, item *I
 			"messages":   []map[string]any{{"role": "user", "content": item.Prompt}},
 			"stream":     true,
 		}
+		if item.System != "" {
+			payload["system"] = item.System
+		}
 	case IQShowcaseProtocolGemini:
 		path = "/v1beta/models/" + url.PathEscape(item.Model) + ":streamGenerateContent?alt=sse"
 		payload = map[string]any{
 			"contents": []map[string]any{{"role": "user", "parts": []map[string]any{{"text": item.Prompt}}}},
+		}
+		if item.System != "" {
+			payload["systemInstruction"] = map[string]any{"parts": []map[string]any{{"text": item.System}}}
 		}
 		if item.MaxOutputTokens > 0 {
 			payload["generationConfig"] = map[string]any{"maxOutputTokens": item.MaxOutputTokens}
@@ -119,6 +133,64 @@ type iqShowcaseStreamState struct {
 	text     strings.Builder
 	done     bool  // a normal end was seen
 	failure  error // first failure signal
+	apiKey   string
+
+	firstText                                  time.Time
+	model                                      string
+	inputTokens, outputTokens, reasoningTokens int64
+}
+
+// clip shortens upstream text for an error message. The key goes first: cut
+// the other way round, half a key could survive.
+func (st *iqShowcaseStreamState) clip(raw string) string {
+	return truncateIQShowcaseError(redactIQShowcaseKey(raw, st.apiKey))
+}
+
+func redactIQShowcaseKey(s, key string) string {
+	if key == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, key, "***")
+}
+
+// noteUsage keeps the model and token counts an event reports. Counts are
+// running totals, so later ones replace earlier ones.
+func (st *iqShowcaseStreamState) noteUsage(ev gjson.Result) {
+	set := func(dst *int64, v int64) {
+		if v > 0 {
+			*dst = v
+		}
+	}
+	model := ""
+	switch st.protocol {
+	case IQShowcaseProtocolOpenAIResponses:
+		model = ev.Get("response.model").String()
+		u := ev.Get("response.usage")
+		set(&st.inputTokens, u.Get("input_tokens").Int())
+		set(&st.outputTokens, u.Get("output_tokens").Int())
+		set(&st.reasoningTokens, u.Get("output_tokens_details.reasoning_tokens").Int())
+	case IQShowcaseProtocolOpenAIChat:
+		model = ev.Get("model").String()
+		u := ev.Get("usage")
+		set(&st.inputTokens, u.Get("prompt_tokens").Int())
+		set(&st.outputTokens, u.Get("completion_tokens").Int())
+		set(&st.reasoningTokens, u.Get("completion_tokens_details.reasoning_tokens").Int())
+	case IQShowcaseProtocolAnthropicMessages:
+		model = ev.Get("message.model").String()
+		u := ev.Get("message.usage")
+		set(&st.inputTokens, u.Get("input_tokens").Int()+u.Get("cache_read_input_tokens").Int()+u.Get("cache_creation_input_tokens").Int())
+		set(&st.outputTokens, u.Get("output_tokens").Int())
+		set(&st.outputTokens, ev.Get("usage.output_tokens").Int())
+	case IQShowcaseProtocolGemini:
+		model = ev.Get("modelVersion").String()
+		u := ev.Get("usageMetadata")
+		set(&st.inputTokens, u.Get("promptTokenCount").Int())
+		set(&st.outputTokens, u.Get("candidatesTokenCount").Int()+u.Get("thoughtsTokenCount").Int())
+		set(&st.reasoningTokens, u.Get("thoughtsTokenCount").Int())
+	}
+	if model != "" {
+		st.model = model
+	}
 }
 
 func (st *iqShowcaseStreamState) fail(format string, a ...any) {
@@ -135,6 +207,9 @@ func (st *iqShowcaseStreamState) appendText(s string) {
 		st.fail("answer is larger than %d bytes", iqShowcaseMaxAnswerBytes)
 		return
 	}
+	if st.firstText.IsZero() {
+		st.firstText = time.Now()
+	}
 	st.text.WriteString(s)
 }
 
@@ -145,7 +220,7 @@ func (st *iqShowcaseStreamState) handle(event, data string) {
 	data = strings.TrimSpace(data)
 	event = strings.TrimSpace(event)
 	if event == "error" {
-		st.fail("upstream reported %s", truncateIQShowcaseError(data))
+		st.fail("upstream reported %s", st.clip(data))
 		return
 	}
 	if data == "" {
@@ -158,10 +233,11 @@ func (st *iqShowcaseStreamState) handle(event, data string) {
 		return
 	}
 	if !gjson.Valid(data) {
-		st.fail("stream carried a non-JSON event: %s", truncateIQShowcaseError(data))
+		st.fail("stream carried a non-JSON event: %s", st.clip(data))
 		return
 	}
 	ev := gjson.Parse(data)
+	st.noteUsage(ev)
 	switch st.protocol {
 	case IQShowcaseProtocolOpenAIResponses:
 		st.handleResponses(ev, iqShowcaseEventType(ev, event), data)
@@ -202,13 +278,13 @@ func (st *iqShowcaseStreamState) handleResponses(ev gjson.Result, typ, raw strin
 			})
 		}
 	case "response.failed", "response.incomplete", "error":
-		st.fail("upstream reported %s", truncateIQShowcaseError(raw))
+		st.fail("upstream reported %s", st.clip(raw))
 	}
 }
 
 func (st *iqShowcaseStreamState) handleChat(ev gjson.Result, raw string) {
 	if ev.Get("error").Exists() {
-		st.fail("upstream reported %s", truncateIQShowcaseError(raw))
+		st.fail("upstream reported %s", st.clip(raw))
 		return
 	}
 	choice := ev.Get("choices.0")
@@ -243,13 +319,13 @@ func (st *iqShowcaseStreamState) handleAnthropic(ev gjson.Result, typ, raw strin
 	case "message_stop":
 		st.done = true
 	case "error":
-		st.fail("upstream reported %s", truncateIQShowcaseError(raw))
+		st.fail("upstream reported %s", st.clip(raw))
 	}
 }
 
 func (st *iqShowcaseStreamState) handleGemini(ev gjson.Result, raw string) {
 	if ev.Get("error").Exists() {
-		st.fail("upstream reported %s", truncateIQShowcaseError(raw))
+		st.fail("upstream reported %s", st.clip(raw))
 		return
 	}
 	if block := ev.Get("promptFeedback.blockReason").String(); block != "" {
@@ -279,6 +355,13 @@ func (st *iqShowcaseStreamState) handleGemini(ev gjson.Result, raw string) {
 // text, or why the round failed.
 func readIQShowcaseStream(protocol string, body io.Reader) (string, error) {
 	st := &iqShowcaseStreamState{protocol: protocol}
+	if err := st.read(body); err != nil {
+		return "", err
+	}
+	return st.text.String(), nil
+}
+
+func (st *iqShowcaseStreamState) read(body io.Reader) error {
 	limited := &io.LimitedReader{R: body, N: iqShowcaseMaxStreamBytes + 1}
 	reader := bufio.NewReaderSize(limited, 64<<10)
 	var data strings.Builder
@@ -307,26 +390,26 @@ func readIQShowcaseStream(protocol string, body io.Reader) (string, error) {
 			}
 		}
 		if st.failure != nil {
-			return "", st.failure
+			return st.failure
 		}
 		if limited.N <= 0 {
-			return "", fmt.Errorf("stream is larger than %d bytes", iqShowcaseMaxStreamBytes)
+			return fmt.Errorf("stream is larger than %d bytes", iqShowcaseMaxStreamBytes)
 		}
 		if err == io.EOF {
 			flush()
 			break
 		}
 		if err != nil {
-			return "", fmt.Errorf("stream read failed: %v", err)
+			return fmt.Errorf("stream read failed: %v", err)
 		}
 	}
 	if st.failure != nil {
-		return "", st.failure
+		return st.failure
 	}
 	if !st.done {
-		return "", errors.New("stream ended without a normal end (interrupted)")
+		return errors.New("stream ended without a normal end (interrupted)")
 	}
-	return st.text.String(), nil
+	return nil
 }
 
 func truncateIQShowcaseError(s string) string {

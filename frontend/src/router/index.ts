@@ -555,7 +555,7 @@ const routes: RouteRecordRaw[] = [
     meta: {
       requiresAuth: true,
       requiresAdmin: false,
-      title: 'IQ Showcase',
+      title: 'Group Intelligence',
       titleKey: 'iqShowcase.title'
     }
   },

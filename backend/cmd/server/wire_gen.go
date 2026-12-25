@@ -186,7 +186,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	channelMonitorService := service.ProvideChannelMonitorService(channelMonitorRepository, secretEncryptor, settingService)
 	channelMonitorUserHandler := handler.NewChannelMonitorUserHandler(channelMonitorService, settingService)
 	iqShowcaseRepository := repository.NewIQShowcaseRepository(db)
-	iqShowcaseService := service.NewIQShowcaseService(iqShowcaseRepository, settingService, configConfig)
+	iqShowcaseService := service.NewIQShowcaseService(iqShowcaseRepository, settingService, apiKeyService, opsService, emailService, configConfig)
 	iqShowcaseUserHandler := handler.NewIQShowcaseUserHandler(iqShowcaseService)
 	channelMonitorV2Repository := repository.NewChannelMonitorV2Repository(db)
 	channelMonitorV2Service := service.ProvideChannelMonitorV2Service(channelMonitorV2Repository, settingService)

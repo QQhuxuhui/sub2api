@@ -5,12 +5,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"io"
 	"net/http"
-	"strings"
+	"slices"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -20,12 +18,17 @@ import (
 const (
 	iqShowcaseMaxConcurrent      = 4
 	iqShowcaseLease              = 7 * time.Minute
+	iqShowcaseRenewEvery         = time.Minute
+	iqShowcaseRenewGrace         = 5 * time.Minute
+	iqShowcaseLogicTimeout       = 60 * time.Minute
+	iqShowcaseAnswerRetention    = 7 * 24 * time.Hour
+	iqShowcaseRunRetention       = 90 * 24 * time.Hour
 	iqShowcaseExecTimeout        = 5*time.Minute + 30*time.Second
 	iqShowcaseHTTPTimeout        = 5 * time.Minute
 	iqShowcaseFinishTimeout      = 30 * time.Second
 	iqShowcaseFailureRetention   = 30 * 24 * time.Hour
 	iqShowcaseDueBatch           = 20
-	iqShowcaseDefaultInterval    = 60
+	iqShowcaseDefaultInterval    = 10
 	iqShowcaseMaxInterval        = 1440
 	iqShowcaseDefaultMaxCards    = 12
 	iqShowcaseMaxMaxCards        = 100
@@ -38,14 +41,26 @@ var iqShowcaseReasoningEfforts = map[string]bool{
 	"": true, "none": true, "minimal": true, "low": true, "medium": true, "high": true, "xhigh": true,
 }
 
-// IQShowcaseService runs the user-facing IQ showcase: admin-configured
-// prompts sent through the real gateway, whose SVG answers are shown as cards.
+// iqShowcaseKeyService is the part of APIKeyService the showcase needs.
+type iqShowcaseKeyService interface {
+	Create(ctx context.Context, userID int64, req CreateAPIKeyRequest) (*APIKey, error)
+	GetUserGroupVisibility(ctx context.Context, userID int64) (map[int64]struct{}, bool, error)
+}
+
+// IQShowcaseService monitors groups: admin-configured items send a drawing
+// prompt and logic questions through the real gateway. Users see the drawings
+// and scores of public items, administrators see everything.
 type IQShowcaseService struct {
 	repo     IQShowcaseRepository
 	settings *SettingService
+	apiKeys  iqShowcaseKeyService
+	sendMail func(ctx context.Context, subject, body string) error
+	models   iqShowcaseModelCache
 	baseURL  string
 	client   *http.Client
 	now      func() time.Time
+
+	svgTimeout, logicTimeout, renewEvery time.Duration
 
 	sem    chan struct{}
 	wg     sync.WaitGroup
@@ -53,13 +68,14 @@ type IQShowcaseService struct {
 	cancel context.CancelFunc
 }
 
-func NewIQShowcaseService(repo IQShowcaseRepository, settings *SettingService, cfg *config.Config) *IQShowcaseService {
+func NewIQShowcaseService(repo IQShowcaseRepository, settings *SettingService, apiKeys *APIKeyService,
+	ops *OpsService, email *EmailService, cfg *config.Config) *IQShowcaseService {
 	port := 8080
 	if cfg != nil && cfg.Server.Port > 0 {
 		port = cfg.Server.Port
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	return &IQShowcaseService{
+	s := &IQShowcaseService{
 		repo:     repo,
 		settings: settings,
 		// Same loopback the intent classifier uses (intent_route_service.go):
@@ -69,11 +85,21 @@ func NewIQShowcaseService(repo IQShowcaseRepository, settings *SettingService, c
 			// Loopback never goes through a proxy; the context carries the deadline.
 			Transport: &http.Transport{Proxy: nil, ForceAttemptHTTP2: false, MaxIdleConnsPerHost: iqShowcaseMaxConcurrent},
 		},
-		now:    time.Now,
-		sem:    make(chan struct{}, iqShowcaseMaxConcurrent),
-		ctx:    ctx,
-		cancel: cancel,
+		sendMail: func(ctx context.Context, subject, body string) error {
+			return sendIQAlertMail(ctx, ops, email, subject, body)
+		},
+		now:          time.Now,
+		svgTimeout:   iqShowcaseExecTimeout,
+		logicTimeout: iqShowcaseLogicTimeout,
+		renewEvery:   iqShowcaseRenewEvery,
+		sem:          make(chan struct{}, iqShowcaseMaxConcurrent),
+		ctx:          ctx,
+		cancel:       cancel,
 	}
+	if apiKeys != nil {
+		s.apiKeys = apiKeys
+	}
+	return s
 }
 
 // Stop cancels running rounds and waits for them to record their outcome.
@@ -85,115 +111,8 @@ func (s *IQShowcaseService) Stop() {
 	s.wg.Wait()
 }
 
-// ---- admin ----
-
-func (s *IQShowcaseService) ListItems(ctx context.Context) ([]*IQShowcaseItem, error) {
-	return s.repo.ListItems(ctx)
-}
-
-func (s *IQShowcaseService) CreateItem(ctx context.Context, item *IQShowcaseItem) (*IQShowcaseItem, error) {
-	if err := s.normalizeItem(ctx, item); err != nil {
-		return nil, err
-	}
-	return s.repo.CreateItem(ctx, item)
-}
-
-func (s *IQShowcaseService) UpdateItem(ctx context.Context, item *IQShowcaseItem) (*IQShowcaseItem, error) {
-	if _, err := s.repo.GetItem(ctx, item.ID); err != nil {
-		return nil, err
-	}
-	if err := s.normalizeItem(ctx, item); err != nil {
-		return nil, err
-	}
-	return s.repo.UpdateItem(ctx, item)
-}
-
-// SetEnabled switches an item on or off without validating the rest of it,
-// so an item whose key or group has gone away can still be stopped.
-func (s *IQShowcaseService) SetEnabled(ctx context.Context, id int64, enabled bool) (*IQShowcaseItem, error) {
-	return s.repo.SetEnabled(ctx, id, enabled)
-}
-
-func (s *IQShowcaseService) DeleteItem(ctx context.Context, id int64) error {
-	return s.repo.DeleteItem(ctx, id)
-}
-
-func (s *IQShowcaseService) ListResults(ctx context.Context, itemID int64, success *bool, limit int) ([]*IQShowcaseResult, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 50
-	}
-	if _, err := s.repo.GetItem(ctx, itemID); err != nil {
-		return nil, err
-	}
-	return s.repo.ListResults(ctx, itemID, success, limit)
-}
-
-func (s *IQShowcaseService) ListKeyOptions(ctx context.Context, groupID int64) ([]*IQShowcaseKeyOption, error) {
-	if groupID <= 0 {
-		return nil, infraerrors.BadRequest("IQ_SHOWCASE_GROUP_REQUIRED", "group_id is required")
-	}
-	return s.repo.ListKeyOptions(ctx, groupID)
-}
-
 func iqShowcaseBadRequest(reason, format string, a ...any) error {
 	return infraerrors.BadRequest(reason, fmt.Sprintf(format, a...))
-}
-
-func (s *IQShowcaseService) normalizeItem(ctx context.Context, item *IQShowcaseItem) error {
-	item.Title = strings.TrimSpace(item.Title)
-	if item.Title == "" || utf8.RuneCountInString(item.Title) > 100 {
-		return iqShowcaseBadRequest("IQ_SHOWCASE_TITLE_INVALID", "title is required and at most 100 characters")
-	}
-	group, err := s.repo.GetGroup(ctx, item.GroupID)
-	if err != nil {
-		return err
-	}
-	if group == nil {
-		return iqShowcaseBadRequest("IQ_SHOWCASE_GROUP_NOT_FOUND", "group %d does not exist", item.GroupID)
-	}
-	if item.APIKeyID == nil || *item.APIKeyID <= 0 {
-		return iqShowcaseBadRequest("IQ_SHOWCASE_KEY_REQUIRED", "an API key of the group is required")
-	}
-	key, err := s.repo.GetRunKey(ctx, *item.APIKeyID)
-	if err != nil {
-		return err
-	}
-	if key == nil || key.GroupID == nil || *key.GroupID != item.GroupID {
-		return iqShowcaseBadRequest("IQ_SHOWCASE_KEY_INVALID", "the API key does not exist or does not belong to the group")
-	}
-	switch item.Protocol {
-	case IQShowcaseProtocolOpenAIResponses, IQShowcaseProtocolOpenAIChat,
-		IQShowcaseProtocolAnthropicMessages, IQShowcaseProtocolGemini:
-	default:
-		return iqShowcaseBadRequest("IQ_SHOWCASE_PROTOCOL_INVALID", "unknown protocol %q", item.Protocol)
-	}
-	item.Model = strings.TrimSpace(item.Model)
-	if item.Model == "" || len(item.Model) > 200 {
-		return iqShowcaseBadRequest("IQ_SHOWCASE_MODEL_INVALID", "model is required and at most 200 characters")
-	}
-	if strings.TrimSpace(item.Prompt) == "" || len(item.Prompt) > iqShowcaseMaxPromptBytes {
-		return iqShowcaseBadRequest("IQ_SHOWCASE_PROMPT_INVALID", "prompt is required and at most %d bytes", iqShowcaseMaxPromptBytes)
-	}
-	item.ReasoningEffort = strings.ToLower(strings.TrimSpace(item.ReasoningEffort))
-	if !iqShowcaseReasoningEfforts[item.ReasoningEffort] {
-		return iqShowcaseBadRequest("IQ_SHOWCASE_REASONING_INVALID", "unknown reasoning effort %q", item.ReasoningEffort)
-	}
-	if item.MaxOutputTokens < 0 || item.MaxOutputTokens > iqShowcaseMaxOutputTokensCap {
-		return iqShowcaseBadRequest("IQ_SHOWCASE_MAX_TOKENS_INVALID", "max_output_tokens must be 0..%d", iqShowcaseMaxOutputTokensCap)
-	}
-	if item.IntervalMinutes == 0 {
-		item.IntervalMinutes = iqShowcaseDefaultInterval
-	}
-	if item.IntervalMinutes < 1 || item.IntervalMinutes > iqShowcaseMaxInterval {
-		return iqShowcaseBadRequest("IQ_SHOWCASE_INTERVAL_INVALID", "interval_minutes must be 1..%d", iqShowcaseMaxInterval)
-	}
-	if item.MaxCards == 0 {
-		item.MaxCards = iqShowcaseDefaultMaxCards
-	}
-	if item.MaxCards < 1 || item.MaxCards > iqShowcaseMaxMaxCards {
-		return iqShowcaseBadRequest("IQ_SHOWCASE_MAX_CARDS_INVALID", "max_cards must be 1..%d", iqShowcaseMaxMaxCards)
-	}
-	return nil
 }
 
 // ---- running ----
@@ -215,36 +134,42 @@ func (s *IQShowcaseService) tryAcquireSlot() bool {
 
 func (s *IQShowcaseService) releaseSlot() { <-s.sem }
 
-// RunDue starts every due item this instance has a free slot for. A slot is
+// RunDue starts every due check this instance has a free slot for. A slot is
 // taken before the claim, so a claimed item never waits for one.
 func (s *IQShowcaseService) RunDue(ctx context.Context) {
 	if s.ctx.Err() != nil {
 		return
 	}
-	ids, err := s.repo.ListDueItemIDs(ctx, iqShowcaseDueBatch)
+	due, err := s.repo.ListDue(ctx, iqShowcaseDueBatch)
 	if err != nil {
 		logger.LegacyPrintf("service.iq_showcase", "[IQShowcase] list due items: %v", err)
 		return
 	}
-	for _, id := range ids {
+	for _, d := range due {
 		if !s.tryAcquireSlot() {
 			return
 		}
 		token := newIQShowcaseLeaseToken()
-		item, err := s.repo.ClaimItem(ctx, id, token, iqShowcaseLease, true)
+		item, err := s.repo.ClaimItem(ctx, d.ItemID, d.Check, token, iqShowcaseLease, true)
 		if err != nil || item == nil {
 			s.releaseSlot()
 			if err != nil {
-				logger.LegacyPrintf("service.iq_showcase", "[IQShowcase] claim item=%d: %v", id, err)
+				logger.LegacyPrintf("service.iq_showcase", "[IQShowcase] claim item=%d %s: %v", d.ItemID, d.Check, err)
 			}
 			continue
 		}
-		s.start(item, token)
+		s.start(item, d.Check, token, iqShowcaseTriggerSchedule)
 	}
 }
 
-// RunNow starts one round of an item right away, without moving its schedule.
-func (s *IQShowcaseService) RunNow(ctx context.Context, id int64) error {
+// RunNow starts one check of an item right away, without moving its schedule.
+func (s *IQShowcaseService) RunNow(ctx context.Context, id int64, check string) error {
+	if check == "" {
+		check = IQShowcaseCheckSVG
+	}
+	if check != IQShowcaseCheckSVG && check != IQShowcaseCheckLogic {
+		return iqShowcaseBadRequest("IQ_SHOWCASE_CHECK_INVALID", "unknown check %q", check)
+	}
 	if _, err := s.repo.GetItem(ctx, id); err != nil {
 		return err
 	}
@@ -252,7 +177,7 @@ func (s *IQShowcaseService) RunNow(ctx context.Context, id int64) error {
 		return ErrIQShowcaseNoSlot
 	}
 	token := newIQShowcaseLeaseToken()
-	item, err := s.repo.ClaimItem(ctx, id, token, iqShowcaseLease, false)
+	item, err := s.repo.ClaimItem(ctx, id, check, token, iqShowcaseLease, false)
 	if err != nil {
 		s.releaseSlot()
 		return err
@@ -261,147 +186,249 @@ func (s *IQShowcaseService) RunNow(ctx context.Context, id int64) error {
 		s.releaseSlot()
 		return ErrIQShowcaseItemBusy
 	}
-	s.start(item, token)
+	s.start(item, check, token, iqShowcaseTriggerManual)
 	return nil
 }
 
 // start runs a claimed round in the background. The caller holds a slot,
 // which the round gives back when it ends.
-func (s *IQShowcaseService) start(item *IQShowcaseItem, token string) {
+func (s *IQShowcaseService) start(item *IQShowcaseItem, check, token, trigger string) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		defer s.releaseSlot()
-		s.executeRound(item, token)
+		s.executeRound(item, check, token, trigger)
 	}()
 }
 
-// executeRound runs one claimed round. The probe gets its own deadline and the
-// bookkeeping a separate one, so a probe that used up its time still records
-// its failure; ownership is checked when writing, so a round that outlived its
-// lease cannot write a result or release a newer lease.
-func (s *IQShowcaseService) executeRound(item *IQShowcaseItem, token string) {
-	execCtx, cancel := context.WithTimeout(s.ctx, iqShowcaseExecTimeout)
-	result := s.probe(execCtx, item)
+// executeRound runs one claimed round while a second goroutine keeps the
+// lease. The probe has its own deadline and the bookkeeping a separate one, so
+// a probe that used up its time still records its failure. A round that lost
+// its lease or was cut short by a shutdown leaves no trace; ownership is
+// checked again when writing.
+func (s *IQShowcaseService) executeRound(item *IQShowcaseItem, check, token, trigger string) {
+	lease := IQShowcaseLease{GroupID: item.GroupID, ItemID: item.ID, Token: token}
+	ctx, cancel := context.WithCancel(s.ctx)
+	lost := make(chan bool, 1)
+	go func() { lost <- s.keepLease(ctx, cancel, lease) }()
+
+	timeout := s.svgTimeout
+	if check == IQShowcaseCheckLogic {
+		timeout = s.logicTimeout
+	}
+	execCtx, stopExec := context.WithTimeout(ctx, timeout)
+	var save func(ctx context.Context) (bool, error)
+	complete := true
+	if check == IQShowcaseCheckLogic {
+		run, answers := s.runLogic(execCtx, item, trigger)
+		complete = len(answers) == run.TotalCount
+		save = func(ctx context.Context) (bool, error) {
+			return s.repo.CompleteLogicRound(ctx, lease, run, answers, func(cur *IQShowcaseItem) *IQShowcaseAlertUpdate {
+				return nextIQShowcaseAlert(cur, run)
+			})
+		}
+	} else {
+		result := s.probe(execCtx, item)
+		complete = result.Success
+		save = func(ctx context.Context) (bool, error) { return s.repo.CompleteRound(ctx, lease, result) }
+	}
+	stopExec()
 	cancel()
+	leaseLost := <-lost
 
 	finishCtx, stop := context.WithTimeout(context.Background(), iqShowcaseFinishTimeout)
 	defer stop()
-	owned, err := s.repo.CompleteRound(finishCtx, item.ID, token, result)
+	if leaseLost || (s.ctx.Err() != nil && !complete) {
+		logger.LegacyPrintf("service.iq_showcase", "[IQShowcase] item=%d %s round interrupted, dropped (lease lost: %v)", item.ID, check, leaseLost)
+		if err := s.repo.ReleaseLease(finishCtx, lease); err != nil {
+			logger.LegacyPrintf("service.iq_showcase", "[IQShowcase] item=%d release lease: %v", item.ID, err)
+		}
+		return
+	}
+	owned, err := save(finishCtx)
 	switch {
 	case err != nil:
-		logger.LegacyPrintf("service.iq_showcase", "[IQShowcase] item=%d save result: %v (lease expires on its own)", item.ID, err)
+		logger.LegacyPrintf("service.iq_showcase", "[IQShowcase] item=%d save %s round: %v", item.ID, check, err)
+		if err := s.repo.ReleaseLease(finishCtx, lease); err != nil {
+			logger.LegacyPrintf("service.iq_showcase", "[IQShowcase] item=%d release lease: %v (it expires on its own)", item.ID, err)
+		}
 	case !owned:
-		logger.LegacyPrintf("service.iq_showcase", "[IQShowcase] item=%d lost its lease, result dropped", item.ID)
+		logger.LegacyPrintf("service.iq_showcase", "[IQShowcase] item=%d lost its lease or was deleted, %s round dropped", item.ID, check)
 	}
 }
 
-// probe sends the item's prompt through the gateway and turns the answer into
-// a result. It never returns an error: every failure is a failed result.
-func (s *IQShowcaseService) probe(ctx context.Context, item *IQShowcaseItem) *IQShowcaseResult {
-	started := s.now()
-	result := &IQShowcaseResult{ItemID: item.ID, ConfigRev: item.ConfigRev, GroupID: item.GroupID, Model: item.Model}
-	apiKey := ""
-	failf := func(format string, a ...any) *IQShowcaseResult {
-		msg := fmt.Sprintf(format, a...)
-		if apiKey != "" {
-			msg = strings.ReplaceAll(msg, apiKey, "***")
+// keepLease renews the lease until ctx ends and reports whether it was lost:
+// taken over, its item deleted, or not renewable for so long that it may run
+// out. Losing it cancels the round.
+func (s *IQShowcaseService) keepLease(ctx context.Context, cancel context.CancelFunc, l IQShowcaseLease) bool {
+	ticker := time.NewTicker(s.renewEvery)
+	defer ticker.Stop()
+	last := time.Now()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
 		}
-		result.Success = false
-		result.Error = truncateIQShowcaseError(msg)
-		result.LatencyMs = int(s.now().Sub(started).Milliseconds())
-		return result
+		renewCtx, stop := context.WithTimeout(ctx, iqShowcaseFinishTimeout)
+		at := time.Now()
+		owned, err := s.repo.RenewLease(renewCtx, l, iqShowcaseLease)
+		stop()
+		switch {
+		case ctx.Err() != nil:
+			return false
+		case err == nil && owned:
+			last = at
+		case err == nil, time.Since(last) > iqShowcaseRenewGrace:
+			cancel()
+			return true
+		default:
+			logger.LegacyPrintf("service.iq_showcase", "[IQShowcase] item=%d renew lease: %v", l.ItemID, err)
+		}
 	}
+}
 
+// loadRunKey returns the usable key of the item, or why there is none.
+func (s *IQShowcaseService) loadRunKey(ctx context.Context, item *IQShowcaseItem) (string, error) {
 	group, err := s.repo.GetGroup(ctx, item.GroupID)
 	if err != nil {
-		return failf("load group: %v", err)
+		return "", fmt.Errorf("load group: %w", err)
 	}
 	if group == nil {
-		return failf("group %d has been deleted", item.GroupID)
+		return "", fmt.Errorf("group %d has been deleted", item.GroupID)
 	}
-	if item.APIKeyID == nil {
-		return failf("the API key has been deleted")
+	var key *IQShowcaseRunKey
+	if item.APIKeyID != nil {
+		if key, err = s.repo.GetRunKey(ctx, *item.APIKeyID); err != nil {
+			return "", fmt.Errorf("load API key: %w", err)
+		}
 	}
-	key, err := s.repo.GetRunKey(ctx, *item.APIKeyID)
-	if err != nil {
-		return failf("load API key: %v", err)
+	if problem := IQShowcaseKeyProblem(key, item.GroupID, s.now()); problem != "" {
+		return "", fmt.Errorf("API key not usable: %s", iqShowcaseKeyProblemText[problem])
 	}
-	switch {
-	case key == nil:
-		return failf("the API key has been deleted")
-	case key.GroupID == nil || *key.GroupID != item.GroupID:
-		return failf("the API key no longer belongs to group %d", item.GroupID)
-	case key.Status != StatusAPIKeyActive:
-		return failf("the API key is %s", key.Status)
-	case key.ExpiresAt != nil && !key.ExpiresAt.After(s.now()):
-		return failf("the API key has expired")
-	}
-	apiKey = key.Key
+	return key.Key, nil
+}
 
-	httpCtx, cancel := context.WithTimeout(ctx, iqShowcaseHTTPTimeout)
-	defer cancel()
-	req, err := BuildIQShowcaseRequest(httpCtx, s.baseURL, apiKey, item)
-	if err != nil {
-		return failf("build request: %v", err)
-	}
-	resp, err := s.client.Do(req)
-	if err != nil {
-		if ctx.Err() != nil || httpCtx.Err() != nil {
-			return failf("timeout or cancelled: %v", err)
+// probe sends the item's drawing prompt through the gateway and turns the
+// answer into a result. Every failure is a failed result, never an error.
+func (s *IQShowcaseService) probe(ctx context.Context, item *IQShowcaseItem) *IQShowcaseResult {
+	started := s.now()
+	result := &IQShowcaseResult{ItemID: item.ID, ConfigRev: item.ConfigRev, PromptRev: item.PromptRev, GroupID: item.GroupID,
+		APIKeyID: item.APIKeyID, Model: item.Model}
+	apiKey, err := s.loadRunKey(ctx, item)
+	if err == nil {
+		var ex *iqShowcaseExchange
+		ex, err = s.ask(ctx, apiKey, item)
+		result.HTTPStatus, result.IQShowcaseRoute = ex.HTTPStatus, ex.Route
+		if err == nil {
+			result.SVG, err = extractIQShowcaseSVG(ex.Text)
 		}
-		return failf("request failed: %v", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
-	result.HTTPStatus = resp.StatusCode
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, iqShowcaseMaxErrorBytes))
-		return failf("gateway returned %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	text, err := readIQShowcaseStream(item.Protocol, resp.Body)
+	result.LatencyMs = int(s.now().Sub(started).Milliseconds())
 	if err != nil {
-		if httpCtx.Err() != nil {
-			return failf("timeout or cancelled: %v", err)
-		}
-		return failf("%v", err)
-	}
-	svg, err := extractIQShowcaseSVG(text)
-	if err != nil {
-		return failf("%v", err)
+		result.SVG, result.Error = "", truncateIQShowcaseError(redactIQShowcaseKey(err.Error(), apiKey))
+		return result
 	}
 	result.Success = true
-	result.SVG = svg
-	result.LatencyMs = int(s.now().Sub(started).Milliseconds())
 	return result
 }
 
-// Maintenance prunes old failures and stray cards.
+// Seed writes the built-in question set and drawing prompt when missing.
+func (s *IQShowcaseService) Seed(ctx context.Context) error {
+	set, questions, err := builtinIQProbeSet()
+	if err != nil {
+		return err
+	}
+	return s.repo.Seed(ctx, set, questions, IQShowcaseDefaultPrompt)
+}
+
+// Maintenance prunes old rows and stray cards.
 func (s *IQShowcaseService) Maintenance(ctx context.Context) {
-	if err := s.repo.Maintenance(ctx, iqShowcaseFailureRetention); err != nil {
+	if err := s.repo.Maintenance(ctx, iqShowcaseFailureRetention, iqShowcaseAnswerRetention, iqShowcaseRunRetention); err != nil {
 		logger.LegacyPrintf("service.iq_showcase", "[IQShowcase] maintenance: %v", err)
 	}
 }
 
 // ---- user ----
 
+// IQShowcaseViewer is who looks at the user page.
+type IQShowcaseViewer struct {
+	UserID int64
+	Admin  bool
+}
+
 func (s *IQShowcaseService) enabled(ctx context.Context) bool {
 	return s.settings.IsIQShowcaseEnabled(ctx)
 }
 
-// UserView lists the enabled items by group with their current cards, without
-// SVG bodies. Groups and items keep the admin's order.
-func (s *IQShowcaseService) UserView(ctx context.Context) (*IQShowcaseUserView, error) {
+// groupFilter returns which groups the viewer may see. Exclusive and
+// subscription groups are only for users who were granted them.
+func (s *IQShowcaseService) groupFilter(ctx context.Context, v IQShowcaseViewer) (func(groupID int64, restricted bool) bool, error) {
+	if v.Admin {
+		return func(int64, bool) bool { return true }, nil
+	}
+	if s.apiKeys == nil {
+		return func(_ int64, restricted bool) bool { return !restricted }, nil
+	}
+	granted, _, err := s.apiKeys.GetUserGroupVisibility(ctx, v.UserID)
+	if err != nil {
+		return nil, err
+	}
+	return func(groupID int64, restricted bool) bool {
+		_, ok := granted[groupID]
+		return !restricted || ok
+	}, nil
+}
+
+// UserView lists the public items by group with their score, trend and cards,
+// without SVG bodies. promptRev picks the drawings of one site-wide prompt
+// version; 0 or an unknown one means the current version.
+func (s *IQShowcaseService) UserView(ctx context.Context, viewer IQShowcaseViewer, promptRev int) (*IQShowcaseUserView, error) {
 	if !s.enabled(ctx) {
 		return nil, ErrIQShowcaseDisabled
+	}
+	allowed, err := s.groupFilter(ctx, viewer)
+	if err != nil {
+		return nil, err
 	}
 	items, err := s.repo.ListVisibleItems(ctx)
 	if err != nil {
 		return nil, err
 	}
-	view := &IQShowcaseUserView{Groups: []*IQShowcaseUserGroup{}}
+	items = slices.DeleteFunc(items, func(it *IQShowcaseVisibleItem) bool { return !allowed(it.GroupID, it.Restricted) })
+	view := &IQShowcaseUserView{Groups: []*IQShowcaseUserGroup{}, PromptRevs: []int{}}
+	ids := make([]int64, 0, len(items))
+	for _, it := range items {
+		ids = append(ids, it.ID)
+	}
+	prompts, err := s.repo.ListPrompts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(prompts) > 0 {
+		view.CurrentPromptRev = prompts[0].Rev
+	}
+	revs, err := s.repo.ListCardPromptRevs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	if view.CurrentPromptRev > 0 && !slices.Contains(revs, view.CurrentPromptRev) {
+		revs = append(revs, view.CurrentPromptRev)
+	}
+	slices.Sort(revs)
+	slices.Reverse(revs)
+	view.PromptRevs = append(view.PromptRevs, revs...)
+	view.PromptRev = view.CurrentPromptRev
+	if slices.Contains(revs, promptRev) {
+		view.PromptRev = promptRev
+	}
+	snaps, err := s.repo.ListLogicSnapshots(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
 	var current *IQShowcaseUserGroup
 	for _, it := range items {
-		cards, err := s.repo.ListCardMeta(ctx, it.ID, it.GroupID, it.MaxCards)
+		cards, err := s.repo.ListCardMeta(ctx, it.ID, it.GroupID, view.PromptRev, it.MaxCards)
 		if err != nil {
 			return nil, err
 		}
@@ -412,23 +439,58 @@ func (s *IQShowcaseService) UserView(ctx context.Context) (*IQShowcaseUserView, 
 			current = &IQShowcaseUserGroup{GroupID: it.GroupID, GroupName: it.GroupName, Items: []*IQShowcaseUserItem{}}
 			view.Groups = append(view.Groups, current)
 		}
-		current.Items = append(current.Items, &IQShowcaseUserItem{ID: it.ID, Title: it.Title, Cards: cards})
+		out := &IQShowcaseUserItem{ID: it.ID, Title: it.Title, Model: it.Model, Cards: cards, Trend: []IQShowcaseTrendPoint{},
+			LogicState: IQShowcaseStateIdle, SVGState: IQShowcaseStateIdle}
+		if it.SVGEnabled && it.LastDrawing != nil {
+			out.SVGState = iqShowcaseState(*it.LastDrawing)
+		}
+		if snap := snaps[it.ID]; it.LogicEnabled && snap != nil {
+			out.Trend = append(out.Trend, snap.Trend...)
+			if len(snap.Scores) > 0 {
+				score := snap.Scores[0]
+				out.Score, out.ScoreAt = &score, snap.LastScoreAt
+			}
+			if snap.LastStatus != "" {
+				out.LogicState = iqShowcaseState(snap.LastStatus == IQProbeRunScored)
+			}
+		}
+		current.Items = append(current.Items, out)
 	}
 	return view, nil
 }
 
-// CardSVGs returns the SVG of visible cards among ids (at most 24).
-func (s *IQShowcaseService) CardSVGs(ctx context.Context, ids []int64) ([]*IQShowcaseCardSVG, error) {
+func iqShowcaseState(ok bool) string {
+	if ok {
+		return IQShowcaseStateNormal
+	}
+	return IQShowcaseStateAbnormal
+}
+
+// CardSVGs returns the SVG of the cards among ids (at most 24) that the
+// viewer can see on the user page.
+func (s *IQShowcaseService) CardSVGs(ctx context.Context, viewer IQShowcaseViewer, ids []int64) ([]*IQShowcaseCardSVG, error) {
 	if !s.enabled(ctx) {
 		return nil, ErrIQShowcaseDisabled
 	}
+	allowed, err := s.groupFilter(ctx, viewer)
+	if err != nil {
+		return nil, err
+	}
+	cards, err := s.cardSVGs(ctx, ids, true)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(cards, func(c *IQShowcaseCardSVG) bool { return !allowed(c.GroupID, c.Restricted) }), nil
+}
+
+func (s *IQShowcaseService) cardSVGs(ctx context.Context, ids []int64, publicOnly bool) ([]*IQShowcaseCardSVG, error) {
 	if len(ids) == 0 {
 		return []*IQShowcaseCardSVG{}, nil
 	}
 	if len(ids) > iqShowcaseMaxSVGBatch {
 		return nil, iqShowcaseBadRequest("IQ_SHOWCASE_TOO_MANY_IDS", "at most %d cards per request", iqShowcaseMaxSVGBatch)
 	}
-	out, err := s.repo.GetCardSVGs(ctx, ids)
+	out, err := s.repo.GetCardSVGs(ctx, ids, publicOnly)
 	if err != nil {
 		return nil, err
 	}

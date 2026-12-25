@@ -39,10 +39,10 @@ export default {
             'When on, the user Channel Monitor V2 page hides the user ranking tab and the user API returns no ranking rows. Admins still see the ranking.',
         },
         iqShowcase: {
-          title: 'IQ Showcase',
-          description: 'Show logged-in users what each group\'s models draw. Off by default',
-          configureLink: 'Configure items in IQ Probe > Group IQ Showcase',
-          enabled: 'Enable IQ Showcase page',
+          title: 'Group Intelligence',
+          description: 'Show logged-in users the logic scores and drawings of each group. Off by default',
+          configureLink: 'Configure in IQ Monitor',
+          enabled: 'Enable the Group Intelligence page',
           enabledHint: 'When off, the user entry is hidden',
         },
         availableChannels: {

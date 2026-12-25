@@ -7,6 +7,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
+	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -20,9 +21,16 @@ func NewIQShowcaseUserHandler(svc *service.IQShowcaseService) *IQShowcaseUserHan
 	return &IQShowcaseUserHandler{svc: svc}
 }
 
-// View GET /api/v1/iq-showcase
+func iqShowcaseViewer(c *gin.Context) service.IQShowcaseViewer {
+	subject, _ := middleware.GetAuthSubjectFromContext(c)
+	role, _ := middleware.GetUserRoleFromContext(c)
+	return service.IQShowcaseViewer{UserID: subject.UserID, Admin: role == service.RoleAdmin}
+}
+
+// View GET /api/v1/iq-showcase?prompt_rev=
 func (h *IQShowcaseUserHandler) View(c *gin.Context) {
-	view, err := h.svc.UserView(c.Request.Context())
+	rev, _ := strconv.Atoi(c.Query("prompt_rev"))
+	view, err := h.svc.UserView(c.Request.Context(), iqShowcaseViewer(c), rev)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -45,7 +53,7 @@ func (h *IQShowcaseUserHandler) Cards(c *gin.Context) {
 		}
 		ids = append(ids, id)
 	}
-	cards, err := h.svc.CardSVGs(c.Request.Context(), ids)
+	cards, err := h.svc.CardSVGs(c.Request.Context(), iqShowcaseViewer(c), ids)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return

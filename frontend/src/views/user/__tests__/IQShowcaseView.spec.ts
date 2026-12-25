@@ -25,6 +25,9 @@ vi.mock('vue-i18n', async (importOriginal) => {
 
 const evilSVG = '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script><circle r="4"/></svg>'
 
+const measured = { model: 'gpt-x', score: 0.9, score_at: '2026-11-04T08:00:00Z', trend: [{ at: '2026-11-04T07:00:00Z', score: null }, { at: '2026-11-04T08:00:00Z', score: 0.9 }], logic_state: 'normal', svg_state: 'normal' }
+const revs = { prompt_rev: 1, current_prompt_rev: 1, prompt_revs: [1] }
+
 function groups(cardIds: number[]) {
   return {
     data: {
@@ -32,9 +35,10 @@ function groups(cardIds: number[]) {
         {
           group_id: 5,
           group_name: 'speed',
-          items: [{ id: 1, title: 'pelican', cards: cardIds.map((id) => ({ id, model: 'gpt-x', created_at: '2026-11-04T08:00:00Z' })) }],
+          items: [{ ...measured, id: 1, title: 'pelican', cards: cardIds.map((id) => ({ id, model: 'gpt-x', created_at: '2026-11-04T08:00:00Z' })) }],
         },
       ],
+      ...revs,
     },
   }
 }
@@ -74,7 +78,6 @@ describe('IQShowcaseView', () => {
     expect(wrapper.find('circle').exists()).toBe(false)
     expect(wrapper.text()).toContain('gpt-x')
     expect(wrapper.text()).toContain('speed')
-    expect(wrapper.text()).not.toContain('draw')
   })
 
   it('polls for new cards, fetches only unseen SVGs and drops pruned ones', async () => {
@@ -99,58 +102,53 @@ describe('IQShowcaseView', () => {
       group_id: 5,
       group_name: 'speed',
       items: [
-        { id: 1, title: 'pelican', cards: firstCards.map((id) => card(id)) },
-        { id: 2, title: 'clock', cards: [] },
+        { ...measured, id: 1, title: 'pelican', cards: firstCards.map((id) => card(id)) },
+        { ...measured, id: 2, title: 'clock', score: null, score_at: null, trend: [], logic_state: 'idle', svg_state: 'idle', cards: [] },
       ],
     }
-    const second = { group_id: 7, group_name: 'claude', items: [{ id: 3, title: 'owl', cards: [card(31, 'claude-x')] }] }
-    return { data: { groups: opts.dropFirst ? [second] : [first, second] } }
+    const second = { group_id: 7, group_name: 'claude', items: [{ ...measured, id: 3, title: 'owl', model: 'claude-x', cards: [card(31, 'claude-x')] }] }
+    return { data: { groups: opts.dropFirst ? [second] : [first, second], ...revs } }
   }
 
-  it('shows one group at a time and falls back when the selected group goes away', async () => {
-    view.mockResolvedValueOnce(twoGroups([11]))
+  it('shows every group with score, rounds, state and drawings, newest first', async () => {
+    view.mockResolvedValueOnce(twoGroups([13, 12, 11]))
     const wrapper = mountView()
     await flushPromises()
     expect(wrapper.find('[data-test="iq-showcase-group-5"]').exists()).toBe(true)
-    expect(wrapper.find('[data-test="iq-showcase-group-7"]').exists()).toBe(false)
-
-    await wrapper.find('[data-test="iq-showcase-tab-7"]').trigger('click')
     expect(wrapper.find('[data-test="iq-showcase-group-7"]').exists()).toBe(true)
-    expect(wrapper.find('[data-test="iq-showcase-tab-7"]').attributes('aria-selected')).toBe('true')
+    const item = wrapper.get('[data-test="iq-showcase-item-1"]')
+    expect(item.get('[data-role="score"]').text()).toBe('90')
+    expect(item.findAll('[data-role="round"]').map((r) => r.attributes('title'))).toEqual(['iqShowcase.roundInvalid', 'iqShowcase.roundScore'])
+    expect(item.findAll('[data-role="cards"] button').map((b) => b.attributes('data-test'))).toEqual(['iq-showcase-card-13', 'iq-showcase-card-12', 'iq-showcase-card-11'])
+    const empty = wrapper.get('[data-test="iq-showcase-item-2"]')
+    expect(empty.get('[data-role="score"]').text()).toBe('—')
+    expect(empty.text()).toContain('iqShowcase.noCards')
 
-    // The poll keeps the chosen group while it exists...
-    view.mockResolvedValueOnce(twoGroups([11]))
-    await vi.advanceTimersByTimeAsync(60_000)
-    await flushPromises()
-    expect(wrapper.find('[data-test="iq-showcase-group-7"]').exists()).toBe(true)
-
-    // ...and a failed poll changes nothing.
+    // A failed poll changes nothing.
     view.mockRejectedValueOnce(new Error('network'))
     await vi.advanceTimersByTimeAsync(60_000)
     await flushPromises()
-    expect(wrapper.find('[data-test="iq-showcase-group-7"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="iq-showcase-card-31"]').exists()).toBe(true)
-
-    // Selecting a group that disappears falls back to the first one left.
-    await wrapper.find('[data-test="iq-showcase-tab-5"]').trigger('click')
-    view.mockResolvedValueOnce(twoGroups([11], { dropFirst: true }))
-    await vi.advanceTimersByTimeAsync(60_000)
-    await flushPromises()
-    expect(wrapper.find('[data-test="iq-showcase-group-7"]').exists()).toBe(true)
   })
 
-  it('puts the newest card large, keeps history in order and shows the latest model once', async () => {
-    view.mockResolvedValue(twoGroups([13, 12, 11]))
+  it('offers versions only when there are several and asks for the picked one', async () => {
+    view.mockResolvedValueOnce(groups([11]))
+    const single = mountView()
+    await flushPromises()
+    expect(single.find('[data-test="iq-showcase-rev"]').exists()).toBe(false)
+    single.unmount()
+
+    const versions = { current_prompt_rev: 2, prompt_revs: [2, 1] }
+    view.mockResolvedValueOnce({ data: { ...groups([11]).data, ...versions, prompt_rev: 2 } })
     const wrapper = mountView()
     await flushPromises()
-    const item = wrapper.find('[data-test="iq-showcase-item-1"]')
-    expect(item.find('[data-role="latest"]').attributes('data-test')).toBe('iq-showcase-card-13')
-    const history = item.findAll('[data-role="history"] button').map((b) => b.attributes('data-test'))
-    expect(history).toEqual(['iq-showcase-card-12', 'iq-showcase-card-11'])
-    expect(item.find('[data-test="iq-showcase-item-model"]').text()).toBe('gpt-x')
-    const empty = wrapper.find('[data-test="iq-showcase-item-2"]')
-    expect(empty.find('[data-test="iq-showcase-item-model"]').exists()).toBe(false)
-    expect(empty.text()).toContain('iqShowcase.waiting')
+    expect(view).toHaveBeenLastCalledWith(undefined)
+    view.mockResolvedValue({ data: { ...groups([12]).data, ...versions, prompt_rev: 1 } })
+    await wrapper.get('[data-test="iq-showcase-rev"]').setValue(1)
+    await flushPromises()
+    expect(view).toHaveBeenLastCalledWith(1)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(view).toHaveBeenLastCalledWith(1)
   })
 
   it('animates only cards that arrive after the first load', async () => {
@@ -165,10 +163,7 @@ describe('IQShowcaseView', () => {
     expect(wrapper.find('[data-test="iq-showcase-card-13"]').classes()).toContain('iq-card-enter')
     expect(wrapper.find('[data-test="iq-showcase-card-12"]').classes()).not.toContain('iq-card-enter')
 
-    // Switching groups does not replay anything.
     await wrapper.find('[data-test="iq-showcase-card-13"]').trigger('animationend')
-    await wrapper.find('[data-test="iq-showcase-tab-7"]').trigger('click')
-    await wrapper.find('[data-test="iq-showcase-tab-5"]').trigger('click')
     expect(wrapper.findAll('.iq-card-enter')).toHaveLength(0)
   })
 

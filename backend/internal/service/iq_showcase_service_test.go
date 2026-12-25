@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -19,30 +20,47 @@ import (
 )
 
 type iqShowcaseFakeRepo struct {
-	mu        sync.Mutex
-	groups    map[int64]*IQShowcaseGroupInfo
-	keys      map[int64]*IQShowcaseRunKey
-	items     map[int64]*IQShowcaseItem
-	due       []int64
-	claims    int
-	claimNil  bool
-	owned     bool
-	completed []*IQShowcaseResult
-	done      chan struct{}
+	IQShowcaseRepository // methods a test does not expect panic
+	mu                   sync.Mutex
+	groups               map[int64]*IQShowcaseGroupInfo
+	keys                 map[int64]*IQShowcaseRunKey
+	items                map[int64]*IQShowcaseItem
+	sets                 map[int64]*IQShowcaseLogicSet
+	snaps                map[int64]*IQShowcaseLogicSnapshot
+	due                  []IQShowcaseDue
+	claims               int
+	claimNil             bool
+	owned                bool
+	renewLost            bool
+	released             int
+	completed            []*IQShowcaseResult
+	runs                 []*IQShowcaseRun
+	answers              []*IQShowcaseAnswer
+	pending              []*IQShowcasePendingAlert
+	finished             []int64
+	monitored            int64 // existing monitor key
+	done                 chan struct{}
 }
 
 func newIQShowcaseFakeRepo() *iqShowcaseFakeRepo {
-	g := int64(5)
 	return &iqShowcaseFakeRepo{
 		groups: map[int64]*IQShowcaseGroupInfo{5: {ID: 5, Name: "speed", Platform: "openai"}},
-		keys:   map[int64]*IQShowcaseRunKey{9: {Key: "sk-secret-key-123456", GroupID: &g, Status: StatusAPIKeyActive}},
+		keys:   map[int64]*IQShowcaseRunKey{9: iqShowcaseTestKey(5)},
 		items:  map[int64]*IQShowcaseItem{},
-		owned:  true,
-		done:   make(chan struct{}, 16),
+		sets: map[int64]*IQShowcaseLogicSet{0: {ID: 1, Name: "builtin", Revision: 4, Questions: []*IQProbeQuestion{
+			{ID: 1, Prompt: "q1", SystemPrompt: "be brief", ExpectedAnswer: "42", JudgeType: IQProbeJudgeNumeric, Weight: 1},
+			{ID: 2, Prompt: "q2", ExpectedAnswer: "B", JudgeType: IQProbeJudgeChoice, Weight: 3},
+		}}},
+		snaps: map[int64]*IQShowcaseLogicSnapshot{},
+		owned: true,
+		done:  make(chan struct{}, 16),
 	}
 }
 
-func (r *iqShowcaseFakeRepo) ListItems(context.Context) ([]*IQShowcaseItem, error) { return nil, nil }
+func iqShowcaseTestKey(group int64) *IQShowcaseRunKey {
+	return &IQShowcaseRunKey{Key: "sk-secret-key-123456", GroupID: &group, Status: StatusAPIKeyActive, UserRole: RoleAdmin, UserStatus: StatusActive}
+}
+
 func (r *iqShowcaseFakeRepo) GetItem(_ context.Context, id int64) (*IQShowcaseItem, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -52,35 +70,58 @@ func (r *iqShowcaseFakeRepo) GetItem(_ context.Context, id int64) (*IQShowcaseIt
 	}
 	return nil, ErrIQShowcaseItemNotFound
 }
-func (r *iqShowcaseFakeRepo) CreateItem(_ context.Context, it *IQShowcaseItem) (*IQShowcaseItem, error) {
-	it.ID = int64(len(r.items) + 1)
+func (r *iqShowcaseFakeRepo) CreateItem(_ context.Context, it *IQShowcaseItem, global bool) (*IQShowcaseItem, error) {
+	it.ID, it.PromptRev = int64(len(r.items)+1), nil
+	if global {
+		rev := 7
+		it.PromptRev, it.Prompt = &rev, "site prompt"
+	}
 	r.items[it.ID] = it
 	return it, nil
 }
-func (r *iqShowcaseFakeRepo) UpdateItem(_ context.Context, it *IQShowcaseItem) (*IQShowcaseItem, error) {
-	r.items[it.ID] = it
-	return it, nil
-}
-func (r *iqShowcaseFakeRepo) SetEnabled(_ context.Context, id int64, enabled bool) (*IQShowcaseItem, error) {
-	it, ok := r.items[id]
+func (r *iqShowcaseFakeRepo) UpdateItem(_ context.Context, id int64, edit func(*IQShowcaseItem) (*IQShowcaseItem, bool, error)) (*IQShowcaseItem, error) {
+	cur, ok := r.items[id]
 	if !ok {
 		return nil, ErrIQShowcaseItemNotFound
 	}
-	it.Enabled = enabled
-	return it, nil
+	cp := *cur
+	next, global, err := edit(&cp)
+	if err != nil {
+		return nil, err
+	}
+	next.PromptRev = nil
+	if global {
+		rev := 7
+		next.PromptRev, next.Prompt = &rev, "site prompt"
+	}
+	r.items[id] = next
+	return next, nil
 }
-func (r *iqShowcaseFakeRepo) DeleteItem(context.Context, int64) error { return nil }
 func (r *iqShowcaseFakeRepo) GetGroup(_ context.Context, id int64) (*IQShowcaseGroupInfo, error) {
 	return r.groups[id], nil
 }
 func (r *iqShowcaseFakeRepo) GetRunKey(_ context.Context, id int64) (*IQShowcaseRunKey, error) {
 	return r.keys[id], nil
 }
-func (r *iqShowcaseFakeRepo) ListKeyOptions(context.Context, int64) ([]*IQShowcaseKeyOption, error) {
-	return nil, nil
+func (r *iqShowcaseFakeRepo) WithMonitorKey(ctx context.Context, _, _ int64, _ string, create func(context.Context) (int64, error)) (int64, error) {
+	if r.monitored > 0 {
+		return r.monitored, nil
+	}
+	return create(ctx)
 }
-func (r *iqShowcaseFakeRepo) ListDueItemIDs(context.Context, int) ([]int64, error) { return r.due, nil }
-func (r *iqShowcaseFakeRepo) ClaimItem(_ context.Context, id int64, _ string, _ time.Duration, _ bool) (*IQShowcaseItem, error) {
+func (r *iqShowcaseFakeRepo) GetLogicSet(_ context.Context, id int64) (*IQShowcaseLogicSet, error) {
+	if set, ok := r.sets[id]; ok {
+		return set, nil
+	}
+	return nil, ErrIQProbeSetNotFound
+}
+func (r *iqShowcaseFakeRepo) ListLogicSnapshots(context.Context, []int64) (map[int64]*IQShowcaseLogicSnapshot, error) {
+	return r.snaps, nil
+}
+func (r *iqShowcaseFakeRepo) ListDue(context.Context, int) ([]IQShowcaseDue, error) {
+	return r.due, nil
+}
+func (r *iqShowcaseFakeRepo) ClaimItem(_ context.Context, id int64, _, _ string, _ time.Duration, _ bool) (*IQShowcaseItem, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.claims++
@@ -90,7 +131,16 @@ func (r *iqShowcaseFakeRepo) ClaimItem(_ context.Context, id int64, _ string, _ 
 	cp := *r.items[id]
 	return &cp, nil
 }
-func (r *iqShowcaseFakeRepo) CompleteRound(_ context.Context, _ int64, _ string, res *IQShowcaseResult) (bool, error) {
+func (r *iqShowcaseFakeRepo) RenewLease(context.Context, IQShowcaseLease, time.Duration) (bool, error) {
+	return !r.renewLost, nil
+}
+func (r *iqShowcaseFakeRepo) ReleaseLease(context.Context, IQShowcaseLease) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.released++
+	return nil
+}
+func (r *iqShowcaseFakeRepo) CompleteRound(_ context.Context, _ IQShowcaseLease, res *IQShowcaseResult) (bool, error) {
 	r.mu.Lock()
 	r.completed = append(r.completed, res)
 	owned := r.owned
@@ -98,29 +148,62 @@ func (r *iqShowcaseFakeRepo) CompleteRound(_ context.Context, _ int64, _ string,
 	r.done <- struct{}{}
 	return owned, nil
 }
-func (r *iqShowcaseFakeRepo) ListResults(context.Context, int64, *bool, int) ([]*IQShowcaseResult, error) {
-	return nil, nil
+func (r *iqShowcaseFakeRepo) CompleteLogicRound(_ context.Context, _ IQShowcaseLease, run *IQShowcaseRun, answers []*IQShowcaseAnswer, _ func(*IQShowcaseItem) *IQShowcaseAlertUpdate) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.runs, r.answers = append(r.runs, run), answers
+	return true, nil
+}
+func (r *iqShowcaseFakeRepo) ClaimPendingAlerts(context.Context) ([]*IQShowcasePendingAlert, error) {
+	return r.pending, nil
+}
+func (r *iqShowcaseFakeRepo) FinishAlert(_ context.Context, id int64, _ time.Time) error {
+	r.finished = append(r.finished, id)
+	return nil
+}
+func (r *iqShowcaseFakeRepo) ListPrompts(context.Context) ([]*IQShowcasePrompt, error) {
+	return []*IQShowcasePrompt{{Rev: 7}, {Rev: 3}}, nil
+}
+func (r *iqShowcaseFakeRepo) ListCardPromptRevs(context.Context, []int64) ([]int, error) {
+	return []int{3}, nil
 }
 func (r *iqShowcaseFakeRepo) ListVisibleItems(context.Context) ([]*IQShowcaseVisibleItem, error) {
+	ok, failed := true, false
 	return []*IQShowcaseVisibleItem{
-		{ID: 1, Title: "pelican", GroupID: 5, GroupName: "speed", ConfigRev: 2, MaxCards: 3},
-		{ID: 2, Title: "fox", GroupID: 5, GroupName: "speed", ConfigRev: 1, MaxCards: 3},
-		{ID: 3, Title: "owl", GroupID: 6, GroupName: "pro", ConfigRev: 1, MaxCards: 3},
+		{ID: 1, Title: "pelican", Model: "m", GroupID: 5, GroupName: "speed", MaxCards: 3, LogicEnabled: true, SVGEnabled: true, LastDrawing: &ok},
+		{ID: 2, Title: "fox", GroupID: 5, GroupName: "speed", MaxCards: 3, SVGEnabled: true, LastDrawing: &failed},
+		{ID: 3, Title: "owl", GroupID: 6, GroupName: "vip", MaxCards: 3, Restricted: true, LogicEnabled: true},
 	}, nil
 }
-func (r *iqShowcaseFakeRepo) ListCardMeta(_ context.Context, itemID, groupID int64, limit int) ([]*IQShowcaseCardMeta, error) {
+func (r *iqShowcaseFakeRepo) ListCardMeta(_ context.Context, itemID, groupID int64, promptRev, limit int) ([]*IQShowcaseCardMeta, error) {
 	if itemID == 1 {
 		if groupID != 5 || limit != 3 {
 			return nil, fmt.Errorf("cards asked for group %d limit %d", groupID, limit)
 		}
-		return []*IQShowcaseCardMeta{{ID: 11, Model: "m"}}, nil
+		return []*IQShowcaseCardMeta{{ID: int64(promptRev), Model: "m"}}, nil
 	}
 	return nil, nil
 }
-func (r *iqShowcaseFakeRepo) GetCardSVGs(context.Context, []int64) ([]*IQShowcaseCardSVG, error) {
-	return nil, nil
+func (r *iqShowcaseFakeRepo) GetCardSVGs(context.Context, []int64, bool) ([]*IQShowcaseCardSVG, error) {
+	return []*IQShowcaseCardSVG{{ID: 1, GroupID: 5}, {ID: 2, GroupID: 6, Restricted: true}}, nil
 }
-func (r *iqShowcaseFakeRepo) Maintenance(context.Context, time.Duration) error { return nil }
+
+type iqShowcaseFakeKeys struct {
+	granted map[int64]struct{}
+	err     error
+	created int
+}
+
+func (k *iqShowcaseFakeKeys) Create(context.Context, int64, CreateAPIKeyRequest) (*APIKey, error) {
+	if k.err != nil {
+		return nil, k.err
+	}
+	k.created++
+	return &APIKey{ID: 77}, nil
+}
+func (k *iqShowcaseFakeKeys) GetUserGroupVisibility(context.Context, int64) (map[int64]struct{}, bool, error) {
+	return k.granted, false, k.err
+}
 
 type iqShowcaseSettingRepo struct {
 	SettingRepository
@@ -136,7 +219,7 @@ func newIQShowcaseTestService(repo *iqShowcaseFakeRepo, gateway *httptest.Server
 	if enabled {
 		flag = "true"
 	}
-	s := NewIQShowcaseService(repo, &SettingService{settingRepo: &iqShowcaseSettingRepo{enabled: flag}}, nil)
+	s := NewIQShowcaseService(repo, &SettingService{settingRepo: &iqShowcaseSettingRepo{enabled: flag}}, nil, nil, nil, nil)
 	if gateway != nil {
 		s.baseURL = gateway.URL
 	}
@@ -145,7 +228,8 @@ func newIQShowcaseTestService(repo *iqShowcaseFakeRepo, gateway *httptest.Server
 
 func iqShowcaseTestItem() *IQShowcaseItem {
 	key := int64(9)
-	return &IQShowcaseItem{ID: 1, Title: "pelican", GroupID: 5, APIKeyID: &key, Protocol: IQShowcaseProtocolOpenAIChat,
+	return &IQShowcaseItem{ID: 1, Title: "pelican", GroupID: 5, APIKeyID: &key, SVGEnabled: true, LogicEnabled: true, LogicRev: 2, LogicIntervalMinutes: 10,
+		AlertThreshold: 0.7, AlertLowRounds: 2, AlertInvalidRounds: 3, Protocol: IQShowcaseProtocolOpenAIChat,
 		Model: "gpt-x", Prompt: "draw a pelican", ConfigRev: 3, MaxCards: 12, IntervalMinutes: 60, Enabled: true}
 }
 
@@ -212,7 +296,10 @@ func TestIQShowcaseProbe_Failures(t *testing.T) {
 			past := time.Now().Add(-time.Hour)
 			r.keys[9].ExpiresAt = &past
 		},
-		"group deleted": func(r *iqShowcaseFakeRepo, _ *IQShowcaseItem) { delete(r.groups, 5) },
+		"key of a normal user": func(r *iqShowcaseFakeRepo, _ *IQShowcaseItem) { r.keys[9].UserRole = RoleUser },
+		"owner disabled":       func(r *iqShowcaseFakeRepo, _ *IQShowcaseItem) { r.keys[9].UserStatus = StatusDisabled },
+		"quota used up":        func(r *iqShowcaseFakeRepo, _ *IQShowcaseItem) { r.keys[9].Quota, r.keys[9].QuotaUsed = 1, 1 },
+		"group deleted":        func(r *iqShowcaseFakeRepo, _ *IQShowcaseItem) { delete(r.groups, 5) },
 	}
 	for name, mutate := range keyCases {
 		t.Run(name, func(t *testing.T) {
@@ -232,13 +319,14 @@ func TestIQShowcaseProbe_Failures(t *testing.T) {
 
 func TestIQShowcaseExecuteRound_RecordsTimeoutWithFreshContext(t *testing.T) {
 	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body) // or the server cannot notice the client leaving
 		<-r.Context().Done()
 	}))
 	defer gw.Close()
 	repo := newIQShowcaseFakeRepo()
 	s := newIQShowcaseTestService(repo, gw, true)
-	s.cancel() // the probe's context is already over, like a used-up deadline
-	s.executeRound(iqShowcaseTestItem(), "tok")
+	s.svgTimeout = 20 * time.Millisecond
+	s.executeRound(iqShowcaseTestItem(), IQShowcaseCheckSVG, "tok", iqShowcaseTriggerSchedule)
 	require.Len(t, repo.completed, 1, "the failure is still written with the separate finish context")
 	require.False(t, repo.completed[0].Success)
 }
@@ -246,7 +334,7 @@ func TestIQShowcaseExecuteRound_RecordsTimeoutWithFreshContext(t *testing.T) {
 func TestIQShowcaseRunDue_TakesSlotBeforeClaim(t *testing.T) {
 	repo := newIQShowcaseFakeRepo()
 	repo.items[1] = iqShowcaseTestItem()
-	repo.due = []int64{1, 1, 1}
+	repo.due = []IQShowcaseDue{{1, IQShowcaseCheckSVG}, {1, IQShowcaseCheckLogic}}
 	s := newIQShowcaseTestService(repo, nil, true)
 	for i := 0; i < iqShowcaseMaxConcurrent; i++ {
 		require.True(t, s.tryAcquireSlot())
@@ -254,14 +342,14 @@ func TestIQShowcaseRunDue_TakesSlotBeforeClaim(t *testing.T) {
 	s.RunDue(context.Background())
 	require.Zero(t, repo.claims, "no claim without a free slot")
 
-	require.ErrorIs(t, s.RunNow(context.Background(), 1), ErrIQShowcaseNoSlot)
+	require.ErrorIs(t, s.RunNow(context.Background(), 1, ""), ErrIQShowcaseNoSlot)
 	require.Zero(t, repo.claims)
 
 	s.releaseSlot()
 	repo.claimNil = true
-	require.ErrorIs(t, s.RunNow(context.Background(), 1), ErrIQShowcaseItemBusy)
+	require.ErrorIs(t, s.RunNow(context.Background(), 1, ""), ErrIQShowcaseItemBusy)
 	require.Len(t, s.sem, iqShowcaseMaxConcurrent-1, "a failed claim gives the slot back")
-	require.ErrorIs(t, s.RunNow(context.Background(), 99), ErrIQShowcaseItemNotFound)
+	require.ErrorIs(t, s.RunNow(context.Background(), 99, IQShowcaseCheckLogic), ErrIQShowcaseItemNotFound)
 }
 
 func TestIQShowcaseRunNow_RunsAndReleasesSlot(t *testing.T) {
@@ -273,7 +361,7 @@ func TestIQShowcaseRunNow_RunsAndReleasesSlot(t *testing.T) {
 	repo.items[1] = iqShowcaseTestItem()
 	repo.owned = false // a round that lost its lease only logs
 	s := newIQShowcaseTestService(repo, gw, true)
-	require.NoError(t, s.RunNow(context.Background(), 1))
+	require.NoError(t, s.RunNow(context.Background(), 1, ""))
 	select {
 	case <-repo.done:
 	case <-time.After(5 * time.Second):
@@ -285,59 +373,124 @@ func TestIQShowcaseRunNow_RunsAndReleasesSlot(t *testing.T) {
 }
 
 func TestIQShowcaseNormalizeItem(t *testing.T) {
-	repo := newIQShowcaseFakeRepo()
-	s := newIQShowcaseTestService(repo, nil, true)
-	ok := func() *IQShowcaseItem {
-		it := iqShowcaseTestItem()
-		it.IntervalMinutes, it.MaxCards = 0, 0
-		return it
-	}
-	it := ok()
-	require.NoError(t, s.normalizeItem(context.Background(), it))
-	require.Equal(t, iqShowcaseDefaultInterval, it.IntervalMinutes)
+	it := iqShowcaseTestItem()
+	it.IntervalMinutes, it.LogicIntervalMinutes, it.MaxCards, it.Title = 0, 0, 0, " "
+	require.NoError(t, normalizeIQShowcaseItem(it, false))
+	require.Equal(t, 10, it.IntervalMinutes)
+	require.Equal(t, 10, it.LogicIntervalMinutes)
 	require.Equal(t, iqShowcaseDefaultMaxCards, it.MaxCards)
+	require.Equal(t, "gpt-x", it.Title, "an empty title falls back to the model")
 
 	bad := map[string]func(*IQShowcaseItem){
-		"IQ_SHOWCASE_TITLE_INVALID":      func(i *IQShowcaseItem) { i.Title = " " },
-		"IQ_SHOWCASE_GROUP_NOT_FOUND":    func(i *IQShowcaseItem) { i.GroupID = 77 },
-		"IQ_SHOWCASE_KEY_REQUIRED":       func(i *IQShowcaseItem) { i.APIKeyID = nil },
-		"IQ_SHOWCASE_KEY_INVALID":        func(i *IQShowcaseItem) { k := int64(404); i.APIKeyID = &k },
+		"IQ_SHOWCASE_TITLE_INVALID":      func(i *IQShowcaseItem) { i.Title = strings.Repeat("a", 101) },
 		"IQ_SHOWCASE_PROTOCOL_INVALID":   func(i *IQShowcaseItem) { i.Protocol = "grpc" },
 		"IQ_SHOWCASE_MODEL_INVALID":      func(i *IQShowcaseItem) { i.Model = "" },
 		"IQ_SHOWCASE_PROMPT_INVALID":     func(i *IQShowcaseItem) { i.Prompt = strings.Repeat("a", iqShowcaseMaxPromptBytes+1) },
 		"IQ_SHOWCASE_REASONING_INVALID":  func(i *IQShowcaseItem) { i.ReasoningEffort = "max" },
 		"IQ_SHOWCASE_MAX_TOKENS_INVALID": func(i *IQShowcaseItem) { i.MaxOutputTokens = -1 },
-		"IQ_SHOWCASE_INTERVAL_INVALID":   func(i *IQShowcaseItem) { i.IntervalMinutes = 1441 },
+		"IQ_SHOWCASE_INTERVAL_INVALID":   func(i *IQShowcaseItem) { i.LogicIntervalMinutes = 1441 },
 		"IQ_SHOWCASE_MAX_CARDS_INVALID":  func(i *IQShowcaseItem) { i.MaxCards = 101 },
+		"IQ_SHOWCASE_ALERT_INVALID":      func(i *IQShowcaseItem) { i.AlertThreshold = 0 },
 	}
 	for reason, mutate := range bad {
-		it := ok()
+		it := iqShowcaseTestItem()
 		mutate(it)
-		require.Equal(t, reason, infraerrors.Reason(s.normalizeItem(context.Background(), it)), reason)
+		require.Equal(t, reason, infraerrors.Reason(normalizeIQShowcaseItem(it, false)), reason)
 	}
-	// A key of another group is refused.
-	g := int64(6)
-	repo.keys[10] = &IQShowcaseRunKey{Key: "k", GroupID: &g, Status: StatusAPIKeyActive}
-	it = ok()
-	k := int64(10)
-	it.APIKeyID = &k
-	require.Equal(t, "IQ_SHOWCASE_KEY_INVALID", infraerrors.Reason(s.normalizeItem(context.Background(), it)))
 }
 
-// An item whose key or group is gone fails the full save validation, but it
-// must still be possible to switch it off.
+
+func TestIQShowcaseCreate_GroupAndModelAreEnough(t *testing.T) {
+	repo, keys := newIQShowcaseFakeRepo(), &iqShowcaseFakeKeys{}
+	s := newIQShowcaseTestService(repo, nil, true)
+	s.apiKeys = keys
+	in := &IQShowcaseItemInput{GroupID: ptr(int64(5)), Model: ptr("gpt-x")}
+	it, err := s.CreateItem(context.Background(), 1, in)
+	require.NoError(t, err)
+	require.Equal(t, int64(77), *it.APIKeyID)
+	require.Equal(t, 1, keys.created)
+	require.Equal(t, IQShowcaseProtocolOpenAIResponses, it.Protocol)
+	require.True(t, it.Enabled && it.Public && it.SVGEnabled && it.LogicEnabled && it.AlertInvalidEnabled)
+	require.False(t, it.AlertLowEnabled)
+	require.Equal(t, 7, *it.PromptRev)
+	require.Equal(t, []int{10, 10, 12}, []int{it.IntervalMinutes, it.LogicIntervalMinutes, it.MaxCards})
+	require.Zero(t, it.LogicSetID)
+
+	repo.monitored = 55
+	it, err = s.CreateItem(context.Background(), 1, in)
+	require.NoError(t, err)
+	require.Equal(t, int64(55), *it.APIKeyID, "an existing monitor key is reused")
+	require.Equal(t, 1, keys.created)
+
+	it, err = s.CreateItem(context.Background(), 1, &IQShowcaseItemInput{GroupID: ptr(int64(5)), Model: ptr("m"), Prompt: ptr("mine")})
+	require.NoError(t, err)
+	require.Nil(t, it.PromptRev, "a prompt without use_global_prompt is custom (older page)")
+	require.Equal(t, "mine", it.Prompt)
+
+	repo.monitored, keys.err = 0, ErrGroupNotAllowed
+	_, err = s.CreateItem(context.Background(), 1, in)
+	require.ErrorIs(t, err, ErrIQShowcaseKeyNotAllowed)
+
+	repo.keys[10] = iqShowcaseTestKey(5)
+	repo.keys[10].UserRole = RoleUser
+	in.APIKeyID = ptr(int64(10))
+	_, err = s.CreateItem(context.Background(), 1, in)
+	require.Equal(t, "IQ_SHOWCASE_KEY_INVALID", infraerrors.Reason(err))
+	in.GroupID = ptr(int64(404))
+	_, err = s.CreateItem(context.Background(), 1, in)
+	require.Equal(t, "IQ_SHOWCASE_GROUP_NOT_FOUND", infraerrors.Reason(err))
+}
+
+func TestIQShowcaseUpdate_KeepsWhatIsNotSent(t *testing.T) {
+	repo := newIQShowcaseFakeRepo()
+	s := newIQShowcaseTestService(repo, nil, true)
+	it := iqShowcaseTestItem()
+	it.PromptRev, it.Prompt, it.Public = ptr(7), "site prompt", true
+	repo.items[1] = it
+	delete(repo.keys, 9)
+	got, err := s.UpdateItem(context.Background(), 1, 1, &IQShowcaseItemInput{Title: ptr("new"), Prompt: ptr("site prompt")})
+	require.NoError(t, err, "an item with a dead key can still be renamed")
+	require.Equal(t, "new", got.Title)
+	require.True(t, got.Public && got.LogicEnabled)
+	require.NotNil(t, got.PromptRev, "the same text keeps following the site prompt")
+	got, err = s.UpdateItem(context.Background(), 1, 1, &IQShowcaseItemInput{Prompt: ptr("other"), Public: ptr(false)})
+	require.NoError(t, err)
+	require.Nil(t, got.PromptRev)
+	require.False(t, got.Public)
+	got, err = s.UpdateItem(context.Background(), 1, 1, &IQShowcaseItemInput{UseGlobalPrompt: ptr(true)})
+	require.NoError(t, err)
+	require.NotNil(t, got.PromptRev)
+	_, err = s.UpdateItem(context.Background(), 1, 1, &IQShowcaseItemInput{LogicSetID: ptr(int64(404))})
+	require.Equal(t, "IQ_SHOWCASE_SET_INVALID", infraerrors.Reason(err))
+}
+
+func TestCompareIQShowcaseItems(t *testing.T) {
+	cases := map[string]struct {
+		edit func(*IQShowcaseItem)
+		want IQShowcaseChange
+	}{
+		"title and intervals": {func(i *IQShowcaseItem) { i.Title, i.IntervalMinutes, i.Public = "x", 5, true }, IQShowcaseChange{}},
+		"model":               {func(i *IQShowcaseItem) { i.Model = "y" }, IQShowcaseChange{Drawing: true, Measurement: true}},
+		"key":                 {func(i *IQShowcaseItem) { i.APIKeyID = ptr(int64(1)) }, IQShowcaseChange{Drawing: true, Measurement: true}},
+		"prompt":              {func(i *IQShowcaseItem) { i.Prompt = "y" }, IQShowcaseChange{Drawing: true}},
+		"set":                 {func(i *IQShowcaseItem) { i.LogicSetID = 3 }, IQShowcaseChange{Measurement: true}},
+		"threshold":           {func(i *IQShowcaseItem) { i.AlertThreshold = 0.5 }, IQShowcaseChange{Alert: true}},
+		"enabled":             {func(i *IQShowcaseItem) { i.Enabled = false }, IQShowcaseChange{Alert: true}},
+	}
+	for name, c := range cases {
+		a, b := iqShowcaseTestItem(), iqShowcaseTestItem()
+		c.edit(b)
+		require.Equal(t, c.want, CompareIQShowcaseItems(a, b), name)
+	}
+}
+
+// An item whose key or group is gone must still be possible to switch off.
 func TestIQShowcaseSetEnabled_WorksWhenReferencesAreGone(t *testing.T) {
 	repo := newIQShowcaseFakeRepo()
 	s := newIQShowcaseTestService(repo, nil, true)
 	repo.items[1] = iqShowcaseTestItem()
 	delete(repo.keys, 9)
 	delete(repo.groups, 5)
-
-	full := iqShowcaseTestItem()
-	full.Enabled = false
-	_, err := s.UpdateItem(context.Background(), full)
-	require.Error(t, err, "a full save still validates")
-
 	got, err := s.SetEnabled(context.Background(), 1, false)
 	require.NoError(t, err)
 	require.False(t, got.Enabled)
@@ -346,23 +499,61 @@ func TestIQShowcaseSetEnabled_WorksWhenReferencesAreGone(t *testing.T) {
 }
 
 func TestIQShowcaseUserView(t *testing.T) {
+	ctx, user := context.Background(), IQShowcaseViewer{UserID: 3}
 	repo := newIQShowcaseFakeRepo()
-	_, err := newIQShowcaseTestService(repo, nil, false).UserView(context.Background())
+	_, err := newIQShowcaseTestService(repo, nil, false).UserView(ctx, user, 0)
 	require.ErrorIs(t, err, ErrIQShowcaseDisabled)
-	_, err = newIQShowcaseTestService(repo, nil, false).CardSVGs(context.Background(), []int64{1})
+	_, err = newIQShowcaseTestService(repo, nil, false).CardSVGs(ctx, user, []int64{1})
 	require.ErrorIs(t, err, ErrIQShowcaseDisabled)
 
+	at := time.Now()
+	repo.snaps[1] = &IQShowcaseLogicSnapshot{Scores: []float64{0.8, 0.2}, LastScoreAt: &at, LastStatus: IQProbeRunInvalid,
+		LastMessage: "secret reason", SetName: "secret set", Trend: []IQShowcaseTrendPoint{{At: at, Score: ptr(0.8)}, {At: at}}}
+	repo.snaps[2] = &IQShowcaseLogicSnapshot{Scores: []float64{0.1}}
 	s := newIQShowcaseTestService(repo, nil, true)
-	view, err := s.UserView(context.Background())
+	keys := &iqShowcaseFakeKeys{}
+	s.apiKeys = keys
+	view, err := s.UserView(ctx, user, 0)
+	require.NoError(t, err)
+	require.Len(t, view.Groups, 1, "an exclusive group is hidden")
+	first, second := view.Groups[0].Items[0], view.Groups[0].Items[1]
+	require.InDelta(t, 0.8, *first.Score, 1e-9)
+	require.Len(t, first.Trend, 2)
+	require.Equal(t, IQShowcaseStateAbnormal, first.LogicState)
+	require.Equal(t, IQShowcaseStateNormal, first.SVGState)
+	require.Equal(t, int64(7), first.Cards[0].ID, "the current prompt version by default")
+	require.Nil(t, second.Score, "no score while logic questions are off")
+	require.Equal(t, IQShowcaseStateIdle, second.LogicState)
+	require.Equal(t, IQShowcaseStateAbnormal, second.SVGState)
+	require.NotNil(t, second.Cards)
+	require.Equal(t, []int{7, 3}, view.PromptRevs)
+	raw, _ := json.Marshal(view)
+	require.NotContains(t, string(raw), "secret")
+	for _, field := range []string{"error", "account", "rule", "api_key", "threshold", "message"} {
+		require.NotContains(t, string(raw), field)
+	}
+
+	view, err = s.UserView(ctx, user, 3)
+	require.NoError(t, err)
+	require.Equal(t, int64(3), view.Groups[0].Items[0].Cards[0].ID)
+	view, err = s.UserView(ctx, IQShowcaseViewer{Admin: true}, 0)
 	require.NoError(t, err)
 	require.Len(t, view.Groups, 2)
-	require.Equal(t, "speed", view.Groups[0].GroupName)
-	require.Len(t, view.Groups[0].Items, 2)
-	require.Equal(t, []*IQShowcaseCardMeta{{ID: 11, Model: "m"}}, view.Groups[0].Items[0].Cards)
-	require.NotNil(t, view.Groups[0].Items[1].Cards, "an item without cards is listed with an empty list")
-	require.Equal(t, "pro", view.Groups[1].GroupName)
 
-	ids := make([]int64, iqShowcaseMaxSVGBatch+1)
-	_, err = s.CardSVGs(context.Background(), ids)
+	svgs, err := s.CardSVGs(ctx, user, []int64{1, 2})
+	require.NoError(t, err)
+	require.Len(t, svgs, 1)
+	keys.granted = map[int64]struct{}{6: {}}
+	view, err = s.UserView(ctx, user, 0)
+	require.NoError(t, err)
+	require.Len(t, view.Groups, 2)
+	svgs, err = s.CardSVGs(ctx, user, []int64{1, 2})
+	require.NoError(t, err)
+	require.Len(t, svgs, 2)
+	keys.err = fmt.Errorf("db down")
+	_, err = s.UserView(ctx, user, 0)
+	require.Error(t, err)
+
+	_, err = s.CardSVGs(ctx, IQShowcaseViewer{Admin: true}, make([]int64, iqShowcaseMaxSVGBatch+1))
 	require.Equal(t, "IQ_SHOWCASE_TOO_MANY_IDS", infraerrors.Reason(err))
 }

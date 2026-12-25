@@ -32,6 +32,7 @@ var (
 	ErrIQProbeQuestionNotFound = infraerrors.NotFound("IQ_PROBE_QUESTION_NOT_FOUND", "question not found")
 	ErrIQProbeMonitorNotFound  = infraerrors.NotFound("IQ_PROBE_MONITOR_NOT_FOUND", "monitor not found")
 	ErrIQProbeSetInUse         = infraerrors.Conflict("IQ_PROBE_SET_IN_USE", "question set is used by monitors")
+	ErrIQProbeSetBuiltin       = infraerrors.Conflict("IQ_PROBE_SET_BUILTIN", "the built-in question set cannot be deleted")
 	ErrIQProbeMonitorDuplicate = infraerrors.Conflict("IQ_PROBE_MONITOR_DUPLICATE", "monitor already exists for this account, model and question set")
 	ErrIQProbeMonitorBusy      = infraerrors.Conflict("IQ_PROBE_MONITOR_BUSY", "monitor is already running")
 	ErrIQProbeRunNotFound      = infraerrors.NotFound("IQ_PROBE_RUN_NOT_FOUND", "probe round not found")
@@ -95,6 +96,9 @@ func (s *IQProbeService) DeleteSet(ctx context.Context, id int64) error {
 	set, err := s.repo.GetSet(ctx, id)
 	if err != nil {
 		return err
+	}
+	if set.Builtin {
+		return ErrIQProbeSetBuiltin
 	}
 	if set.MonitorCount > 0 {
 		return ErrIQProbeSetInUse
@@ -238,15 +242,14 @@ func (s *IQProbeService) ExportSet(ctx context.Context, setID int64) (*IQProbeSe
 	return out, nil
 }
 
-// ImportSet creates a new set from an export. Every question is validated
-// before anything is written, so a bad file leaves no half-imported set.
-func (s *IQProbeService) ImportSet(ctx context.Context, data *IQProbeSetExport) (*IQProbeQuestionSet, error) {
+// parseIQProbeSet validates an export and returns it as rows to insert.
+func parseIQProbeSet(data *IQProbeSetExport) (*IQProbeQuestionSet, []*IQProbeQuestion, error) {
 	set := &IQProbeQuestionSet{Name: data.Name, Description: data.Description}
 	if err := normalizeIQProbeSet(set); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(data.Questions) == 0 || len(data.Questions) > iqProbeMaxQuestionsPerImport {
-		return nil, infraerrors.BadRequest("IQ_PROBE_INVALID_IMPORT", fmt.Sprintf("questions must have 1..%d items", iqProbeMaxQuestionsPerImport))
+		return nil, nil, infraerrors.BadRequest("IQ_PROBE_INVALID_IMPORT", fmt.Sprintf("questions must have 1..%d items", iqProbeMaxQuestionsPerImport))
 	}
 	questions := make([]*IQProbeQuestion, 0, len(data.Questions))
 	for i, e := range data.Questions {
@@ -260,9 +263,19 @@ func (s *IQProbeService) ImportSet(ctx context.Context, data *IQProbeSetExport) 
 			Note: e.Note, SortOrder: i,
 		}
 		if err := normalizeIQProbeQuestion(q); err != nil {
-			return nil, infraerrors.BadRequest("IQ_PROBE_INVALID_IMPORT", fmt.Sprintf("question #%d: %s", i+1, infraerrors.Message(err)))
+			return nil, nil, infraerrors.BadRequest("IQ_PROBE_INVALID_IMPORT", fmt.Sprintf("question #%d: %s", i+1, infraerrors.Message(err)))
 		}
 		questions = append(questions, q)
+	}
+	return set, questions, nil
+}
+
+// ImportSet creates a new set from an export. Every question is validated
+// before anything is written, so a bad file leaves no half-imported set.
+func (s *IQProbeService) ImportSet(ctx context.Context, data *IQProbeSetExport) (*IQProbeQuestionSet, error) {
+	set, questions, err := parseIQProbeSet(data)
+	if err != nil {
+		return nil, err
 	}
 	created, err := s.repo.CreateSet(ctx, set)
 	if err != nil {
@@ -775,14 +788,6 @@ func nextIQProbeAlertState(m *IQProbeMonitor, run *IQProbeRun) (IQProbeMonitorRu
 // sendAlert mails the ops alert recipients. The notify-channel feature only
 // exists on dev; switch to it once it is merged into this branch.
 func (s *IQProbeService) sendAlert(ctx context.Context, m *IQProbeMonitor, run *IQProbeRun, kind string) {
-	if s.opsService == nil || s.emailService == nil {
-		return
-	}
-	cfg, err := s.opsService.GetEmailNotificationConfig(ctx)
-	if err != nil || cfg == nil || !cfg.Alert.Enabled || len(cfg.Alert.Recipients) == 0 {
-		logger.LegacyPrintf("service.iq_probe", "[IQProbe] monitor=%d alert=%s not sent: ops alert e-mail disabled or no recipients", m.ID, kind)
-		return
-	}
 	target := fmt.Sprintf("%s (#%d) / %s / 题组 %s", m.AccountName, m.AccountID, m.Model, m.SetName)
 	var subject, headline string
 	switch kind {
@@ -802,15 +807,45 @@ func (s *IQProbeService) sendAlert(ctx context.Context, m *IQProbeMonitor, run *
 	if run.Message != "" {
 		body += "<p>" + run.Message + "</p>"
 	}
+	if err := sendIQAlertMail(ctx, s.opsService, s.emailService, subject, body); err != nil {
+		logger.LegacyPrintf("service.iq_probe", "[IQProbe] monitor=%d alert=%s not sent: %v", m.ID, kind, err)
+	}
+}
+
+// sendIQAlertMail mails the ops alert recipients. It fails when nobody got
+// the mail; one bad address does not make the others get it again on a retry.
+func sendIQAlertMail(ctx context.Context, ops *OpsService, email *EmailService, subject, body string) error {
+	if ops == nil || email == nil {
+		return errors.New("ops alert e-mail is not available")
+	}
+	cfg, err := ops.GetEmailNotificationConfig(ctx)
+	if err != nil {
+		return err
+	}
+	if cfg == nil || !cfg.Alert.Enabled || len(cfg.Alert.Recipients) == 0 {
+		return errors.New("ops alert e-mail disabled or no recipients")
+	}
+	sent := 0
+	var failed error
 	for _, to := range cfg.Alert.Recipients {
 		to = strings.TrimSpace(to)
 		if to == "" {
 			continue
 		}
-		if err := s.emailService.SendEmail(ctx, to, subject, body); err != nil {
-			logger.LegacyPrintf("service.iq_probe", "[IQProbe] monitor=%d alert mail to %s failed: %v", m.ID, to, err)
+		if err := email.SendEmail(ctx, to, subject, body); err != nil {
+			logger.LegacyPrintf("service.iq_probe", "[IQProbe] alert mail to %s failed: %v", to, err)
+			failed = err
+			continue
 		}
+		sent++
 	}
+	if sent > 0 {
+		return nil
+	}
+	if failed == nil {
+		failed = errors.New("no recipients")
+	}
+	return failed
 }
 
 // Maintenance closes runs orphaned by a crash and prunes old rows.

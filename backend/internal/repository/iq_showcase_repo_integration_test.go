@@ -5,6 +5,7 @@ package repository
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,250 +13,638 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestIQShowcaseRepositoryLifecycle(t *testing.T) {
-	ctx := context.Background()
-	client := testEntClient(t)
-	repo := NewIQShowcaseRepository(integrationDB)
-	suffix := time.Now().UnixNano()
-
-	group, err := client.Group.Create().SetName(fmt.Sprintf("iq-showcase-%d", suffix)).SetPlatform(service.PlatformOpenAI).Save(ctx)
-	require.NoError(t, err)
-	other, err := client.Group.Create().SetName(fmt.Sprintf("iq-showcase-other-%d", suffix)).SetPlatform(service.PlatformOpenAI).Save(ctx)
-	require.NoError(t, err)
-	user := createEntUser(t, ctx, client, fmt.Sprintf("iq-showcase-%d@example.com", suffix))
-	plain := fmt.Sprintf("sk-showcase-%d-ABCD", suffix)
-	key, err := client.APIKey.Create().SetUserID(user.ID).SetKey(plain).SetName("probe").SetGroupID(group.ID).Save(ctx)
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		bg := context.Background()
-		_, _ = integrationDB.ExecContext(bg, "DELETE FROM iq_showcase_items WHERE group_id IN ($1, $2)", group.ID, other.ID)
-		_, _ = integrationDB.ExecContext(bg, "DELETE FROM api_keys WHERE id = $1", key.ID)
-		_, _ = integrationDB.ExecContext(bg, "DELETE FROM users WHERE id = $1", user.ID)
-		_, _ = integrationDB.ExecContext(bg, "DELETE FROM groups WHERE id IN ($1, $2)", group.ID, other.ID)
-	})
-
-	// Keys and groups as the form and runner see them.
-	opts, err := repo.ListKeyOptions(ctx, group.ID)
-	require.NoError(t, err)
-	require.Len(t, opts, 1)
-	require.Equal(t, "sk-…ABCD", opts[0].Masked)
-	require.NotContains(t, opts[0].Masked, plain[3:10])
-	runKey, err := repo.GetRunKey(ctx, key.ID)
-	require.NoError(t, err)
-	require.Equal(t, plain, runKey.Key)
-	require.Equal(t, group.ID, *runKey.GroupID)
-	g, err := repo.GetGroup(ctx, group.ID)
-	require.NoError(t, err)
-	require.Equal(t, group.Name, g.Name)
-
-	keyID := key.ID
-	item, err := repo.CreateItem(ctx, &service.IQShowcaseItem{
-		Title: "pelican", GroupID: group.ID, APIKeyID: &keyID, Protocol: service.IQShowcaseProtocolOpenAIResponses,
-		Model: "gpt-x", Prompt: "draw", IntervalMinutes: 60, MaxCards: 2, Enabled: true,
-	})
-	require.NoError(t, err)
-	require.Equal(t, 1, item.ConfigRev)
-	require.Equal(t, "sk-…ABCD", item.APIKeyMasked)
-	require.Equal(t, group.Name, item.GroupName)
-
-	// A new item is due at once; a second claim while leased gets nothing.
-	due, err := repo.ListDueItemIDs(ctx, 100)
-	require.NoError(t, err)
-	require.Contains(t, due, item.ID)
-	claimed, err := repo.ClaimItem(ctx, item.ID, "tok-1", 7*time.Minute, true)
-	require.NoError(t, err)
-	require.NotNil(t, claimed)
-	require.Equal(t, "gpt-x", claimed.Model)
-	require.True(t, claimed.NextRunAt.After(time.Now().Add(50*time.Minute)), "the schedule moved forward")
-	again, err := repo.ClaimItem(ctx, item.ID, "tok-2", 7*time.Minute, false)
-	require.NoError(t, err)
-	require.Nil(t, again, "a manual run cannot take a held lease")
-
-	card := func(rev int) *service.IQShowcaseResult {
-		return &service.IQShowcaseResult{ItemID: item.ID, ConfigRev: rev, GroupID: group.ID, Model: "gpt-x", Success: true, SVG: "<svg/>"}
-	}
-	owned, err := repo.CompleteRound(ctx, item.ID, "wrong", card(1))
-	require.NoError(t, err)
-	require.False(t, owned, "only the lease holder may write")
-	owned, err = repo.CompleteRound(ctx, item.ID, "tok-1", card(1))
-	require.NoError(t, err)
-	require.True(t, owned)
-	owned, err = repo.CompleteRound(ctx, item.ID, "tok-1", card(1))
-	require.NoError(t, err)
-	require.False(t, owned, "the lease was released by the first completion")
-
-	// Fill up past max_cards through manual rounds.
-	for i := 0; i < 3; i++ {
-		tok := fmt.Sprintf("m-%d", i)
-		c, err := repo.ClaimItem(ctx, item.ID, tok, 7*time.Minute, false)
-		require.NoError(t, err)
-		require.NotNil(t, c)
-		ok, err := repo.CompleteRound(ctx, item.ID, tok, card(1))
-		require.NoError(t, err)
-		require.True(t, ok)
-	}
-	meta, err := repo.ListCardMeta(ctx, item.ID, group.ID, 10)
-	require.NoError(t, err)
-	require.Len(t, meta, 2, "only max_cards success cards are kept")
-	svgs, err := repo.GetCardSVGs(ctx, []int64{meta[0].ID, meta[1].ID, 999999999})
-	require.NoError(t, err)
-	require.Len(t, svgs, 2)
-
-	// Failures are kept apart and never push cards out.
-	c, err := repo.ClaimItem(ctx, item.ID, "f", 7*time.Minute, false)
-	require.NoError(t, err)
-	require.NotNil(t, c)
-	ok, err := repo.CompleteRound(ctx, item.ID, "f", &service.IQShowcaseResult{ItemID: item.ID, ConfigRev: 1, GroupID: group.ID, Model: "gpt-x", Error: "boom"})
-	require.NoError(t, err)
-	require.True(t, ok)
-	meta, err = repo.ListCardMeta(ctx, item.ID, group.ID, 10)
-	require.NoError(t, err)
-	require.Len(t, meta, 2)
-	fails := false
-	failed, err := repo.ListResults(ctx, item.ID, &fails, 10)
-	require.NoError(t, err)
-	require.Len(t, failed, 1)
-	require.Equal(t, "boom", failed[0].Error)
-
-	// A round that outlived its lease cannot write or release a newer lease.
-	c, err = repo.ClaimItem(ctx, item.ID, "old", time.Second, false)
-	require.NoError(t, err)
-	require.NotNil(t, c)
-	time.Sleep(1100 * time.Millisecond)
-	c, err = repo.ClaimItem(ctx, item.ID, "new", 7*time.Minute, false)
-	require.NoError(t, err)
-	require.NotNil(t, c, "an expired lease can be taken over")
-	ok, err = repo.CompleteRound(ctx, item.ID, "old", card(1))
-	require.NoError(t, err)
-	require.False(t, ok)
-	held, err := repo.GetItem(ctx, item.ID)
-	require.NoError(t, err)
-	require.NotNil(t, held.LeaseUntil, "the newer lease is untouched")
-	ok, err = repo.CompleteRound(ctx, item.ID, "new", card(1))
-	require.NoError(t, err)
-	require.True(t, ok)
-
-	// Edits that do not change the output keep the rev.
-	item.Title, item.MaxCards, item.IntervalMinutes, item.SortOrder = "pelican 2", 2, 30, 4
-	updated, err := repo.UpdateItem(ctx, item)
-	require.NoError(t, err)
-	require.Equal(t, 1, updated.ConfigRev)
-	meta, err = repo.ListCardMeta(ctx, item.ID, group.ID, 10)
-	require.NoError(t, err)
-	require.Len(t, meta, 2, "cards survive a cosmetic edit")
-
-	// An edit that changes the output starts a new rev; old cards stay.
-	item.Model = "gpt-y"
-	updated, err = repo.UpdateItem(ctx, item)
-	require.NoError(t, err)
-	require.Equal(t, 2, updated.ConfigRev)
-	updated, err = repo.UpdateItem(ctx, item)
-	require.NoError(t, err)
-	require.Equal(t, 2, updated.ConfigRev, "saving the same output fields again keeps the rev")
-
-	// A stale full write (an admin who loaded the item before another admin
-	// changed the prompt) is compared with the row as it is now, so it starts
-	// a new rev instead of relabelling cards drawn from the other prompt.
-	stale := *item
-	edited := *item
-	edited.Prompt = "draw a fox"
-	updated, err = repo.UpdateItem(ctx, &edited)
-	require.NoError(t, err)
-	require.Equal(t, 3, updated.ConfigRev)
-	stale.Title = "only the title"
-	updated, err = repo.UpdateItem(ctx, &stale)
-	require.NoError(t, err)
-	require.Equal(t, 4, updated.ConfigRev)
-	require.Equal(t, "draw", updated.Prompt)
-	item = updated
-	meta, err = repo.ListCardMeta(ctx, item.ID, group.ID, 10)
-	require.NoError(t, err)
-	require.Len(t, meta, 2, "cards of earlier revs stay after the prompt or model changes")
-	kept := meta[0].ID
-	svgs, err = repo.GetCardSVGs(ctx, []int64{kept})
-	require.NoError(t, err)
-	require.Len(t, svgs, 1, "and their SVGs are still served")
-	// A new card pushes the oldest one out, whatever rev drew it.
-	c, err = repo.ClaimItem(ctx, item.ID, "late", 7*time.Minute, false)
-	require.NoError(t, err)
-	require.NotNil(t, c)
-	ok, err = repo.CompleteRound(ctx, item.ID, "late", card(item.ConfigRev))
-	require.NoError(t, err)
-	require.True(t, ok)
-	meta, err = repo.ListCardMeta(ctx, item.ID, group.ID, 10)
-	require.NoError(t, err)
-	require.Len(t, meta, 2)
-	require.Equal(t, kept, meta[1].ID)
-	successes := true
-	all, err := repo.ListResults(ctx, item.ID, &successes, 10)
-	require.NoError(t, err)
-	require.Len(t, all, 2)
-
-	// Moving the item to another group drops the old group's cards.
-	moved := *item
-	moved.GroupID = other.ID
-	moved.APIKeyID = nil
-	updated, err = repo.UpdateItem(ctx, &moved)
-	require.NoError(t, err)
-	all, err = repo.ListResults(ctx, item.ID, &successes, 10)
-	require.NoError(t, err)
-	require.Empty(t, all)
-	updated.GroupID, updated.APIKeyID = group.ID, item.APIKeyID
-	item, err = repo.UpdateItem(ctx, updated)
-	require.NoError(t, err)
-
-	// The user view only lists enabled items of live groups.
-	visible, err := repo.ListVisibleItems(ctx)
-	require.NoError(t, err)
-	require.True(t, containsShowcaseItem(visible, item.ID))
-	_, err = integrationDB.ExecContext(ctx, "UPDATE groups SET deleted_at = NOW() WHERE id = $1", group.ID)
-	require.NoError(t, err)
-	visible, err = repo.ListVisibleItems(ctx)
-	require.NoError(t, err)
-	require.False(t, containsShowcaseItem(visible, item.ID), "a soft-deleted group disappears")
-	g, err = repo.GetGroup(ctx, group.ID)
-	require.NoError(t, err)
-	require.Nil(t, g)
-	_, err = integrationDB.ExecContext(ctx, "UPDATE groups SET deleted_at = NULL WHERE id = $1", group.ID)
-	require.NoError(t, err)
-
-	// Maintenance prunes old failures and over-limit cards.
-	_, err = integrationDB.ExecContext(ctx, "UPDATE iq_showcase_results SET created_at = NOW() - INTERVAL '40 days' WHERE item_id = $1 AND NOT success", item.ID)
-	require.NoError(t, err)
-	_, err = integrationDB.ExecContext(ctx, `INSERT INTO iq_showcase_results (item_id, config_rev, group_id, model, success, svg)
-		SELECT $1, $3, $2, 'gpt-y', TRUE, '<svg/>' FROM generate_series(1, 5)`, item.ID, group.ID, item.ConfigRev)
-	require.NoError(t, err)
-	require.NoError(t, repo.Maintenance(ctx, 30*24*time.Hour))
-	failed, err = repo.ListResults(ctx, item.ID, &fails, 10)
-	require.NoError(t, err)
-	require.Empty(t, failed)
-	meta, err = repo.ListCardMeta(ctx, item.ID, group.ID, 10)
-	require.NoError(t, err)
-	require.Len(t, meta, 2)
-
-	// Switching off needs no valid key or group.
-	_, err = integrationDB.ExecContext(ctx, "UPDATE api_keys SET deleted_at = NOW() WHERE id = $1", key.ID)
-	require.NoError(t, err)
-	off, err := repo.SetEnabled(ctx, item.ID, false)
-	require.NoError(t, err)
-	require.False(t, off.Enabled)
-	require.Equal(t, item.ConfigRev, off.ConfigRev, "switching does not start a new rev")
-	visible, err = repo.ListVisibleItems(ctx)
-	require.NoError(t, err)
-	require.False(t, containsShowcaseItem(visible, item.ID), "a switched-off item leaves the user page")
-	_, err = repo.SetEnabled(ctx, 999999999, true)
-	require.ErrorIs(t, err, service.ErrIQShowcaseItemNotFound)
-
-	require.NoError(t, repo.DeleteItem(ctx, item.ID))
-	_, err = repo.GetItem(ctx, item.ID)
-	require.ErrorIs(t, err, service.ErrIQShowcaseItemNotFound)
+type iqShowcaseFixture struct {
+	t            *testing.T
+	ctx          context.Context
+	repo         *iqShowcaseRepository
+	probe        service.IQProbeRepository
+	group, other int64
+	user, key    int64
+	builtin      int64
 }
 
-func containsShowcaseItem(items []*service.IQShowcaseVisibleItem, id int64) bool {
-	for _, it := range items {
-		if it.ID == id {
-			return true
+func iqShowcaseExec(t *testing.T, query string, args ...any) {
+	t.Helper()
+	_, err := integrationDB.ExecContext(context.Background(), query, args...)
+	require.NoError(t, err)
+}
+
+func newIQShowcaseFixture(t *testing.T) *iqShowcaseFixture {
+	ctx := context.Background()
+	client := testEntClient(t)
+	f := &iqShowcaseFixture{t: t, ctx: ctx, repo: NewIQShowcaseRepository(integrationDB).(*iqShowcaseRepository), probe: NewIQProbeRepository(integrationDB)}
+	suffix := time.Now().UnixNano()
+	for i, dst := range []*int64{&f.group, &f.other} {
+		g, err := client.Group.Create().SetName(fmt.Sprintf("iq-showcase-%d-%d", i, suffix)).SetPlatform(service.PlatformOpenAI).Save(ctx)
+		require.NoError(t, err)
+		*dst = g.ID
+	}
+	user := createEntUser(t, ctx, client, fmt.Sprintf("iq-showcase-%d@example.com", suffix))
+	f.user = user.ID
+	iqShowcaseExec(t, "UPDATE users SET role = 'admin' WHERE id = $1", user.ID)
+	key, err := client.APIKey.Create().SetUserID(user.ID).SetKey(fmt.Sprintf("sk-showcase-%d-ABCD", suffix)).SetName("probe").SetGroupID(f.group).Save(ctx)
+	require.NoError(t, err)
+	f.key = key.ID
+	require.NoError(t, f.repo.Seed(ctx, &service.IQProbeQuestionSet{Name: "builtin"}, []*service.IQProbeQuestion{
+		{Title: "a", Prompt: "p", ExpectedAnswer: "1", JudgeType: "numeric", Weight: 1, Enabled: true},
+	}, "default prompt"))
+	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT id FROM iq_probe_question_sets WHERE builtin").Scan(&f.builtin))
+	t.Cleanup(func() {
+		for _, q := range []string{
+			"DELETE FROM iq_showcase_items WHERE group_id IN ($1, $2)", "DELETE FROM iq_showcase_group_leases WHERE group_id IN ($1, $2)",
+			"DELETE FROM intent_route_hits WHERE group_id IN ($1, $2)", "DELETE FROM usage_logs WHERE group_id IN ($1, $2)",
+			"DELETE FROM api_keys WHERE group_id IN ($1, $2)", "DELETE FROM groups WHERE id IN ($1, $2)",
+		} {
+			_, _ = integrationDB.ExecContext(context.Background(), q, f.group, f.other)
+		}
+		_, _ = integrationDB.ExecContext(context.Background(), "DELETE FROM users WHERE id = $1", f.user)
+	})
+	return f
+}
+
+func (f *iqShowcaseFixture) item(edit func(*service.IQShowcaseItem)) *service.IQShowcaseItem {
+	f.t.Helper()
+	key := f.key
+	it := &service.IQShowcaseItem{Title: "pelican", GroupID: f.group, APIKeyID: &key, Protocol: service.IQShowcaseProtocolOpenAIResponses,
+		Model: "gpt-x", Prompt: "draw", SVGEnabled: true, IntervalMinutes: 60, MaxCards: 2, Enabled: true, Public: true,
+		LogicEnabled: true, LogicIntervalMinutes: 10, AlertThreshold: 0.7, AlertLowRounds: 2, AlertInvalidRounds: 3}
+	if edit != nil {
+		edit(it)
+	}
+	out, err := f.repo.CreateItem(f.ctx, it, false)
+	require.NoError(f.t, err)
+	return out
+}
+
+func (f *iqShowcaseFixture) edit(id int64, change func(*service.IQShowcaseItem)) *service.IQShowcaseItem {
+	f.t.Helper()
+	out, err := f.repo.UpdateItem(f.ctx, id, func(cur *service.IQShowcaseItem) (*service.IQShowcaseItem, bool, error) {
+		change(cur)
+		return cur, cur.PromptRev != nil, nil
+	})
+	require.NoError(f.t, err)
+	return out
+}
+
+func (f *iqShowcaseFixture) claim(id int64, check, token string) (*service.IQShowcaseItem, service.IQShowcaseLease) {
+	f.t.Helper()
+	it, err := f.repo.ClaimItem(f.ctx, id, check, token, 7*time.Minute, false)
+	require.NoError(f.t, err)
+	if it == nil {
+		return nil, service.IQShowcaseLease{}
+	}
+	return it, service.IQShowcaseLease{GroupID: it.GroupID, ItemID: id, Token: token}
+}
+
+func (f *iqShowcaseFixture) draw(id int64, change func(*service.IQShowcaseResult)) bool {
+	f.t.Helper()
+	it, l := f.claim(id, service.IQShowcaseCheckSVG, "draw")
+	require.NotNil(f.t, it)
+	res := &service.IQShowcaseResult{ItemID: id, ConfigRev: it.ConfigRev, PromptRev: it.PromptRev, GroupID: it.GroupID, APIKeyID: it.APIKeyID, Model: it.Model, Success: true, SVG: "<svg/>"}
+	if change != nil {
+		change(res)
+	}
+	ok, err := f.repo.CompleteRound(f.ctx, l, res)
+	require.NoError(f.t, err)
+	return ok
+}
+
+// round answers the questions once; meanwhile runs while the round is open.
+func (f *iqShowcaseFixture) round(id int64, score float64, meanwhile func()) (run *service.IQShowcaseRun, advanced bool) {
+	f.t.Helper()
+	it, l := f.claim(id, service.IQShowcaseCheckLogic, "logic")
+	require.NotNil(f.t, it)
+	set, err := f.repo.GetLogicSet(f.ctx, it.LogicSetID)
+	require.NoError(f.t, err)
+	now := time.Now()
+	run = &service.IQShowcaseRun{ItemID: id, GroupID: it.GroupID, APIKeyID: it.APIKeyID, Protocol: it.Protocol, Model: it.Model, ReasoningEffort: it.ReasoningEffort, MaxOutputTokens: it.MaxOutputTokens,
+		SetID: set.ID, SetName: set.Name, SetRevision: set.Revision, LogicRev: it.LogicRev, AlertRev: it.AlertRev, Trigger: "manual",
+		Status: service.IQProbeRunScored, Score: &score, TotalCount: len(set.Questions), StartedAt: now}
+	if score < 0 {
+		run.Status, run.Score = service.IQProbeRunInvalid, nil
+	}
+	if meanwhile != nil {
+		meanwhile()
+	}
+	ok, err := f.repo.CompleteLogicRound(f.ctx, l, run, []*service.IQShowcaseAnswer{{QuestionID: 1, Verdict: "correct", Weight: 1,
+		IQShowcaseRoute: service.IQShowcaseRoute{RequestedAt: &now, RequestID: fmt.Sprintf("client:%d", now.UnixNano()), RouteState: "pending"}}},
+		func(cur *service.IQShowcaseItem) *service.IQShowcaseAlertUpdate {
+			advanced = true
+			return &service.IQShowcaseAlertUpdate{StateVer: "v", ConsecutiveLow: cur.ConsecutiveLow + 1, State: "low", Kind: "low", Body: "body"}
+		})
+	require.NoError(f.t, err)
+	require.True(f.t, ok)
+	return run, advanced
+}
+
+func (f *iqShowcaseFixture) snap(id int64) *service.IQShowcaseLogicSnapshot {
+	f.t.Helper()
+	m, err := f.repo.ListLogicSnapshots(f.ctx, []int64{id})
+	require.NoError(f.t, err)
+	return m[id]
+}
+
+func TestIQShowcaseLeases(t *testing.T) {
+	f := newIQShowcaseFixture(t)
+	a, b := f.item(nil), f.item(nil)
+	key2 := f.key
+	c := f.item(func(i *service.IQShowcaseItem) { i.GroupID, i.APIKeyID = f.other, &key2 })
+
+	due, err := f.repo.ListDue(f.ctx, 1000)
+	require.NoError(t, err)
+	perGroup := map[int64]int{}
+	for _, d := range due {
+		it, err := f.repo.GetItem(f.ctx, d.ItemID)
+		require.NoError(t, err)
+		perGroup[it.GroupID]++
+	}
+	require.Equal(t, 1, perGroup[f.group], "a group offers only its earliest check")
+	require.Equal(t, 1, perGroup[f.other])
+
+	// Both items, both checks, scheduled and manual: one winner.
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	wins := []service.IQShowcaseLease{}
+	for n := 0; n < 16; n++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			id, check := a.ID, service.IQShowcaseCheckSVG
+			if n%2 == 0 {
+				id = b.ID
+			}
+			if n%4 < 2 {
+				check = service.IQShowcaseCheckLogic
+			}
+			tok := fmt.Sprintf("race-%d", n)
+			it, err := f.repo.ClaimItem(f.ctx, id, check, tok, 7*time.Minute, n < 8)
+			if err == nil && it != nil {
+				mu.Lock()
+				wins = append(wins, service.IQShowcaseLease{GroupID: f.group, ItemID: id, Token: tok})
+				mu.Unlock()
+			}
+		}(n)
+	}
+	wg.Wait()
+	require.Len(t, wins, 1)
+	busy, _ := f.claim(c.ID, service.IQShowcaseCheckSVG, "c")
+	require.NotNil(t, busy, "another group is not held up")
+	due, err = f.repo.ListDue(f.ctx, 1000)
+	require.NoError(t, err)
+	for _, d := range due {
+		require.NotContains(t, []int64{a.ID, b.ID, c.ID}, d.ItemID, "busy groups are left out")
+	}
+
+	// Renewing works, and stops once the item is deleted; the group stays
+	// taken until the worker lets go.
+	win := wins[0]
+	ok, err := f.repo.RenewLease(f.ctx, win, 7*time.Minute)
+	require.NoError(t, err)
+	require.True(t, ok)
+	running, err := f.repo.GetItem(f.ctx, win.ItemID)
+	require.NoError(t, err)
+	require.NotEmpty(t, running.RunningCheck)
+	survivor := a.ID + b.ID - win.ItemID
+	require.NoError(t, f.repo.DeleteItem(f.ctx, win.ItemID))
+	ok, err = f.repo.RenewLease(f.ctx, win, 7*time.Minute)
+	require.NoError(t, err)
+	require.False(t, ok)
+	again, _ := f.claim(survivor, service.IQShowcaseCheckSVG, "x")
+	require.Nil(t, again)
+	ok, err = f.repo.CompleteRound(f.ctx, win, &service.IQShowcaseResult{ConfigRev: 1, GroupID: f.group, Success: true})
+	require.NoError(t, err)
+	require.False(t, ok, "nothing is stored for a deleted item")
+	again, l := f.claim(survivor, service.IQShowcaseCheckSVG, "x")
+	require.NotNil(t, again, "completing released the group")
+
+	// An expired lease can be taken over; its old holder can neither write nor
+	// release the new one.
+	iqShowcaseExec(t, "UPDATE iq_showcase_group_leases SET lease_until = NOW() - INTERVAL '1 second' WHERE group_id = $1", f.group)
+	ok, err = f.repo.RenewLease(f.ctx, l, time.Minute)
+	require.NoError(t, err)
+	require.False(t, ok)
+	next, _ := f.claim(survivor, service.IQShowcaseCheckLogic, "new")
+	require.NotNil(t, next)
+	ok, err = f.repo.CompleteRound(f.ctx, l, &service.IQShowcaseResult{ConfigRev: 1, GroupID: f.group, Success: true})
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.NoError(t, f.repo.ReleaseLease(f.ctx, l))
+	still, _ := f.claim(survivor, service.IQShowcaseCheckLogic, "y")
+	require.Nil(t, still)
+
+	// A scheduled claim moves only its own check on.
+	iqShowcaseExec(t, "DELETE FROM iq_showcase_group_leases WHERE group_id = $1", f.group)
+	iqShowcaseExec(t, "UPDATE iq_showcase_items SET next_run_at = NOW(), logic_next_run_at = NOW() WHERE id = $1", survivor)
+	it, err := f.repo.ClaimItem(f.ctx, survivor, service.IQShowcaseCheckLogic, "s", time.Minute, true)
+	require.NoError(t, err)
+	require.NotNil(t, it)
+	require.WithinDuration(t, time.Now().Add(10*time.Minute), it.LogicNextRunAt, time.Minute)
+	require.WithinDuration(t, time.Now(), it.NextRunAt, time.Minute)
+	require.NoError(t, f.repo.ReleaseLease(f.ctx, service.IQShowcaseLease{GroupID: f.group, ItemID: survivor, Token: "s"}))
+	it, err = f.repo.ClaimItem(f.ctx, survivor, service.IQShowcaseCheckLogic, "s2", time.Minute, true)
+	require.NoError(t, err)
+	require.Nil(t, it, "not due any more")
+}
+
+func TestIQShowcaseCardsAndPrompts(t *testing.T) {
+	f := newIQShowcaseFixture(t)
+	it := f.item(nil)
+	require.Equal(t, "sk-…ABCD", it.APIKeyMasked)
+	require.Empty(t, it.KeyProblem)
+
+	for i := 0; i < 3; i++ {
+		require.True(t, f.draw(it.ID, nil))
+	}
+	require.True(t, f.draw(it.ID, func(r *service.IQShowcaseResult) { r.Success, r.SVG, r.Error = false, "", "boom" }))
+	got, err := f.repo.GetItem(f.ctx, it.ID)
+	require.NoError(t, err)
+	require.Equal(t, 2, got.SuccessCards, "only max_cards are kept and failures do not push them out")
+	require.False(t, *got.LastSuccess)
+
+	visible := func() *service.IQShowcaseVisibleItem {
+		list, err := f.repo.ListVisibleItems(f.ctx)
+		require.NoError(t, err)
+		for _, v := range list {
+			if v.ID == it.ID {
+				return v
+			}
+		}
+		return nil
+	}
+	require.False(t, *visible().LastDrawing)
+
+	// A cosmetic edit keeps the rev, a new model starts one and the drawing
+	// state is unknown until it ran.
+	require.Equal(t, 1, f.edit(it.ID, func(i *service.IQShowcaseItem) { i.Title = "x" }).ConfigRev)
+	require.Equal(t, 2, f.edit(it.ID, func(i *service.IQShowcaseItem) { i.Model = "gpt-y" }).ConfigRev)
+	require.Nil(t, visible().LastDrawing)
+
+	// Custom cards and those of a site-wide version have their own quota.
+	it, err = f.repo.UpdateItem(f.ctx, it.ID, func(cur *service.IQShowcaseItem) (*service.IQShowcaseItem, bool, error) { return cur, true, nil })
+	require.NoError(t, err)
+	require.NotNil(t, it.PromptRev)
+	first := *it.PromptRev
+	for i := 0; i < 3; i++ {
+		f.draw(it.ID, nil)
+	}
+	meta, err := f.repo.ListCardMeta(f.ctx, it.ID, f.group, first, 2)
+	require.NoError(t, err)
+	require.Len(t, meta, 4)
+
+	same, err := f.repo.SavePrompt(f.ctx, it.Prompt)
+	require.NoError(t, err)
+	require.Equal(t, first, same.Rev, "the same text adds no version")
+	saved, err := f.repo.SavePrompt(f.ctx, fmt.Sprintf("prompt %d", time.Now().UnixNano()))
+	require.NoError(t, err)
+	it, err = f.repo.GetItem(f.ctx, it.ID)
+	require.NoError(t, err)
+	require.Equal(t, []any{saved.Rev, saved.Prompt, 4}, []any{*it.PromptRev, it.Prompt, it.ConfigRev})
+	meta, err = f.repo.ListCardMeta(f.ctx, it.ID, f.group, saved.Rev, 2)
+	require.NoError(t, err)
+	require.Len(t, meta, 2, "custom cards stay whatever version is chosen")
+	revs, err := f.repo.ListCardPromptRevs(f.ctx, []int64{it.ID})
+	require.NoError(t, err)
+	require.Equal(t, []int{first}, revs)
+
+	// Publishing while items are created leaves none on an old version.
+	var wg sync.WaitGroup
+	ids := make([]int64, 6)
+	for n := range ids {
+		wg.Add(2)
+		go func(n int) {
+			defer wg.Done()
+			_, _ = f.repo.SavePrompt(f.ctx, fmt.Sprintf("race %d %d", n, time.Now().UnixNano()))
+		}(n)
+		go func(n int) {
+			defer wg.Done()
+			key := f.key
+			created, err := f.repo.CreateItem(f.ctx, &service.IQShowcaseItem{Title: "r", GroupID: f.group, APIKeyID: &key, Protocol: "openai_chat", Model: "m",
+				IntervalMinutes: 10, MaxCards: 1, LogicIntervalMinutes: 10}, true)
+			if err == nil {
+				ids[n] = created.ID
+			}
+		}(n)
+	}
+	wg.Wait()
+	prompts, err := f.repo.ListPrompts(f.ctx)
+	require.NoError(t, err)
+	for _, id := range ids {
+		created, err := f.repo.GetItem(f.ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, prompts[0].Rev, *created.PromptRev)
+		require.Equal(t, prompts[0].Prompt, created.Prompt)
+	}
+
+	// Only five site-wide versions are kept.
+	for rev := 1; rev <= 7; rev++ {
+		iqShowcaseExec(t, `INSERT INTO iq_showcase_results (item_id, config_rev, group_id, model, success, svg, prompt_rev) VALUES ($1, 1, $2, 'm', TRUE, '<svg/>', $3)`, it.ID, f.group, 1000+rev)
+	}
+	require.NoError(t, f.repo.Maintenance(f.ctx, time.Hour, time.Hour, time.Hour))
+	revs, err = f.repo.ListCardPromptRevs(f.ctx, []int64{it.ID})
+	require.NoError(t, err)
+	require.ElementsMatch(t, []int{1003, 1004, 1005, 1006, 1007}, revs)
+
+	// SVGs: public ones for users, all for administrators.
+	meta, err = f.repo.ListCardMeta(f.ctx, it.ID, f.group, 1007, 2)
+	require.NoError(t, err)
+	svgs := func(public bool) int {
+		out, err := f.repo.GetCardSVGs(f.ctx, []int64{meta[0].ID}, public)
+		require.NoError(t, err)
+		return len(out)
+	}
+	require.Equal(t, 1, svgs(true))
+	f.edit(it.ID, func(i *service.IQShowcaseItem) { i.Public = false })
+	require.Nil(t, visible())
+	require.Equal(t, []int{0, 1}, []int{svgs(true), svgs(false)})
+	f.edit(it.ID, func(i *service.IQShowcaseItem) { i.Public = true })
+	require.False(t, visible().Restricted)
+	iqShowcaseExec(t, "UPDATE groups SET is_exclusive = TRUE WHERE id = $1", f.group)
+	require.True(t, visible().Restricted)
+	iqShowcaseExec(t, "UPDATE groups SET is_exclusive = FALSE, subscription_type = 'subscription' WHERE id = $1", f.group)
+	require.True(t, visible().Restricted)
+	cards, err := f.repo.ListRecentCards(f.ctx, 3)
+	require.NoError(t, err)
+	require.Len(t, cards[it.ID], 3)
+
+	// Moving to another group drops the old group's cards.
+	f.edit(it.ID, func(i *service.IQShowcaseItem) { i.GroupID = f.other })
+	all, err := f.repo.ListResults(f.ctx, it.ID, nil, 50)
+	require.NoError(t, err)
+	for _, r := range all {
+		require.False(t, r.Success)
+	}
+}
+
+func TestIQShowcaseLogicRounds(t *testing.T) {
+	f := newIQShowcaseFixture(t)
+	set, err := f.probe.CreateSet(f.ctx, &service.IQProbeQuestionSet{Name: "own"})
+	require.NoError(t, err)
+	q, err := f.probe.CreateQuestion(f.ctx, &service.IQProbeQuestion{SetID: set.ID, Title: "t", Prompt: "p", ExpectedAnswer: "1", JudgeType: "exact", Weight: 1, Enabled: true})
+	require.NoError(t, err)
+	it := f.item(func(i *service.IQShowcaseItem) { i.LogicSetID = set.ID })
+	t.Cleanup(func() {
+		_, _ = integrationDB.ExecContext(context.Background(), "DELETE FROM iq_showcase_items WHERE id = $1", it.ID)
+		_ = f.probe.DeleteSet(context.Background(), set.ID)
+	})
+
+	_, advanced := f.round(it.ID, 0.5, nil)
+	require.True(t, advanced)
+	got, err := f.repo.GetItem(f.ctx, it.ID)
+	require.NoError(t, err)
+	require.Equal(t, []any{1, "low", "low"}, []any{got.ConsecutiveLow, got.AlertState, got.AlertPendingKind})
+	f.round(it.ID, -1, nil)
+	s := f.snap(it.ID)
+	require.Len(t, s.Trend, 2)
+	require.InDelta(t, 0.5, *s.Trend[0].Score, 1e-9, "oldest first")
+	require.Nil(t, s.Trend[1].Score)
+	require.Equal(t, []float64{0.5}, s.Scores)
+	require.Equal(t, service.IQProbeRunInvalid, s.LastStatus)
+
+	// A round that outlives a change is history only.
+	_, advanced = f.round(it.ID, 0.9, func() { f.edit(it.ID, func(i *service.IQShowcaseItem) { i.AlertThreshold = 0.6 }) })
+	require.False(t, advanced)
+	require.Equal(t, 0.9, f.snap(it.ID).Scores[0], "an alert setting does not touch the score")
+	got, _ = f.repo.GetItem(f.ctx, it.ID)
+	require.Equal(t, []any{0, "ok", ""}, []any{got.ConsecutiveLow, got.AlertState, got.AlertPendingKind})
+	f.edit(it.ID, func(i *service.IQShowcaseItem) { i.Model = "gpt-z" })
+	require.Empty(t, f.snap(it.ID).Trend)
+	f.edit(it.ID, func(i *service.IQShowcaseItem) { i.Model = "gpt-x" })
+	require.Empty(t, f.snap(it.ID).Trend, "changing back does not bring old scores back")
+	_, advanced = f.round(it.ID, 0.9, func() { f.edit(it.ID, func(i *service.IQShowcaseItem) { i.ReasoningEffort = "low" }) })
+	require.False(t, advanced)
+	require.Empty(t, f.snap(it.ID).Trend)
+
+	// Editing questions in place: the title is free, the text is not.
+	f.round(it.ID, 0.9, nil)
+	q.Title = "renamed"
+	q, err = f.probe.UpdateQuestion(f.ctx, q)
+	require.NoError(t, err)
+	require.Len(t, f.snap(it.ID).Scores, 1)
+	require.NoError(t, f.repo.Seed(f.ctx, &service.IQProbeQuestionSet{}, nil, "x"))
+	require.Len(t, f.snap(it.ID).Scores, 1, "a restart finds nothing to repair")
+	for _, text := range []string{"other", "p"} {
+		q.Prompt = text
+		q, err = f.probe.UpdateQuestion(f.ctx, q)
+		require.NoError(t, err)
+		require.Empty(t, f.snap(it.ID).Scores)
+	}
+	_, advanced = f.round(it.ID, 0.9, func() {
+		q.Weight = 2
+		_, err := f.probe.UpdateQuestion(f.ctx, q)
+		require.NoError(t, err)
+	})
+	require.False(t, advanced)
+
+	// An older image edits without raising revisions; Seed notices.
+	f.round(it.ID, 0.9, nil)
+	iqShowcaseExec(t, "UPDATE iq_probe_questions SET prompt = 'old image', updated_at = NOW() WHERE id = $1", q.ID)
+	require.NoError(t, f.repo.Seed(f.ctx, &service.IQProbeQuestionSet{}, nil, "x"))
+	require.Empty(t, f.snap(it.ID).Scores)
+	f.round(it.ID, 0.9, nil)
+	iqShowcaseExec(t, "UPDATE iq_showcase_items SET model = 'old image', prompt_rev = NULL WHERE id = $1", it.ID)
+	require.NoError(t, f.repo.Seed(f.ctx, &service.IQProbeQuestionSet{}, nil, "x"))
+	require.Empty(t, f.snap(it.ID).Scores)
+	f.edit(it.ID, func(i *service.IQShowcaseItem) { i.PromptRev = nil })
+	_, err = f.repo.UpdateItem(f.ctx, it.ID, func(c *service.IQShowcaseItem) (*service.IQShowcaseItem, bool, error) { return c, true, nil })
+	require.NoError(t, err)
+	iqShowcaseExec(t, "UPDATE iq_showcase_items SET prompt = 'edited by the old image' WHERE id = $1", it.ID)
+	require.NoError(t, f.repo.Seed(f.ctx, &service.IQProbeQuestionSet{}, nil, "x"))
+	got, err = f.repo.GetItem(f.ctx, it.ID)
+	require.NoError(t, err)
+	require.Nil(t, got.PromptRev, "an edited prompt is custom")
+
+	// Taking over the suggestion checks what was on screen under a lock.
+	f.round(it.ID, 0.9, nil)
+	adopted, err := f.repo.AdoptThreshold(f.ctx, it.ID, func(cur *service.IQShowcaseItem, rev int, scores []float64) (float64, error) {
+		require.Equal(t, f.snap(it.ID).SetRevision, rev)
+		require.Equal(t, []float64{0.9}, scores)
+		return 0.8, nil
+	})
+	require.NoError(t, err)
+	require.True(t, adopted.AlertLowEnabled)
+	require.InDelta(t, 0.8, adopted.AlertThreshold, 1e-9)
+	require.Equal(t, got.AlertRev+1, adopted.AlertRev)
+
+	err = f.probe.DeleteSet(f.ctx, set.ID)
+	require.ErrorIs(t, err, service.ErrIQProbeSetInUse)
+	sets, err := f.probe.ListSets(f.ctx)
+	require.NoError(t, err)
+	for _, s := range sets {
+		if s.ID == set.ID {
+			require.Equal(t, 1, s.MonitorCount)
 		}
 	}
-	return false
+
+	runs, total, err := f.repo.ListRuns(f.ctx, service.IQShowcaseRunFilter{ItemID: it.ID, Status: "invalid", Page: 1, PageSize: 10})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), total)
+	require.Equal(t, "own", runs[0].SetName)
+	_, total, err = f.repo.ListRuns(f.ctx, service.IQShowcaseRunFilter{ItemID: it.ID, Page: 1, PageSize: 10})
+	require.NoError(t, err)
+	require.Greater(t, total, int64(5), "every round stays in the history")
+}
+
+func TestIQShowcaseAlertQueue(t *testing.T) {
+	f := newIQShowcaseFixture(t)
+	it := f.item(nil)
+	f.round(it.ID, 0.1, nil)
+	mine := func() *service.IQShowcasePendingAlert {
+		list, err := f.repo.ClaimPendingAlerts(f.ctx)
+		require.NoError(t, err)
+		for _, a := range list {
+			if a.ItemID == it.ID {
+				return a
+			}
+		}
+		return nil
+	}
+	a := mine()
+	require.NotNil(t, a)
+	require.Equal(t, []any{"body", 1, false}, []any{a.Body, a.Attempts, a.Expired})
+	require.Nil(t, mine(), "the next attempt waits")
+	iqShowcaseExec(t, "UPDATE iq_showcase_items SET alert_pending_next_at = NOW(), alert_pending_at = NOW() - INTERVAL '25 hours' WHERE id = $1", it.ID)
+	b := mine()
+	require.True(t, b.Expired)
+	require.NoError(t, f.repo.FinishAlert(f.ctx, it.ID, a.QueuedAt))
+	got, _ := f.repo.GetItem(f.ctx, it.ID)
+	require.Equal(t, "low", got.AlertPendingKind, "a newer mail is not dropped for an older one")
+	require.NoError(t, f.repo.FinishAlert(f.ctx, it.ID, b.QueuedAt))
+	require.Nil(t, mine())
+	f.round(it.ID, 0.1, nil)
+	f.edit(it.ID, func(i *service.IQShowcaseItem) { i.Enabled = false })
+	require.Nil(t, mine(), "stopping an item drops its mail")
+}
+
+func TestIQShowcaseRoutes(t *testing.T) {
+	f := newIQShowcaseFixture(t)
+	client := testEntClient(t)
+	account, err := client.Account.Create().SetName("acc-one").SetPlatform("openai").SetType("apikey").SetCredentials(map[string]any{}).SetExtra(map[string]any{}).Save(f.ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = integrationDB.ExecContext(context.Background(), "DELETE FROM usage_logs WHERE account_id = $1", account.ID)
+		_, _ = integrationDB.ExecContext(context.Background(), "DELETE FROM accounts WHERE id = $1", account.ID)
+	})
+	it := f.item(nil)
+	run, _ := f.round(it.ID, 0.5, nil)
+	answer := func() *service.IQShowcaseAnswer {
+		list, err := f.repo.ListAnswers(f.ctx, run.ID)
+		require.NoError(t, err)
+		return list[0]
+	}
+	resolve := func() { require.NoError(t, f.repo.ResolveRoutes(f.ctx)) }
+	iqShowcaseExec(t, `INSERT INTO usage_logs (user_id, api_key_id, account_id, group_id, request_id, model, created_at) VALUES ($1, $2, $3, $4, $5, 'gpt-x', NOW())`,
+		f.user, f.key, account.ID, f.group, answer().RequestID)
+	resolve()
+	require.Equal(t, "pending", answer().RouteState, "too fresh")
+	// A long round: the request itself was 50 minutes before it was stored.
+	iqShowcaseExec(t, "UPDATE iq_showcase_answers SET created_at = NOW() - INTERVAL '20 seconds', requested_at = NOW() - INTERVAL '50 minutes' WHERE run_id = $1", run.ID)
+	resolve()
+	require.Equal(t, []any{"pending", "acc-one"}, []any{answer().RouteState, answer().AccountName}, "no rule yet: look again")
+	iqShowcaseExec(t, `INSERT INTO intent_route_hits (group_id, api_key_id, request_id, rule_name, created_at) VALUES ($1, $2, $3, '', NOW() - INTERVAL '50 minutes'), ($1, $2, $3, 'smart', NOW() - INTERVAL '49 minutes')`,
+		f.group, f.key, answer().RequestID)
+	resolve()
+	require.Equal(t, []any{"resolved", "smart", account.ID}, []any{answer().RouteState, answer().IntentRule, *answer().AccountID})
+	runs, _, err := f.repo.ListRuns(f.ctx, service.IQShowcaseRunFilter{ItemID: it.ID, Page: 1, PageSize: 1})
+	require.NoError(t, err)
+	require.Len(t, runs[0].Routes, 1)
+	require.Equal(t, service.IQShowcaseRouteSummary{AccountID: &account.ID, AccountName: "acc-one", Rule: "smart", State: "resolved", Count: 1}, *runs[0].Routes[0])
+	routes, err := f.repo.RunRoutes(f.ctx, []int64{run.ID})
+	require.NoError(t, err)
+	require.Equal(t, "smart", routes[run.ID][0].Rule)
+
+	now := time.Now()
+	f.draw(it.ID, func(r *service.IQShowcaseResult) {
+		r.IQShowcaseRoute = service.IQShowcaseRoute{RequestedAt: &now, RequestID: "client:gone", RouteState: "pending"}
+	})
+	iqShowcaseExec(t, "UPDATE iq_showcase_results SET created_at = NOW() - INTERVAL '2 hours' WHERE item_id = $1", it.ID)
+	resolve()
+	all, err := f.repo.ListResults(f.ctx, it.ID, nil, 1)
+	require.NoError(t, err)
+	require.Equal(t, "unknown", all[0].RouteState)
+
+	// The probe's own key does not count towards the suggested models.
+	models, err := f.repo.TopModels(f.ctx, f.group, now.Add(-time.Hour), 5)
+	require.NoError(t, err)
+	require.Empty(t, models)
+	f.edit(it.ID, func(i *service.IQShowcaseItem) { i.APIKeyID = nil })
+	models, err = f.repo.TopModels(f.ctx, f.group, now.Add(-time.Hour), 5)
+	require.NoError(t, err)
+	require.Equal(t, "gpt-x", models[0].Model)
+
+	// Answers go before their rounds.
+	iqShowcaseExec(t, "UPDATE iq_showcase_answers SET created_at = NOW() - INTERVAL '8 days' WHERE run_id = $1", run.ID)
+	require.NoError(t, f.repo.Maintenance(f.ctx, 30*24*time.Hour, 7*24*time.Hour, 90*24*time.Hour))
+	list, err := f.repo.ListAnswers(f.ctx, run.ID)
+	require.NoError(t, err)
+	require.Empty(t, list)
+	_, total, err := f.repo.ListRuns(f.ctx, service.IQShowcaseRunFilter{ItemID: it.ID, Page: 1, PageSize: 1})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), total)
+}
+
+func TestIQShowcaseMonitorKey(t *testing.T) {
+	f := newIQShowcaseFixture(t)
+	client := testEntClient(t)
+	var mu sync.Mutex
+	created := 0
+	create := func(ctx context.Context) (int64, error) {
+		mu.Lock()
+		created++
+		n := created
+		mu.Unlock()
+		k, err := client.APIKey.Create().SetUserID(f.user).SetKey(fmt.Sprintf("sk-m-%d-%d", n, time.Now().UnixNano())).SetName("monitor").SetGroupID(f.group).Save(ctx)
+		if err != nil {
+			return 0, err
+		}
+		return k.ID, nil
+	}
+	ids := make([]int64, 8)
+	var wg sync.WaitGroup
+	for n := range ids {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			ids[n], _ = f.repo.WithMonitorKey(f.ctx, f.user, f.group, "monitor", create)
+		}(n)
+	}
+	wg.Wait()
+	require.Equal(t, 1, created)
+	for _, id := range ids {
+		require.Equal(t, ids[0], id)
+	}
+	iqShowcaseExec(t, "UPDATE api_keys SET quota = 1, quota_used = 1 WHERE id = $1", ids[0])
+	id, err := f.repo.WithMonitorKey(f.ctx, f.user, f.group, "monitor", create)
+	require.NoError(t, err)
+	require.NotEqual(t, ids[0], id, "a used-up key is not reused")
+
+	opts, err := f.repo.ListKeyOptions(f.ctx, f.group)
+	require.NoError(t, err)
+	require.Len(t, opts, 3)
+	it := f.item(nil)
+	iqShowcaseExec(t, "UPDATE users SET role = 'user' WHERE id = $1", f.user)
+	opts, err = f.repo.ListKeyOptions(f.ctx, f.group)
+	require.NoError(t, err)
+	require.Empty(t, opts, "only administrators' keys are offered")
+	it, err = f.repo.GetItem(f.ctx, it.ID)
+	require.NoError(t, err)
+	require.Equal(t, "not_admin", it.KeyProblem)
+	run, err := f.repo.GetRunKey(f.ctx, f.key)
+	require.NoError(t, err)
+	require.Equal(t, "user", run.UserRole)
+}
+
+// Items made before migration 265 keep their drawing and visibility and start
+// answering the built-in questions.
+func TestIQShowcaseExistingRowDefaults(t *testing.T) {
+	f := newIQShowcaseFixture(t)
+	var id int64
+	require.NoError(t, integrationDB.QueryRowContext(f.ctx, `INSERT INTO iq_showcase_items (title, group_id, protocol, model, prompt) VALUES ('old', $1, 'openai_chat', 'm', 'mine') RETURNING id`, f.group).Scan(&id))
+	it, err := f.repo.GetItem(f.ctx, id)
+	require.NoError(t, err)
+	require.True(t, it.Public && it.SVGEnabled && it.LogicEnabled && it.AlertInvalidEnabled)
+	require.False(t, it.AlertLowEnabled)
+	require.Nil(t, it.PromptRev)
+	require.Equal(t, []any{int64(0), 10, "mine", "missing"}, []any{it.LogicSetID, it.LogicIntervalMinutes, it.Prompt, it.KeyProblem})
+	require.Equal(t, f.builtin, f.snap(id).SetID)
+	require.Equal(t, 1, f.snap(id).QuestionCount)
 }

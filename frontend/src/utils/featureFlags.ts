@@ -107,7 +107,7 @@ export const FeatureFlags = {
   iqShowcase: defineFlag({
     key: 'iq_showcase_enabled',
     mode: 'opt-in',
-    label: 'IQ Showcase',
+    label: 'Group Intelligence',
   }),
   subscription: defineFlag({
     key: 'subscription_enabled',

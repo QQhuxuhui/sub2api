@@ -1,5 +1,5 @@
 <template>
-  <div class="grid gap-6 lg:grid-cols-[18rem_minmax(0,1fr)]">
+  <div class="grid items-start gap-6 lg:grid-cols-[18rem_minmax(0,1fr)]">
     <!-- Sets -->
     <aside class="card h-fit space-y-2 p-3">
       <div class="flex items-center justify-between px-2">
@@ -21,7 +21,10 @@
             ]"
             @click="select(s.id)"
           >
-            <span class="block truncate font-medium">{{ s.name }}</span>
+            <span class="flex items-center gap-1.5 font-medium">
+              <span class="truncate">{{ s.name }}</span>
+              <span v-if="s.builtin" class="shrink-0 rounded bg-gray-100 px-1.5 text-xs font-normal text-gray-500 dark:bg-dark-700 dark:text-gray-400" data-role="builtin">{{ t('iqProbe.sets.builtin') }}</span>
+            </span>
             <span class="block text-xs text-gray-500 dark:text-gray-400">
               {{ t('iqProbe.sets.counts', { questions: s.question_count, enabled: s.enabled_count, monitors: s.monitor_count }) }}
             </span>
@@ -32,9 +35,6 @@
         {{ t('iqProbe.sets.import') }}
         <input type="file" accept="application/json,.json" class="hidden" data-test="iq-set-import" @change="importFile" />
       </label>
-      <button type="button" data-test="iq-set-import-sample" class="btn btn-secondary w-full text-sm" @click="importData(sampleSet)">
-        {{ t('iqProbe.sets.importSample') }}
-      </button>
     </aside>
 
     <!-- Questions -->
@@ -47,7 +47,7 @@
         <div class="flex flex-wrap gap-2">
           <button type="button" class="btn btn-secondary text-sm" @click="openSetDialog(selectedSet)">{{ t('common.edit') }}</button>
           <button type="button" class="btn btn-secondary text-sm" @click="exportSet">{{ t('iqProbe.sets.export') }}</button>
-          <button type="button" class="btn btn-danger text-sm" :disabled="selectedSet.monitor_count > 0" :title="selectedSet.monitor_count > 0 ? t('iqProbe.sets.inUse') : ''" @click="removeSet">
+          <button v-if="!selectedSet.builtin" type="button" data-test="iq-set-delete" class="btn btn-danger text-sm" :disabled="selectedSet.monitor_count > 0" :title="selectedSet.monitor_count > 0 ? t('iqProbe.sets.inUse') : ''" @click="removeSet">
             {{ t('common.delete') }}
           </button>
           <button type="button" data-test="iq-question-add" class="btn btn-primary text-sm" @click="openQuestionDialog(null)">{{ t('iqProbe.questions.add') }}</button>
@@ -183,10 +183,6 @@ import { iqProbeAPI } from '@/api/admin/iqProbe'
 import type { IQProbeJudgeType, IQProbeQuestion, IQProbeQuestionInput, IQProbeQuestionSet, IQProbeSetExport } from '@/api/admin/iqProbe'
 import { useAppStore } from '@/stores/app'
 import { extractI18nErrorMessage } from '@/utils/apiError'
-import sampleSetJSON from './sampleSet.json'
-
-// Server-side validation is authoritative; the JSON literal just widens judge_type to string.
-const sampleSet = sampleSetJSON as IQProbeSetExport
 
 const props = defineProps<{ sets: IQProbeQuestionSet[] }>()
 const emit = defineEmits<{ (e: 'changed'): void }>()

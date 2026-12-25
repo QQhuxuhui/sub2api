@@ -1,19 +1,22 @@
 export default {
   iqProbe: {
-    nav: '智力探测',
-    title: '智力探测',
-    description: '定时给账号做题，发现上游偷换小模型或降智',
+    nav: '智力监测',
+    title: '智力监测',
+    description: '定时给分组和账号做题、绘图，及时发现降智或被偷换的模型',
     minutes: '{n} 分钟',
     tabs: {
-      monitors: '监控列表',
-      sets: '题组与题目',
-      runs: '运行记录',
-      showcase: '分组智力展示'
+      overview: '总览',
+      monitors: '监控',
+      sets: '题组',
+      runs: '运行记录'
     },
+    scope: { group: '分组', account: '账号' },
+    health: { good: '正常', low: '偏低', bad: '异常', idle: '未运行' },
+    overview: { noMatch: '没有符合的分组', stopped: '已停用', private: '未公开', answers: '答题记录' },
+    route: { label: '线路', unknown: '线路未知', pending: '线路查询中', noRule: '未发现命中记录' },
     monitors: {
-      summary: '共 {n} 条监控，{enabled} 条启用',
-      add: '添加监控',
-      needSet: '先在「题组与题目」里建一个题组',
+      add: '添加账号监控',
+      needSet: '先在「题组」里建一个题组',
       empty: '还没有监控。先建题组，再从分组里挑账号和模型加入监控。',
       runNow: '立即运行',
       runStarted: '已开始运行，完成后自动刷新',
@@ -84,7 +87,7 @@ export default {
       counts: '{questions} 题（启用 {enabled}）· {monitors} 条监控',
       enabledCount: '启用 {n} 题',
       import: '导入 JSON',
-      importSample: '导入示例题组',
+      builtin: '内置',
       export: '导出 JSON',
       noDescription: '没有描述',
       inUse: '有监控在用这个题组，先删除或改掉这些监控',
@@ -160,9 +163,11 @@ export default {
     runDialog: {
       title: '本轮结果：{name} / {model}',
       reply: '原始回复',
-      noAnswers: '本轮没有答题记录（被跳过、明细已过 30 天清理，或仍在运行）'
+      loadFailed: '答题记录加载失败',
+      empty: { running: '本轮仍在运行', skipped: '本轮跳过，没有答题', expired: '已过 {n} 天保留期，答题明细已清理', none: '没有作答' }
     },
     errors: {
+      IQ_PROBE_SET_BUILTIN: '内置题组不能删除',
       IQ_PROBE_SET_NOT_FOUND: '题组不存在',
       IQ_PROBE_QUESTION_NOT_FOUND: '题目不存在',
       IQ_PROBE_MONITOR_NOT_FOUND: '监控不存在',

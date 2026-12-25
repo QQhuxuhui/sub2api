@@ -1,18 +1,21 @@
 export default {
   iqProbe: {
-    nav: 'IQ Probe',
-    title: 'IQ Probe',
-    description: 'Scheduled quizzes per account to catch upstreams that swap in a weaker model',
+    nav: 'IQ Monitor',
+    title: 'IQ Monitor',
+    description: 'Scheduled quizzes and drawings per group and account, to catch weaker or swapped models',
     minutes: '{n} min',
     tabs: {
+      overview: 'Overview',
       monitors: 'Monitors',
       sets: 'Question sets',
-      runs: 'Runs',
-      showcase: 'Group IQ showcase'
+      runs: 'Runs'
     },
+    scope: { group: 'Groups', account: 'Accounts' },
+    health: { good: 'Normal', low: 'Low', bad: 'Abnormal', idle: 'Not run yet' },
+    overview: { noMatch: 'No group matches', stopped: 'Stopped', private: 'Not public', answers: 'Answers' },
+    route: { label: 'Route', unknown: 'Route unknown', pending: 'Looking up route', noRule: 'no rule hit found' },
     monitors: {
-      summary: '{n} monitors, {enabled} enabled',
-      add: 'Add monitor',
+      add: 'Monitor accounts',
       needSet: 'Create a question set first',
       empty: 'No monitors yet. Create a question set, then pick accounts and a model from a group.',
       runNow: 'Run now',
@@ -84,7 +87,7 @@ export default {
       counts: '{questions} questions ({enabled} enabled) · {monitors} monitors',
       enabledCount: '{n} enabled',
       import: 'Import JSON',
-      importSample: 'Import sample set',
+      builtin: 'Built-in',
       export: 'Export JSON',
       noDescription: 'No description',
       inUse: 'Monitors use this set; delete or change them first',
@@ -160,9 +163,11 @@ export default {
     runDialog: {
       title: 'Round result: {name} / {model}',
       reply: 'Raw reply',
-      noAnswers: 'No answers for this round (skipped, details pruned after 30 days, or still running)'
+      loadFailed: 'The answers could not be loaded',
+      empty: { running: 'This round is still running', skipped: 'This round was skipped, nothing was asked', expired: 'Answers are kept for {n} days and have been removed', none: 'No answers' }
     },
     errors: {
+      IQ_PROBE_SET_BUILTIN: 'The built-in question set cannot be deleted',
       IQ_PROBE_SET_NOT_FOUND: 'Question set not found',
       IQ_PROBE_QUESTION_NOT_FOUND: 'Question not found',
       IQ_PROBE_MONITOR_NOT_FOUND: 'Monitor not found',
