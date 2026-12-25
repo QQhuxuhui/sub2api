@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"encoding/json"
 	"strconv"
 
 	"github.com/tidwall/gjson"
@@ -43,8 +44,9 @@ func (f *responsesSequenceFiller) Observe(payload []byte) (missing bool) {
 	}
 	// The payload itself is checked, not the trimmed copy: TrimSpace also
 	// drops Unicode spaces that JSON does not allow, and sjson replaces what
-	// it cannot read.
-	if !gjson.ValidBytes(payload) || !gjson.ParseBytes(payload).IsObject() {
+	// it cannot read. json.Valid limits the nesting; gjson's check recurses
+	// without a limit, and running out of stack would end the whole process.
+	if !json.Valid(payload) || !gjson.ParseBytes(payload).IsObject() {
 		// A cut-off frame may have used up a number nobody can read.
 		f.known = false
 		return false

@@ -100,8 +100,9 @@ func TestResponsesSequenceFiller_PausesOnUnreadableNumber(t *testing.T) {
 		"null",
 		"\u00a0" + seqTestDelta,
 		seqTestDelta + "x",
+		`{"type":"response.metadata","x":` + strings.Repeat("[", 20000) + strings.Repeat("]", 20000) + "}",
 	} {
-		t.Run(frame, func(t *testing.T) {
+		t.Run(frame[:min(len(frame), 60)], func(t *testing.T) {
 			f := &responsesSequenceFiller{}
 			seqTestFill(t, f, seqTestEvent("response.in_progress", "5"))
 			out, changed := f.Fill([]byte(frame), []byte(frame), "response.output_text.delta")
