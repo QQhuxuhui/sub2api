@@ -354,6 +354,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 
 	modelRewrite := newOpenAIResponseModelRewrite(c, account, originalModel, mappedModel)
 	var createdAtStamper responsesCreatedAtStamper
+	var sequenceFiller responsesSequenceFiller
 	streamOutputAccumulator := apicompat.NewBufferedResponseAccumulator()
 	streamOutputAccumulator.XAIServerSideSearch = account != nil && account.IsGrok()
 	streamDoneItems := newResponsesStreamOutputItems()
@@ -552,6 +553,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			if keepaliveEventDirect || forwardsKeepaliveDirect(eventType) {
 				keepaliveEventDirect = true
 				eventInProgress = true
+				sequenceFiller.Observe(dataBytes)
 				writeKeepaliveDirect(line + "\n")
 				return
 			}
@@ -764,6 +766,11 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 			if stampedData, stamped := createdAtStamper.Stamp(dataBytes, eventType); stamped {
 				dataBytes = stampedData
 				data = string(stampedData)
+				line = "data: " + data
+			}
+			if filledData, filled := sequenceFiller.Fill(dataBytes, eventType); filled {
+				dataBytes = filledData
+				data = string(filledData)
 				line = "data: " + data
 			}
 			// Replace model in response if needed.

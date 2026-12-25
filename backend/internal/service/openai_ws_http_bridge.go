@@ -714,6 +714,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	bareErrorPending := false
 	var bareErrorPayload []byte
 	var createdAtStamper responsesCreatedAtStamper
+	var sequenceFiller responsesSequenceFiller
 	bareErrorMessage := ""
 	failureAccountSideEffectsApplied := false
 	mappedModel := actualModel
@@ -866,6 +867,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 		}
 		if stamped, changed := createdAtStamper.Stamp(upstreamMessage, eventType); changed {
 			upstreamMessage = stamped
+		}
+		if filled, changed := sequenceFiller.Fill(upstreamMessage, eventType); changed {
+			upstreamMessage = filled
 		}
 		replayCollector.AddEvent(eventType, upstreamMessage)
 
