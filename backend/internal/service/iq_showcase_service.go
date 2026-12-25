@@ -24,8 +24,8 @@ const (
 	iqShowcaseLogicTimeout       = 60 * time.Minute
 	iqShowcaseAnswerRetention    = 7 * 24 * time.Hour
 	iqShowcaseRunRetention       = 90 * 24 * time.Hour
-	iqShowcaseExecTimeout        = 5*time.Minute + 30*time.Second
-	iqShowcaseHTTPTimeout        = 5 * time.Minute
+	iqShowcaseSVGTimeout         = 15 * time.Minute // some upstreams draw for over seven minutes
+	iqShowcaseQuestionTimeout    = 5 * time.Minute
 	iqShowcaseFinishTimeout      = 30 * time.Second
 	iqShowcaseFailureRetention   = 30 * 24 * time.Hour
 	iqShowcaseDueBatch           = 20
@@ -65,7 +65,7 @@ type IQShowcaseService struct {
 	client   *http.Client
 	now      func() time.Time
 
-	svgTimeout, logicTimeout, renewEvery time.Duration
+	svgTimeout, logicTimeout, questionTimeout, renewEvery time.Duration
 
 	sem    chan struct{}
 	wg     sync.WaitGroup
@@ -93,13 +93,14 @@ func NewIQShowcaseService(repo IQShowcaseRepository, settings *SettingService, a
 		sendMail: func(ctx context.Context, only []string, first int, subject, body string) ([]string, error) {
 			return sendIQAlertMail(ctx, ops, email, only, first, subject, body)
 		},
-		now:          time.Now,
-		svgTimeout:   iqShowcaseExecTimeout,
-		logicTimeout: iqShowcaseLogicTimeout,
-		renewEvery:   iqShowcaseRenewEvery,
-		sem:          make(chan struct{}, iqShowcaseMaxConcurrent),
-		ctx:          ctx,
-		cancel:       cancel,
+		now:             time.Now,
+		svgTimeout:      iqShowcaseSVGTimeout,
+		logicTimeout:    iqShowcaseLogicTimeout,
+		questionTimeout: iqShowcaseQuestionTimeout,
+		renewEvery:      iqShowcaseRenewEvery,
+		sem:             make(chan struct{}, iqShowcaseMaxConcurrent),
+		ctx:             ctx,
+		cancel:          cancel,
 	}
 	if apiKeys != nil {
 		s.apiKeys = apiKeys

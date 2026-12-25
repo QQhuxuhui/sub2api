@@ -352,6 +352,34 @@ func TestIQShowcaseExecuteRound_RecordsTimeoutWithFreshContext(t *testing.T) {
 	require.False(t, repo.completed[0].Success)
 }
 
+// Upstreams that think longer need minutes for a drawing; the limit of a
+// logic question must not cut it short.
+func TestIQShowcaseTimeouts_DrawingOutlastsQuestion(t *testing.T) {
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case <-r.Context().Done():
+		case <-time.After(300 * time.Millisecond):
+			_, _ = w.Write([]byte(chatSSE("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1 1'><rect width='1' height='1'/></svg>")))
+		}
+	}))
+	defer gw.Close()
+	repo := newIQShowcaseFakeRepo()
+	s := newIQShowcaseTestService(repo, gw, true)
+	require.Equal(t, 15*time.Minute, s.svgTimeout)
+	require.Equal(t, 5*time.Minute, s.questionTimeout)
+	s.questionTimeout = 50 * time.Millisecond
+
+	s.executeRound(iqShowcaseTestItem(), IQShowcaseCheckSVG, "tok", iqShowcaseTriggerSchedule)
+	require.Len(t, repo.completed, 1)
+	require.True(t, repo.completed[0].Success, repo.completed[0].Error)
+
+	s.executeRound(iqShowcaseTestItem(), IQShowcaseCheckLogic, "tok", iqShowcaseTriggerSchedule)
+	require.Len(t, repo.runs, 1)
+	require.Equal(t, repo.runs[0].TotalCount, repo.runs[0].ErrorCount, "each question has its own limit")
+	require.Len(t, repo.answers, repo.runs[0].TotalCount, "a slow question does not end the round")
+}
+
 // Before Seed an older image's edits are not known yet; a round would hide them.
 func TestIQShowcaseRounds_WaitForSeed(t *testing.T) {
 	repo := newIQShowcaseFakeRepo()

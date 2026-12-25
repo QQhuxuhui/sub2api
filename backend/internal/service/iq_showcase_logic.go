@@ -35,11 +35,10 @@ type iqShowcaseExchange struct {
 
 // ask sends one streaming request the way a client of the group would. The
 // exchange is never nil; it carries whatever was learned before a failure.
+// ctx carries the deadline.
 func (s *IQShowcaseService) ask(ctx context.Context, apiKey string, item *IQShowcaseItem) (*iqShowcaseExchange, error) {
 	ex := &iqShowcaseExchange{}
-	httpCtx, cancel := context.WithTimeout(ctx, iqShowcaseHTTPTimeout)
-	defer cancel()
-	req, err := BuildIQShowcaseRequest(httpCtx, s.baseURL, apiKey, item)
+	req, err := BuildIQShowcaseRequest(ctx, s.baseURL, apiKey, item)
 	if err != nil {
 		return ex, fmt.Errorf("build request: %w", err)
 	}
@@ -48,7 +47,7 @@ func (s *IQShowcaseService) ask(ctx context.Context, apiKey string, item *IQShow
 	defer func() { ex.LatencyMs = time.Since(started).Milliseconds() }()
 	resp, err := s.client.Do(req)
 	if err != nil {
-		if httpCtx.Err() != nil {
+		if ctx.Err() != nil {
 			return ex, fmt.Errorf("timeout or cancelled: %w", err)
 		}
 		return ex, fmt.Errorf("request failed: %w", err)
@@ -69,7 +68,7 @@ func (s *IQShowcaseService) ask(ctx context.Context, apiKey string, item *IQShow
 		ex.FirstTokenMs = st.firstText.Sub(started).Milliseconds()
 	}
 	ex.Text = intentHitDBText(redactIQShowcaseKey(st.text.String(), apiKey))
-	if err != nil && httpCtx.Err() != nil {
+	if err != nil && ctx.Err() != nil {
 		return ex, fmt.Errorf("timeout or cancelled: %w", err)
 	}
 	return ex, err
@@ -130,7 +129,9 @@ func (s *IQShowcaseService) runLogic(ctx context.Context, item *IQShowcaseItem, 
 		}
 		probe := *item
 		probe.Prompt, probe.System = buildIQProbePrompt(q.Prompt), q.SystemPrompt
-		ex, err := s.ask(ctx, apiKey, &probe)
+		askCtx, stop := context.WithTimeout(ctx, s.questionTimeout)
+		ex, err := s.ask(askCtx, apiKey, &probe)
+		stop()
 		if ctx.Err() != nil && err != nil {
 			break
 		}
