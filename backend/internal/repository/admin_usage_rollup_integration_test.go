@@ -147,6 +147,26 @@ func TestAdminUsageRollupMatchesRawQueries(t *testing.T) {
 	defer setAdminRollupReadEnabled(t, false)
 	now := time.Now().UTC()
 	fixtures := []*userRollupFixture{newUserRollupFixture(t), newUserRollupFixture(t), newUserRollupFixture(t)}
+	// 本包的集成测试共用一个库，清掉已提交的数据以免影响其他用例的全站计数。
+	t.Cleanup(func() {
+		for _, fx := range fixtures {
+			_, err := integrationDB.ExecContext(ctx, `DELETE FROM usage_logs WHERE user_id = $1`, fx.userID)
+			require.NoError(t, err)
+			_, err = integrationDB.ExecContext(ctx, `DELETE FROM api_keys WHERE user_id = $1`, fx.userID)
+			require.NoError(t, err)
+			_, err = integrationDB.ExecContext(ctx, `DELETE FROM users WHERE id = $1`, fx.userID)
+			require.NoError(t, err)
+			for _, id := range fx.accounts {
+				_, err = integrationDB.ExecContext(ctx, `DELETE FROM accounts WHERE id = $1`, id)
+				require.NoError(t, err)
+			}
+			for _, id := range fx.groups {
+				_, err = integrationDB.ExecContext(ctx, `DELETE FROM groups WHERE id = $1`, id)
+				require.NoError(t, err)
+			}
+		}
+		resetUserRollupState(t)
+	})
 	for i, fx := range fixtures {
 		seedUserRollup(t, fx, now, 150*(i+1))
 	}
