@@ -295,6 +295,7 @@ func (s *GatewayService) handleCCBufferedFromAnthropic(
 		}
 
 		observer.ObserveAnthropic([]byte(payload))
+		observeAnthropicRefusalEvent(payload, &usage)
 		streamStatus.observe(&event, payload)
 		if streamStatus.upstreamErrType != "" {
 			break
@@ -559,6 +560,7 @@ func (s *GatewayService) handleCCStreamingFromAnthropic(
 			ccState.IncludeUsage = ccState.IncludeUsage || anthropicChatStreamHasUsage(&event, string(payload))
 
 			observer.ObserveAnthropic(payload)
+			observeAnthropicRefusalEvent(string(payload), &usage)
 			stream.observe(&event, string(payload))
 			if stream.upstreamErrType != "" {
 				break

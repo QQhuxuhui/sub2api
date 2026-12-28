@@ -895,6 +895,9 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *recordUsage
 		cost = waiveCostForEmptyResponse(cost)
 	}
 
+	// Claude 输出前拒答中官方不计费的类别记 $0。
+	cost = waiveUnbilledRefusalCost(result, apiKey, account, cost)
+
 	// 判断计费方式：订阅模式 vs 余额模式
 	isSubscriptionBilling := subscription != nil && apiKey.Group != nil && apiKey.Group.IsSubscriptionType()
 	billingType := BillingTypeBalance
