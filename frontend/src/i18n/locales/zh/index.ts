@@ -3,6 +3,7 @@ import openaiPriorityTier from './openaiPriorityTier'
 import openaiFillInstructions from './openaiFillInstructions'
 import mcp from './mcp'
 import landing from './landing'
+import niu from './niu'
 import common from './common'
 import dashboard from './dashboard'
 import channelMonitorV2 from './channelMonitorV2'
@@ -19,6 +20,7 @@ export default {
   openaiFillInstructions,
   mcp,
   ...landing,
+  ...niu,
   ...common,
   ...dashboard,
   ...channelMonitorV2,

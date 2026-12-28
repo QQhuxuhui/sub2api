@@ -1,6 +1,9 @@
 <template>
+  <!-- 牛站主题首页（home_content = builtin:niu） -->
+  <NiuHome v-if="niuTheme" />
+
   <!-- Custom Home Content: Full Page Mode -->
-  <div v-if="hasHomeContent" class="min-h-screen">
+  <div v-else-if="hasHomeContent" class="min-h-screen">
     <!-- iframe mode -->
     <iframe
       v-if="isHomeContentUrl"
@@ -537,13 +540,17 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, defineAsyncComponent, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAuthStore, useAppStore } from '@/stores'
 import LocaleSwitcher from '@/components/common/LocaleSwitcher.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { sanitizeUrl } from '@/utils/url'
 import { FeatureFlags, isFeatureFlagEnabled } from '@/utils/featureFlags'
+import { useNiuTheme } from '@/features/niu/theme'
+
+const NiuHome = defineAsyncComponent(() => import('@/features/niu/NiuHome.vue'))
+const niuTheme = useNiuTheme()
 
 const { t } = useI18n()
 

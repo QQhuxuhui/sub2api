@@ -140,6 +140,11 @@ export default defineConfig(({ mode }) => {
               return 'vendor-stripe'
             }
 
+            // three 只给牛站主题的 3D 场景用，单独分包按需加载。
+            if (id.includes('/node_modules/three/')) {
+              return 'vendor-three'
+            }
+
             // 其他小型第三方库合并
             return 'vendor-misc'
           }

@@ -1,0 +1,58 @@
+/* 字体子集放在站内：Google Fonts 在国内经常打不开。许可证见 fonts/OFL-*.txt */
+@font-face {
+  font-family: 'Niu Display';
+  src: url('./fonts/niu-display.woff2') format('woff2');
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Niu Latin';
+  src: url('./fonts/niu-latin.woff2') format('woff2');
+  font-weight: 600;
+  font-display: swap;
+}
+
+.niu {
+  --niu-ground: #05050f;
+  --niu-ink: #f4f0ff;
+  --niu-dim: #b3b0cf;
+  --niu-hot: #ff7a1f;
+  --niu-on-hot: #1a0a00;
+  --niu-line: #2b2a4a;
+  --niu-panel: #0e0d20;
+  --niu-display: 'Niu Display', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  position: relative;
+  min-height: 100vh;
+  overflow-x: clip;
+  background: var(--niu-ground);
+  color: var(--niu-ink);
+  color-scheme: dark;
+  font-size: 16px;
+  line-height: 1.65;
+}
+.niu :where(a, button, input):focus-visible {
+  outline: 3px solid var(--niu-hot);
+  outline-offset: 3px;
+}
+.niu-wrap {
+  width: 100%;
+  max-width: 1240px;
+  margin-inline: auto;
+  padding-inline: clamp(18px, 4vw, 48px);
+}
+.niu-stage {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+.niu-stage canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.niu-stage img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}

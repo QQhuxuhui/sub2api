@@ -3,6 +3,8 @@
 interface ImportMetaEnv {
   readonly VITE_API_BASE_URL: string
   readonly BASE_URL: string
+  /** 仅测试用：'1' 时软件渲染很慢也不降级成静态图 */
+  readonly VITE_NIU_NEVER_DEGRADE?: string
 }
 
 interface ImportMeta {

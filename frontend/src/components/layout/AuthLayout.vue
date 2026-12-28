@@ -1,5 +1,10 @@
 <template>
-  <div class="relative flex min-h-screen items-center justify-center overflow-hidden p-4">
+  <!-- 牛站主题外壳（home_content = builtin:niu） -->
+  <NiuAuthShell v-if="niuTheme">
+    <slot />
+    <template #footer><slot name="footer" /></template>
+  </NiuAuthShell>
+  <div v-else class="relative flex min-h-screen items-center justify-center overflow-hidden p-4">
     <!-- Background -->
     <div
       class="absolute inset-0 bg-gradient-to-br from-gray-50 via-primary-50/30 to-gray-100 dark:from-dark-950 dark:via-dark-900 dark:to-dark-950"
@@ -63,9 +68,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted } from 'vue'
+import { computed, defineAsyncComponent, onMounted } from 'vue'
 import { useAppStore } from '@/stores'
 import { sanitizeUrl } from '@/utils/url'
+import { useNiuTheme } from '@/features/niu/theme'
+
+const NiuAuthShell = defineAsyncComponent(() => import('@/features/niu/NiuAuthShell.vue'))
+const niuTheme = useNiuTheme()
 
 const appStore = useAppStore()
 
