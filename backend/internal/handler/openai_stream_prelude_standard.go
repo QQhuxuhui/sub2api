@@ -45,10 +45,11 @@ type openAIStreamPreludeStandard struct {
 	next       int    // the next event's sequence_number
 	upstreamID string // the last id an upstream gave the response
 
-	frame    []byte // the event being received, without its closing blank line
-	lineOpen bool   // the current line has content
-	skipping bool   // dropping the current event up to its blank line
-	passing  bool   // passing the current event up to its blank line
+	frame     []byte // the event being received, without its closing blank line
+	lineStart int    // where the current line starts in frame
+	lineOpen  bool   // the current line has content
+	skipping  bool   // the current event is a keepalive begun before the opening: drop it
+	passing   bool   // passing the current event up to its blank line
 }
 
 func (s *openAIStreamPreludeStandard) take() int {
@@ -65,6 +66,11 @@ func (s *openAIStreamPreludeStandard) event(eventType string) []byte {
 func (s *openAIStreamPreludeStandard) opening(model, event string) []byte {
 	s.id = "resp_" + openAIStreamPreludeRandomHex(25)
 	s.createdAt = time.Now().Unix()
+	if s.skipping {
+		// Stands for the part already dropped, so that feed sees whose rest follows.
+		s.frame = append(s.frame, "event: keepalive\n"...)
+		s.lineStart = len(s.frame)
+	}
 	var out []byte
 	for _, eventType := range []string{"response.created", "response.in_progress"} {
 		payload, _ := json.Marshal(struct {
@@ -99,6 +105,9 @@ func (s *openAIStreamPreludeStandard) dropKeepalives(p []byte) []byte {
 			line = rest[:i+1]
 		}
 		content := bytes.TrimRight(line, "\r\n")
+		if s.skipping && startsOpenAIStreamEvent(content) {
+			s.skipping = false
+		}
 		switch {
 		case s.skipping:
 			if len(content) == 0 {
@@ -114,6 +123,32 @@ func (s *openAIStreamPreludeStandard) dropKeepalives(p []byte) []byte {
 		rest = rest[len(line):]
 	}
 	return out
+}
+
+// startsOpenAIStreamEvent reports whether a line cannot belong to the keepalive
+// event before it. An upstream may break off inside a keepalive, which the
+// service writes line by line; the next account's stream then follows without
+// a blank line between them and must not be taken for its rest.
+func startsOpenAIStreamEvent(line []byte) bool {
+	if bytes.HasPrefix(line, []byte("event:")) {
+		return true
+	}
+	value, ok := bytes.CutPrefix(line, []byte("data:"))
+	if !ok {
+		return false
+	}
+	eventType := gjson.GetBytes(value, "type").String()
+	return eventType != "" && eventType != "keepalive"
+}
+
+// dropBrokenKeepalive forgets a keepalive event that broke off, when the line
+// just completed starts another one.
+func (s *openAIStreamPreludeStandard) dropBrokenKeepalive() {
+	first, _, _ := bytes.Cut(s.frame[:s.lineStart], []byte("\n"))
+	if len(first) > 0 && first[0] != ':' && firstbyte.IsSSEHeartbeatOnly(first) && startsOpenAIStreamEvent(s.frame[s.lineStart:]) {
+		s.frame = s.frame[:copy(s.frame, s.frame[s.lineStart:])]
+		s.skipping = false
+	}
 }
 
 // feed takes what the handler wrote and returns what the client gets for it:
@@ -134,8 +169,6 @@ func (s *openAIStreamPreludeStandard) feed(p []byte) (out []byte, real bool) {
 			s.lineOpen = false
 		}
 		switch {
-		case s.skipping:
-			s.skipping = !frameEnd
 		case s.passing:
 			out = append(out, part...)
 			s.passing = !frameEnd
@@ -143,18 +176,26 @@ func (s *openAIStreamPreludeStandard) feed(p []byte) (out []byte, real bool) {
 			out = append(out, part...) // a comment between events goes out at once
 		default:
 			s.frame = append(s.frame, part...)
+			if ended && !frameEnd {
+				s.dropBrokenKeepalive()
+				s.lineStart = len(s.frame)
+			}
 			if frameEnd {
-				rewritten, isReal := s.rewrite(s.frame)
-				out = append(out, rewritten...)
-				real = real || isReal
-				s.frame = s.frame[:0]
+				if s.skipping {
+					s.skipping = false
+				} else {
+					rewritten, isReal := s.rewrite(s.frame)
+					out = append(out, rewritten...)
+					real = real || isReal
+				}
+				s.frame, s.lineStart = s.frame[:0], 0
 				if cap(s.frame) > openAIStreamPreludeLineBufferMax {
 					s.frame = nil
 				}
 			} else if len(s.frame) > openAIStreamPreludeFrameMax {
 				slog.Warn("openai_stream_prelude.frame_too_large", "bytes", len(s.frame))
 				out, real = append(out, s.frame...), true
-				s.frame, s.passing = nil, true
+				s.frame, s.lineStart, s.passing = nil, 0, true
 			}
 		}
 	}
@@ -163,7 +204,7 @@ func (s *openAIStreamPreludeStandard) feed(p []byte) (out []byte, real bool) {
 
 // flush returns what is left of an event the stream ended in.
 func (s *openAIStreamPreludeStandard) flush() (out []byte, real bool) {
-	if len(s.frame) == 0 {
+	if len(s.frame) == 0 || s.skipping {
 		return nil, false
 	}
 	out, real = s.rewrite(s.frame)
@@ -186,7 +227,10 @@ func (s *openAIStreamPreludeStandard) rewrite(frame []byte) (out []byte, real bo
 				payload = bytes.TrimPrefix(value, []byte(" "))
 				continue
 			}
-			payload = append(append(bytes.Clone(payload), '\n'), bytes.TrimPrefix(value, []byte(" "))...)
+			if dataLines == 2 {
+				payload = append(make([]byte, 0, len(frame)), payload...) // not in frame's memory
+			}
+			payload = append(append(payload, '\n'), bytes.TrimPrefix(value, []byte(" "))...)
 		}
 	}
 	if dataLines == 0 {
@@ -221,10 +265,8 @@ func (s *openAIStreamPreludeStandard) rewrite(frame []byte) (out []byte, real bo
 			payload, err = sjson.SetBytes(payload, path, value)
 		}
 	}
-	if upstreamID != "" {
+	if response.IsObject() {
 		set("response.id", s.id)
-	}
-	if response.Get("created_at").Exists() {
 		set("response.created_at", s.createdAt)
 	}
 	if id := gjson.GetBytes(payload, "response_id").String(); id != "" && id == s.upstreamID {

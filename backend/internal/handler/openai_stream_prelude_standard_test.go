@@ -333,3 +333,72 @@ func TestOpenAIResponsesStateless(t *testing.T) {
 		require.False(t, openAIResponsesStateless([]byte(body), ""), body)
 	}
 }
+
+// An upstream that breaks off inside a keepalive event, then another account.
+func TestStandardOpening_BrokenKeepaliveBeforeAnotherAccount(t *testing.T) {
+	delta := "data: {\"type\":\"response.output_text.delta\",\"delta\":\"kept\"}\n\n"
+	for name, next := range map[string]string{"data only": delta, "with event": "event: response.output_text.delta\n" + delta} {
+		for _, broken := range []string{"event: keepalive\n", "event: keepalive\ndata: {}\n", "data: {\"type\":\"keepalive\"}\n"} {
+			for _, stage := range []string{"before", "between", "after"} {
+				body := serveStandard(t, func(c *gin.Context) {
+					at := time.Time{}
+					switch stage {
+					case "before":
+						at = time.Now().Add(time.Hour)
+					case "between":
+						at = time.Now().Add(10 * time.Millisecond)
+					}
+					w := armStandard(t, c, at)
+					c.Header("Content-Type", "text/event-stream")
+					for _, line := range strings.SplitAfter(broken, "\n") {
+						_, _ = c.Writer.WriteString(line)
+					}
+					if stage == "between" {
+						require.Eventually(t, func() bool { return preludeState(w) == preludeActive }, time.Second, time.Millisecond)
+					}
+					_, _ = c.Writer.WriteString(next)
+				})
+				if stage == "before" {
+					require.Equal(t, next, body, "%s %q", name, broken)
+					continue
+				}
+				require.NotContains(t, body, "event: keepalive\nevent:")
+				events := parseSSE(t, body)
+				requireStandardStream(t, events)
+				require.Len(t, events, 4, "%s %q %s", name, broken, stage)
+				require.Equal(t, "kept", events[3].Get("delta").String())
+			}
+		}
+	}
+}
+
+func TestStandardOpening_FillsMissingResponseFields(t *testing.T) {
+	body := serveStandard(t, func(c *gin.Context) {
+		armStandard(t, c, time.Time{})
+		c.Header("Content-Type", "text/event-stream")
+		for _, response := range []string{`{"status":"failed"}`, `{"id":"","created_at":null}`, `{"id":null}`} {
+			_, _ = c.Writer.WriteString("data: {\"type\":\"response.failed\",\"response\":" + response + "}\n\n")
+		}
+	})
+	events := parseSSE(t, body)
+	requireStandardStream(t, events)
+	require.Len(t, events, 6)
+}
+
+func TestStandardOpening_ManyDataLinesStayLinear(t *testing.T) {
+	var frame strings.Builder
+	frame.WriteString("data: {\"type\":\"x\",\"a\":[\n")
+	for i := 0; i < 4000; i++ {
+		frame.WriteString("data: \"" + strings.Repeat("y", 1000) + "\",\n")
+	}
+	frame.WriteString("data: 1]}\n\n")
+	raw := []byte(frame.String())
+	result := testing.Benchmark(func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			s := &openAIStreamPreludeStandard{}
+			out, _ := s.rewrite(raw)
+			require.Greater(b, len(out), 4_000_000)
+		}
+	})
+	require.Less(t, result.AllocedBytesPerOp(), int64(20*len(raw)))
+}
