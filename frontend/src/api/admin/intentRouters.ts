@@ -363,6 +363,9 @@ export interface OpenAIStreamPreludeConfig {
   user_ids: number[]
   /** user_id is filled by the server. */
   api_keys: { id: number; user_id?: number }[]
+  /** With scope all: these users get no early event (narrowed to exclude_api_keys when any of theirs are listed). Kept but unused with scope listed. */
+  exclude_user_ids?: number[]
+  exclude_api_keys?: { id: number; user_id?: number }[]
 }
 
 export interface OpenAIStreamPreludeView {
@@ -370,6 +373,8 @@ export interface OpenAIStreamPreludeView {
   config: OpenAIStreamPreludeConfig
   /** Names of the users and keys in config; deleted ones are missing. */
   scope_labels: { users: { id: number; email: string; username: string }[]; api_keys: { id: number; name: string; user_id: number }[] }
+  /** The same for the exclusion list. */
+  exclude_labels?: OpenAIStreamPreludeView['scope_labels']
 }
 
 export interface OpenAIStreamPreludeRecord {

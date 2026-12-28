@@ -167,4 +167,9 @@ type OpenAIStreamPreludeConfig struct {
 	Scope   string            `json:"scope"`
 	UserIDs []int64           `json:"user_ids"`
 	APIKeys []IntentJevAPIKey `json:"api_keys"`
+	// ExcludeUserIDs and ExcludeAPIKeys take requests out of scope "all": a
+	// listed user without listed keys means all of that user's keys. They are
+	// kept, but not used, while Scope is "listed".
+	ExcludeUserIDs []int64           `json:"exclude_user_ids,omitempty"`
+	ExcludeAPIKeys []IntentJevAPIKey `json:"exclude_api_keys,omitempty"`
 }

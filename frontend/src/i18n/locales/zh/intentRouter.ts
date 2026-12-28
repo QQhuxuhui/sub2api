@@ -419,6 +419,9 @@ export default {
       outcomes: { ok: '正常', failed: '流内错误', client_gone: '客户端断开' },
       sent: '前导',
       failed: '失败',
+      exclude: '不发前导的用户',
+      excludeHint: '名单里的用户或令牌不发前导；只选用户＝他的全部令牌。',
+      excludeWhole: '全部令牌都不发前导：{users}',
       saved: '流式首字前导已保存',
     },
     monitorAnswer: {
@@ -443,6 +446,8 @@ export default {
       INTENT_ALLOW_PREFIX_SAVED_NOT_APPLIED: '已保存，稍后生效',
       INTENT_ALLOW_PREFIX_UNAVAILABLE: '放行片段暂时读不到，请稍后再试',
       STREAM_PRELUDE_SCOPE_EMPTY: '请至少选择一个用户，或改为对分组内所有请求生效',
+      STREAM_PRELUDE_INVALID_EXCLUDE_KEY: '不发前导的令牌 ID 无效，请重新选择',
+      INTENT_JEV_API_KEY_NOT_FOUND: '令牌 #{api_key_id} 已被删除，请从名单里移除；当前没看到它就切换一下范围',
       STREAM_PRELUDE_INVALID_SCOPE: '生效范围无效',
       STREAM_PRELUDE_INVALID_DELAY: '前导时刻需满足 0 ≤ 最小 ≤ 最大 ≤ 10000 毫秒',
       STREAM_PRELUDE_INVALID_SIZE_DELAY: '随长度加需在 0～10000 毫秒',

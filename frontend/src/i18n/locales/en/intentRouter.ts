@@ -419,6 +419,9 @@ export default {
       outcomes: { ok: 'OK', failed: 'In-stream error', client_gone: 'Client left' },
       sent: 'Sent',
       failed: 'Failed',
+      exclude: 'Users without the early event',
+      excludeHint: 'Listed users or keys get no early event; a user alone means all their keys.',
+      excludeWhole: 'No early event for any key of: {users}',
       saved: 'Early first event saved',
     },
     monitorAnswer: {
@@ -443,6 +446,8 @@ export default {
       INTENT_ALLOW_PREFIX_SAVED_NOT_APPLIED: 'Saved; it takes effect shortly',
       INTENT_ALLOW_PREFIX_UNAVAILABLE: 'Allow prefixes cannot be read right now; try again shortly',
       STREAM_PRELUDE_SCOPE_EMPTY: 'Choose at least one user, or apply to every request of the group',
+      STREAM_PRELUDE_INVALID_EXCLUDE_KEY: 'An excluded API key ID is invalid; choose the key again',
+      INTENT_JEV_API_KEY_NOT_FOUND: 'API key #{api_key_id} was deleted; remove it from the list. If it is not shown, switch the scope',
       STREAM_PRELUDE_INVALID_SCOPE: 'Invalid scope',
       STREAM_PRELUDE_INVALID_DELAY: 'The moment must satisfy 0 ≤ min ≤ max ≤ 10000 ms',
       STREAM_PRELUDE_INVALID_SIZE_DELAY: 'Plus by size must be within 0–10000 ms',

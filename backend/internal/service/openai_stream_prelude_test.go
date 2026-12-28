@@ -115,3 +115,83 @@ func TestOpenAIStreamPrelude_Validation(t *testing.T) {
 	require.Equal(t, domain.IntentJevScopeAll, got.Config.Scope, "defaults when never saved")
 	require.NotNil(t, got.Config.UserIDs)
 }
+
+func TestOpenAIStreamPrelude_Exclude(t *testing.T) {
+	ctx := context.Background()
+	f := newIntentRouteFixture(t)
+	alice, aliceKeys := jevUserWithKeys(t, f, "alice@example.com", 2)
+	bob, bobKeys := jevUserWithKeys(t, f, "bob@example.com", 1)
+	save := func(cfg domain.OpenAIStreamPreludeConfig) (*OpenAIStreamPreludeView, error) {
+		cfg.Enabled = true
+		return f.svc.SaveOpenAIStreamPrelude(ctx, f.groupID, cfg)
+	}
+	covers := func(userID, keyID int64) bool { return preludeCovers(f.svc, ctx, f.groupID, userID, keyID) }
+
+	// One key: the user's other key and everyone else keep the early event.
+	view, err := save(domain.OpenAIStreamPreludeConfig{
+		ExcludeUserIDs: []int64{alice, alice},
+		ExcludeAPIKeys: []domain.IntentJevAPIKey{{ID: aliceKeys[0]}, {ID: aliceKeys[0]}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []int64{alice}, view.Config.ExcludeUserIDs)
+	require.Equal(t, []domain.IntentJevAPIKey{{ID: aliceKeys[0], UserID: alice}}, view.Config.ExcludeAPIKeys, "owner filled in")
+	require.Equal(t, "alice@example.com", view.ExcludeScope.Users[0].Email)
+	require.Equal(t, aliceKeys[0], view.ExcludeScope.APIKeys[0].ID)
+	require.Empty(t, view.Scope.Users)
+	require.False(t, covers(alice, aliceKeys[0]))
+	require.True(t, covers(alice, aliceKeys[1]))
+	require.True(t, covers(bob, bobKeys[0]))
+
+	// Kept but unused while the scope is listed, and back in use afterwards.
+	listed := view.Config
+	listed.Scope, listed.UserIDs = domain.IntentJevScopeListed, []int64{alice}
+	_, err = save(listed)
+	require.NoError(t, err)
+	require.True(t, covers(alice, aliceKeys[0]))
+	require.False(t, covers(bob, bobKeys[0]))
+	got, err := f.svc.GetOpenAIStreamPrelude(ctx, f.groupID)
+	require.NoError(t, err)
+	require.Equal(t, view.Config.ExcludeAPIKeys, got.Config.ExcludeAPIKeys)
+	require.Equal(t, "alice@example.com", got.ExcludeScope.Users[0].Email)
+	back := got.Config
+	back.Scope = domain.IntentJevScopeAll
+	_, err = save(back)
+	require.NoError(t, err)
+	require.False(t, covers(alice, aliceKeys[0]))
+	require.True(t, covers(bob, bobKeys[0]))
+
+	// The whole user, keys made later included.
+	_, err = save(domain.OpenAIStreamPreludeConfig{ExcludeUserIDs: []int64{alice}})
+	require.NoError(t, err)
+	require.False(t, covers(alice, aliceKeys[0]))
+	require.False(t, covers(alice, aliceKeys[1]))
+	require.False(t, covers(alice, 987654))
+	require.True(t, covers(bob, bobKeys[0]))
+
+	// Refused lists leave the saved one in force.
+	for _, tc := range []struct {
+		key    int64
+		reason string
+	}{
+		{0, "STREAM_PRELUDE_INVALID_EXCLUDE_KEY"},
+		{-1, "STREAM_PRELUDE_INVALID_EXCLUDE_KEY"},
+		{987654, "INTENT_JEV_API_KEY_NOT_FOUND"},
+		{bobKeys[0], "INTENT_JEV_API_KEY_USER_NOT_LISTED"},
+	} {
+		for _, scope := range []string{domain.IntentJevScopeAll, domain.IntentJevScopeListed} {
+			_, err = save(domain.OpenAIStreamPreludeConfig{Scope: scope, UserIDs: []int64{bob}, ExcludeUserIDs: []int64{alice}, ExcludeAPIKeys: []domain.IntentJevAPIKey{{ID: tc.key}}})
+			require.Equal(t, tc.reason, infraerrors.Reason(err), "%d %s", tc.key, scope)
+		}
+	}
+	require.False(t, covers(alice, aliceKeys[1]))
+
+	// A row saved before the lists existed excludes nobody.
+	_, err = f.client.OpenAIStreamPrelude.Update().SetConfig(domain.OpenAIStreamPreludeConfig{Enabled: true, Scope: domain.IntentJevScopeAll}).Save(ctx)
+	require.NoError(t, err)
+	f.svc.InvalidateConfig(ctx)
+	require.True(t, covers(alice, aliceKeys[0]))
+	got, err = f.svc.GetOpenAIStreamPrelude(ctx, f.groupID)
+	require.NoError(t, err)
+	require.NotNil(t, got.Config.ExcludeUserIDs)
+	require.NotNil(t, got.Config.ExcludeAPIKeys)
+}

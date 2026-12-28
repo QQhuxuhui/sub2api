@@ -90,7 +90,10 @@ type OpenAIStreamPreludePlan struct {
 // openAIStreamPreludeConfig is the hot-path copy of a group's setting.
 type openAIStreamPreludeConfig struct {
 	scope intentJevConfig // only AllUsers / UserIDs / UserKeys are used
-	plan  OpenAIStreamPreludePlan
+	// exclude lists who gets no early event although scope is everyone; nil
+	// excludes nobody.
+	exclude *intentJevConfig
+	plan    OpenAIStreamPreludePlan
 }
 
 // OpenAIStreamPreludePlanFor reports whether the group sends an early first
@@ -98,6 +101,9 @@ type openAIStreamPreludeConfig struct {
 func (s *IntentRouterService) OpenAIStreamPreludePlanFor(ctx context.Context, groupID, userID, apiKeyID int64) (OpenAIStreamPreludePlan, bool) {
 	cfg := s.openAIStreamPreludeConfig(ctx, groupID)
 	if cfg == nil || !cfg.scope.covers(userID, apiKeyID) {
+		return OpenAIStreamPreludePlan{}, false
+	}
+	if cfg.exclude != nil && cfg.exclude.covers(userID, apiKeyID) {
 		return OpenAIStreamPreludePlan{}, false
 	}
 	return cfg.plan, true
@@ -159,8 +165,14 @@ func (s *IntentRouterService) reloadOpenAIStreamPreludeConfigs(ctx context.Conte
 			size := openAIStreamPreludeDefaultSizeDelayMs
 			cfg.SizeDelayMaxMs = &size
 		}
+		var exclude *intentJevConfig
+		if cfg.Scope == domain.IntentJevScopeAll && len(cfg.ExcludeUserIDs) > 0 {
+			listed := newIntentJevConfig("", domain.IntentJevConfig{Scope: domain.IntentJevScopeListed, UserIDs: cfg.ExcludeUserIDs, APIKeys: cfg.ExcludeAPIKeys})
+			exclude = &listed
+		}
 		next[row.GroupID] = &openAIStreamPreludeConfig{
-			scope: newIntentJevConfig("", domain.IntentJevConfig{Scope: cfg.Scope, UserIDs: cfg.UserIDs, APIKeys: cfg.APIKeys}),
+			exclude: exclude,
+			scope:   newIntentJevConfig("", domain.IntentJevConfig{Scope: cfg.Scope, UserIDs: cfg.UserIDs, APIKeys: cfg.APIKeys}),
 			plan: OpenAIStreamPreludePlan{
 				MinDelay:       time.Duration(cfg.DelayMinMs) * time.Millisecond,
 				MaxDelay:       time.Duration(cfg.DelayMaxMs) * time.Millisecond,
@@ -277,6 +289,8 @@ type OpenAIStreamPreludeView struct {
 	GroupID int64                            `json:"group_id"`
 	Config  domain.OpenAIStreamPreludeConfig `json:"config"`
 	Scope   IntentJevScopeLabels             `json:"scope_labels"`
+	// ExcludeScope names the users and keys of the exclusion list.
+	ExcludeScope IntentJevScopeLabels `json:"exclude_labels"`
 }
 
 // OpenAIStreamPreludeStatus is the daily counts (today first) and the latest
@@ -301,6 +315,12 @@ func openAIStreamPreludeDefaults(cfg domain.OpenAIStreamPreludeConfig) domain.Op
 	}
 	if cfg.APIKeys == nil {
 		cfg.APIKeys = []domain.IntentJevAPIKey{}
+	}
+	if cfg.ExcludeUserIDs == nil {
+		cfg.ExcludeUserIDs = []int64{}
+	}
+	if cfg.ExcludeAPIKeys == nil {
+		cfg.ExcludeAPIKeys = []domain.IntentJevAPIKey{}
 	}
 	if cfg.DelayMinMs == 0 && cfg.DelayMaxMs == 0 {
 		cfg.DelayMinMs, cfg.DelayMaxMs = openAIStreamPreludeDefaultMinMs, openAIStreamPreludeDefaultMaxMs
@@ -351,29 +371,20 @@ func (s *IntentRouterService) SaveOpenAIStreamPrelude(ctx context.Context, group
 	if !openAIStreamPreludeEventUsable(in.ResponsesEvent) {
 		return nil, infraerrors.BadRequest("STREAM_PRELUDE_INVALID_EVENT", "responses event must be a lower-case dotted name that clients ignore and that is not a lifecycle or output event")
 	}
-	var err error
-	if in.UserIDs, err = normalizeIntentJevIDs(in.UserIDs); err != nil {
-		return nil, err
-	}
-	seen := make(map[int64]struct{}, len(in.APIKeys))
-	keys := make([]domain.IntentJevAPIKey, 0, len(in.APIKeys))
-	for _, key := range in.APIKeys {
-		if _, dup := seen[key.ID]; dup || key.ID <= 0 {
-			continue
+	// A missing key ID in the exclusion list is refused rather than skipped:
+	// without its last key, the user would be excluded as a whole.
+	for _, key := range in.ExcludeAPIKeys {
+		if key.ID <= 0 {
+			return nil, infraerrors.BadRequest("STREAM_PRELUDE_INVALID_EXCLUDE_KEY", "excluded API keys need a positive id")
 		}
-		seen[key.ID] = struct{}{}
-		keys = append(keys, domain.IntentJevAPIKey{ID: key.ID})
 	}
-	if len(keys) > intentJevMaxScopeIDs {
-		return nil, infraerrors.BadRequest("INTENT_JEV_SCOPE_TOO_LARGE", fmt.Sprintf("at most %d API keys", intentJevMaxScopeIDs))
-	}
-	// Owners are filled in, and every key must belong to a chosen user —
-	// the same rules as Jev's scope.
-	scope := domain.IntentJevConfig{UserIDs: in.UserIDs, APIKeys: keys}
-	if err := s.resolveIntentJevKeys(ctx, &scope); err != nil {
+	var err error
+	if in.UserIDs, in.APIKeys, err = s.normalizeOpenAIStreamPreludeList(ctx, in.UserIDs, in.APIKeys); err != nil {
 		return nil, err
 	}
-	in.APIKeys = scope.APIKeys
+	if in.ExcludeUserIDs, in.ExcludeAPIKeys, err = s.normalizeOpenAIStreamPreludeList(ctx, in.ExcludeUserIDs, in.ExcludeAPIKeys); err != nil {
+		return nil, err
+	}
 	if in.Enabled && in.Scope == domain.IntentJevScopeListed && len(in.UserIDs) == 0 {
 		return nil, infraerrors.BadRequest("STREAM_PRELUDE_SCOPE_EMPTY", "choose at least one user, or apply to everyone")
 	}
@@ -390,13 +401,41 @@ func (s *IntentRouterService) SaveOpenAIStreamPrelude(ctx context.Context, group
 	return s.openAIStreamPreludeView(ctx, groupID, in)
 }
 
+// normalizeOpenAIStreamPreludeList cleans a list of users and keys. Owners are
+// filled in, and every key must belong to a listed user — the same rules as
+// Jev's scope.
+func (s *IntentRouterService) normalizeOpenAIStreamPreludeList(ctx context.Context, userIDs []int64, apiKeys []domain.IntentJevAPIKey) ([]int64, []domain.IntentJevAPIKey, error) {
+	userIDs, err := normalizeIntentJevIDs(userIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	seen := make(map[int64]struct{}, len(apiKeys))
+	keys := make([]domain.IntentJevAPIKey, 0, len(apiKeys))
+	for _, key := range apiKeys {
+		if _, dup := seen[key.ID]; dup || key.ID <= 0 {
+			continue
+		}
+		seen[key.ID] = struct{}{}
+		keys = append(keys, domain.IntentJevAPIKey{ID: key.ID})
+	}
+	if len(keys) > intentJevMaxScopeIDs {
+		return nil, nil, infraerrors.BadRequest("INTENT_JEV_SCOPE_TOO_LARGE", fmt.Sprintf("at most %d API keys", intentJevMaxScopeIDs))
+	}
+	list := domain.IntentJevConfig{UserIDs: userIDs, APIKeys: keys}
+	if err := s.resolveIntentJevKeys(ctx, &list); err != nil {
+		return nil, nil, err
+	}
+	return userIDs, list.APIKeys, nil
+}
+
 func (s *IntentRouterService) openAIStreamPreludeView(ctx context.Context, groupID int64, cfg domain.OpenAIStreamPreludeConfig) (*OpenAIStreamPreludeView, error) {
 	// The labels are looked up the way Jev's are.
-	labels := &IntentRouterView{Jev: domain.IntentJevConfig{UserIDs: cfg.UserIDs, APIKeys: cfg.APIKeys}}
-	if err := s.withJevScopeLabels(ctx, labels); err != nil {
+	scope := &IntentRouterView{Jev: domain.IntentJevConfig{UserIDs: cfg.UserIDs, APIKeys: cfg.APIKeys}}
+	exclude := &IntentRouterView{Jev: domain.IntentJevConfig{UserIDs: cfg.ExcludeUserIDs, APIKeys: cfg.ExcludeAPIKeys}}
+	if err := s.withJevScopeLabels(ctx, scope, exclude); err != nil {
 		return nil, err
 	}
-	return &OpenAIStreamPreludeView{GroupID: groupID, Config: cfg, Scope: labels.JevScope}, nil
+	return &OpenAIStreamPreludeView{GroupID: groupID, Config: cfg, Scope: scope.JevScope, ExcludeScope: exclude.JevScope}, nil
 }
 
 // OpenAIStreamPreludeStatus returns the group's daily counts and latest requests.
