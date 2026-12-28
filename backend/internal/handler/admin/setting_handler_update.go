@@ -2209,7 +2209,12 @@ func (h *SettingHandler) UpdateSettings(c *gin.Context) {
 	// Reload payment config for response
 	var updatedPaymentCfg *service.PaymentConfig
 	if h.paymentConfigService != nil {
-		updatedPaymentCfg, _ = h.paymentConfigService.GetPaymentConfig(c.Request.Context())
+		// 同 GetSettings：设置已保存，但不能把零值回填给表单。
+		updatedPaymentCfg, err = h.paymentConfigService.GetPaymentConfig(c.Request.Context())
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
 	}
 	if updatedPaymentCfg == nil {
 		updatedPaymentCfg = &service.PaymentConfig{}

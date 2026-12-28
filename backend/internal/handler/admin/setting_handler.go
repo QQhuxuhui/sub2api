@@ -125,7 +125,12 @@ func (h *SettingHandler) GetSettings(c *gin.Context) {
 	// Load payment config
 	var paymentCfg *service.PaymentConfig
 	if h.paymentConfigService != nil {
-		paymentCfg, _ = h.paymentConfigService.GetPaymentConfig(c.Request.Context())
+		// 读取失败必须报错：零值会进入表单，下次保存就把费率、折扣等写成 0。
+		paymentCfg, err = h.paymentConfigService.GetPaymentConfig(c.Request.Context())
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
 	}
 	if paymentCfg == nil {
 		paymentCfg = &service.PaymentConfig{}
