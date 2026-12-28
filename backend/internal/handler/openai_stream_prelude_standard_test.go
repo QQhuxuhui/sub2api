@@ -5,6 +5,7 @@ package handler
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -470,4 +471,48 @@ func TestStandardOpening_KeepalivesThenFailoverThroughTheHandler(t *testing.T) {
 	require.Len(t, accountIDs, 2)
 	require.True(t, strings.HasPrefix(rec.Body.String(), "event: response.created\n"), rec.Body.String())
 	require.Equal(t, 1, strings.Count(rec.Body.String(), "event: response.completed\n"))
+}
+
+// Every way a keepalive can break off, before every way the next account can
+// start, up to two breaks in a row, around every moment of the opening.
+func TestStandardOpening_BrokenKeepalivesInEveryOrder(t *testing.T) {
+	broken := []string{"", "event: keepalive\n", "event: keepalive\ndata: {}\n", "event: keepalive\ndata: {\"type\":\"keepalive\"}\n", "data: {\"type\":\"keepalive\"}\n"}
+	starts := []string{"", ": ping\n\n", "event: keepalive\ndata: {}\n\n", "data: {\"type\":\"keepalive\"}\n\n"}
+	const delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"kept\"}\n\n"
+	for _, a := range broken {
+		for _, b := range broken {
+			for _, start := range starts {
+				pieces := []string{a, b, start, delta}
+				for fireAfter := 0; fireAfter < len(pieces); fireAfter++ {
+					s := &openAIStreamPreludeStandard{}
+					var out []byte
+					for i, piece := range pieces {
+						if i == fireAfter {
+							out = append(out, s.opening("gpt-6.1", "response.heartbeat")...)
+						}
+						for _, line := range strings.SplitAfter(piece, "\n") {
+							if i < fireAfter {
+								out = append(out, s.dropKeepalives([]byte(line))...)
+								continue
+							}
+							got, real := s.feed([]byte(line))
+							require.Equal(t, piece == delta && len(got) > 0, real, "%q fired after %d", pieces, fireAfter)
+							out = append(out, got...)
+						}
+					}
+					name := fmt.Sprintf("%q fired after %d: %s", pieces, fireAfter, out)
+					events := parseSSE(t, string(out))
+					kept := 0
+					for i, e := range events {
+						require.EqualValues(t, i, e.Get("sequence_number").Int(), name)
+						if e.Get("delta").String() == "kept" {
+							kept++
+						}
+					}
+					require.Equal(t, 1, kept, name)
+					require.Equal(t, "response.created", events[0].Get("type").String(), name)
+				}
+			}
+		}
+	}
 }

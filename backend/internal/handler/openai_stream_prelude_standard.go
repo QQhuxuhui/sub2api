@@ -49,6 +49,7 @@ type openAIStreamPreludeStandard struct {
 	lineStart int    // where the current line starts in frame
 	lineOpen  bool   // the current line has content
 	keepalive bool   // frame starts as a keepalive event
+	complete  bool   // that keepalive has its data already
 	skipping  bool   // the current event is a keepalive begun before the opening: drop it
 	passing   bool   // passing the current event up to its blank line
 }
@@ -145,11 +146,22 @@ func startsOpenAIStreamEvent(line []byte) bool {
 // dropBrokenKeepalive forgets a keepalive event that broke off, when the line
 // just completed starts another one.
 func (s *openAIStreamPreludeStandard) dropBrokenKeepalive() {
-	if s.lineStart == 0 {
+	line := s.frame[s.lineStart:]
+	data, isData := bytes.CutPrefix(line, []byte("data:"))
+	switch {
+	case s.lineStart == 0:
+		s.keepalive = firstbyte.IsSSEHeartbeatOnly(line)
+	case !s.keepalive:
+		return
+	case startsOpenAIStreamEvent(line) || isData && s.complete:
+		s.frame = s.frame[:copy(s.frame, line)]
+		s.skipping = false
 		s.keepalive = firstbyte.IsSSEHeartbeatOnly(s.frame)
-	} else if s.keepalive && startsOpenAIStreamEvent(s.frame[s.lineStart:]) {
-		s.frame = s.frame[:copy(s.frame, s.frame[s.lineStart:])]
-		s.skipping, s.keepalive = false, false
+		data, isData = bytes.CutPrefix(s.frame, []byte("data:"))
+		s.complete = false
+	}
+	if s.keepalive && isData && gjson.ValidBytes(data) {
+		s.complete = true
 	}
 }
 
@@ -190,7 +202,7 @@ func (s *openAIStreamPreludeStandard) feed(p []byte) (out []byte, real bool) {
 					out = append(out, rewritten...)
 					real = real || isReal
 				}
-				s.frame, s.lineStart, s.keepalive = s.frame[:0], 0, false
+				s.frame, s.lineStart, s.keepalive, s.complete = s.frame[:0], 0, false, false
 				if cap(s.frame) > openAIStreamPreludeLineBufferMax {
 					s.frame = nil
 				}
