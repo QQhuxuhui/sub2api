@@ -83,6 +83,9 @@ func (r *usageLogRepository) GetAPIKeyUsageTrend(ctx context.Context, startTime,
 
 // GetUserUsageTrend returns usage trend data grouped by user and date
 func (r *usageLogRepository) GetUserUsageTrend(ctx context.Context, startTime, endTime time.Time, granularity string, limit int, metric string) (results []UserUsageTrendPoint, err error) {
+	if rolled, ok, err := r.tryAdminRollupUserTrend(ctx, startTime, endTime, granularity, limit, metric); ok || err != nil {
+		return rolled, err
+	}
 	dateFormat := safeDateFormat(granularity)
 	rankExpr := "SUM(input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens)"
 	if metric == "actual_cost" {
@@ -147,6 +150,9 @@ func (r *usageLogRepository) GetUserUsageTrend(ctx context.Context, startTime, e
 func (r *usageLogRepository) GetUserSpendingRanking(ctx context.Context, startTime, endTime time.Time, limit int) (result *UserSpendingRankingResponse, err error) {
 	if limit <= 0 {
 		limit = 12
+	}
+	if rolled, ok, err := r.tryAdminRollupSpendingRanking(ctx, startTime, endTime, limit); ok || err != nil {
+		return rolled, err
 	}
 
 	query := `

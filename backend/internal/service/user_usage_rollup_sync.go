@@ -36,6 +36,18 @@ type UserUsageRollupStatus struct {
 	Target         time.Time  `json:"target"`
 	CaughtUp       bool       `json:"caught_up"`
 	ReadEnabled    bool       `json:"read_enabled"`
+
+	AdminReadEnabled bool                               `json:"admin_read_enabled"`
+	AdminReads       map[string]UsageRollupReadCounters `json:"admin_reads"`
+}
+
+// UsageRollupReadCounters 是某类管理员统计自进程启动以来的读取来源计数。
+type UsageRollupReadCounters struct {
+	Rollup             int64  `json:"rollup"`   // 全部来自汇总
+	Mixed              int64  `json:"mixed"`    // 汇总加原表补段
+	Raw                int64  `json:"raw"`      // 区间内没有可用汇总，全部读原表
+	Fallback           int64  `json:"fallback"` // 回退到原查询
+	LastFallbackReason string `json:"last_fallback_reason,omitempty"`
 }
 
 // UserUsageRollupRepository 是用户小时汇总的可选持久化能力。

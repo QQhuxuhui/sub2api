@@ -130,15 +130,18 @@ func (r *dashboardAggregationRepository) GetUserUsageRollupStatus(ctx context.Co
 	}
 	status := &service.UserUsageRollupStatus{Target: userUsageRollupTarget(now)}
 	var building sql.NullTime
+	var nowDB time.Time
 	if err := scanSingleRow(ctx, r.sql, `
 		SELECT published_until, retained_from, expired_before, building_until,
 			(SELECT COUNT(*) FROM usage_user_rollup_dirty_hours),
-			COALESCE((SELECT value = 'true' FROM settings WHERE key = $1), FALSE)
+			COALESCE((SELECT TRIM(value) = 'true' FROM settings WHERE key = $1), FALSE),
+			COALESCE((SELECT TRIM(value) = 'true' FROM settings WHERE key = $2), FALSE),
+			NOW()
 		FROM usage_user_rollup_state
 		WHERE id = 1
-	`, []any{userUsageRollupReadEnabledKey},
+	`, []any{userUsageRollupReadEnabledKey, adminUsageRollupReadEnabledKey},
 		&status.PublishedUntil, &status.RetainedFrom, &status.ExpiredBefore, &building,
-		&status.DirtyHours, &status.ReadEnabled,
+		&status.DirtyHours, &status.ReadEnabled, &status.AdminReadEnabled, &nowDB,
 	); err != nil {
 		return nil, fmt.Errorf("读取用户用量小时汇总状态: %w", err)
 	}
@@ -149,7 +152,8 @@ func (r *dashboardAggregationRepository) GetUserUsageRollupStatus(ctx context.Co
 		b := building.Time.UTC()
 		status.BuildingUntil = &b
 	}
-	status.CaughtUp = status.PublishedUntil.After(status.RetainedFrom) &&
+	status.AdminReads = adminRollupReads.snapshot()
+	status.CaughtUp = userRollupWatermarkValid(status.PublishedUntil, status.RetainedFrom, nowDB) &&
 		!status.PublishedUntil.Before(status.Target) &&
 		status.BuildingUntil == nil && status.DirtyHours == 0
 	return status, nil
