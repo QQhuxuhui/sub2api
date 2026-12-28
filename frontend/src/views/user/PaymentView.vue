@@ -693,20 +693,25 @@ function methodUnit(type: string): MethodUnit {
 }
 
 // 用户切换支付方式的唯一入口：跨 USDT / 人民币时换算金额，未改金额再切回时恢复原值。
-let lastConversion: { fromQuoted: boolean; original: number | null; converted: number | null } | null = null
+let lastConversion: { from: MethodUnit; to: MethodUnit; original: number | null; converted: number | null } | null = null
+function sameUnit(a: MethodUnit, b: MethodUnit): boolean {
+  return a.quoted === b.quoted && a.currency === b.currency
+}
 function amountAfterSwitch(type: string): number | null {
   const from = methodUnit(selectedMethod.value)
   const to = methodUnit(type)
-  if (from.quoted !== to.quoted && lastConversion && lastConversion.fromQuoted === to.quoted && lastConversion.converted === amount.value) {
+  if (from.quoted !== to.quoted && lastConversion && lastConversion.converted === amount.value
+    && sameUnit(lastConversion.from, to) && sameUnit(lastConversion.to, from)) {
     return lastConversion.original
   }
   return convertRechargeAmount(amount.value, from, to)
 }
 function selectMethod(type: string) {
-  const fromQuoted = isQuotedMethod(selectedMethod.value)
-  if (selectedMethod.value && fromQuoted !== isQuotedMethod(type)) {
+  const from = methodUnit(selectedMethod.value)
+  const to = methodUnit(type)
+  if (selectedMethod.value && from.quoted !== to.quoted) {
     const converted = amountAfterSwitch(type)
-    lastConversion = { fromQuoted, original: amount.value, converted }
+    lastConversion = { from, to, original: amount.value, converted }
     amount.value = converted
   }
   selectedMethod.value = type

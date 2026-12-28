@@ -997,6 +997,23 @@ describe('PaymentView method pricing', () => {
     expect(view.input().props('modelValue')).toBe(142)
   })
 
+  it('never carries a CNY amount over to a USD method through USDT', async () => {
+    const stripe: MethodLimit = { ...base, currency: 'USD' }
+    const view = await mountPricing({ methods: { alipay, usdt, stripe } })
+    await view.pick('alipay')
+    await view.type(710)
+    await view.pick('usdt')
+    expect(view.input().props('modelValue')).toBe(100)
+    await view.pick('stripe')
+    expect(view.input().props('modelValue')).toBeNull()
+
+    await view.type(50)
+    await view.pick('usdt')
+    expect(view.input().props('modelValue')).toBeNull()
+    await view.pick('alipay')
+    expect(view.input().props('modelValue')).toBeNull()
+  })
+
   it('does not default to USDT without a rate and clears an amount it cannot convert', async () => {
     const view = await mountPricing({ methods: { alipay, usdt: { ...usdt, quote_cny_rate: undefined } } })
     expect(view.selector().props('selected')).toBe('alipay')
