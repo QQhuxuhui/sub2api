@@ -29,13 +29,15 @@ type userRollupSnapshot struct {
 	repo      *usageLogRepository
 	published time.Time
 	retained  time.Time
-	dirty     []time.Time // [retained, published) 内的脏小时，升序
+	dirty     []time.Time     // [retained, published) 内的脏小时，升序
+	used      userRollupRange // 最近一次 split 的结果，供管理员读取计数区分全汇总/混合/原表
 }
 
-// userRollupOwner 是读取范围的归属条件：用户，或用户下的某个 API Key。
+// userRollupOwner 是读取范围的归属条件：用户、用户下的某个 API Key，或全站（管理员）。
 type userRollupOwner struct {
 	userID   int64
 	apiKeyID int64
+	allUsers bool
 }
 
 // userRollupRange 是一个查询区间的切分结果。
@@ -77,29 +79,61 @@ func userRollupWholeHourOffset(t time.Time) bool {
 // withUserRollupRead 在只读快照中执行 fn。返回 false 表示不适用（调用方走原查询）。
 // ctx 已取消时返回 ctx 错误，避免再发起一次原查询。
 func (r *usageLogRepository) withUserRollupRead(ctx context.Context, name string, fn func(s *userRollupSnapshot) error) (bool, error) {
+	ok, _, err := r.withRollupRead(ctx, userUsageRollupReadEnabledKey, name, fn)
+	return ok, err
+}
+
+// withRollupRead 是用户侧与管理员侧共用的读取流程，enabledKey 决定看哪个开关。
+// 未命中时 reason 说明原因（见 userRollupReason*）；ctx 取消时返回错误且 reason 为空。
+func (r *usageLogRepository) withRollupRead(ctx context.Context, enabledKey, name string, fn func(s *userRollupSnapshot) error) (ok bool, reason string, err error) {
 	if r == nil || r.db == nil {
-		return false, nil
+		return false, userRollupReasonUnavailable, nil
+	}
+	fail := func(cause error) (bool, string, error) {
+		_, err := userRollupFallback(ctx, name, cause)
+		if err != nil {
+			return false, "", err
+		}
+		if isUserUsageRollupMissing(cause) {
+			return false, userRollupReasonUnavailable, nil
+		}
+		return false, userRollupReasonError, nil
 	}
 	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
-		return userRollupFallback(ctx, name, err)
+		return fail(err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	snap, ok, err := loadUserRollupSnapshot(ctx, tx)
+	snap, reason, err := loadUserRollupSnapshot(ctx, tx, enabledKey)
 	if err != nil {
-		return userRollupFallback(ctx, name, err)
+		return fail(err)
 	}
-	if !ok {
-		return false, nil
+	if snap == nil {
+		return false, reason, nil
 	}
 	if err := fn(snap); err != nil {
-		return userRollupFallback(ctx, name, err)
+		return fail(err)
 	}
 	if err := tx.Commit(); err != nil {
-		return userRollupFallback(ctx, name, err)
+		return fail(err)
 	}
-	return true, nil
+	return true, "", nil
+}
+
+const (
+	userRollupReasonDisabled    = "disabled"
+	userRollupReasonNoState     = "no_state"
+	userRollupReasonWatermark   = "invalid_watermark"
+	userRollupReasonUnavailable = "unavailable"
+	userRollupReasonError       = "query_error"
+	userRollupReasonTimezone    = "timezone"
+)
+
+// userRollupWatermarkValid 判断水位能否用于读取：有已发布区间且不在未来（以数据库时间为准）。
+// 读取与 status 接口共用，避免 status 显示已追平而读取仍在回退。
+func userRollupWatermarkValid(published, retained, nowDB time.Time) bool {
+	return published.After(retained) && !published.After(nowDB)
 }
 
 func userRollupFallback(ctx context.Context, name string, err error) (bool, error) {
@@ -112,16 +146,17 @@ func userRollupFallback(ctx context.Context, name string, err error) (bool, erro
 	return false, nil
 }
 
-func loadUserRollupSnapshot(ctx context.Context, tx *sql.Tx) (*userRollupSnapshot, bool, error) {
+// 快照不可用时返回 nil 与原因。
+func loadUserRollupSnapshot(ctx context.Context, tx *sql.Tx, enabledKey string) (*userRollupSnapshot, string, error) {
 	var enabled string
 	if err := scanSingleRow(ctx, tx,
 		"SELECT COALESCE((SELECT value FROM settings WHERE key = $1), '')",
-		[]any{userUsageRollupReadEnabledKey}, &enabled,
+		[]any{enabledKey}, &enabled,
 	); err != nil {
-		return nil, false, err
+		return nil, "", err
 	}
 	if strings.TrimSpace(enabled) != "true" {
-		return nil, false, nil
+		return nil, userRollupReasonDisabled, nil
 	}
 
 	var published, retained time.Time
@@ -132,13 +167,13 @@ func loadUserRollupSnapshot(ctx context.Context, tx *sql.Tx) (*userRollupSnapsho
 		WHERE id = 1
 	`, nil, &published, &retained, &nowDB); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, false, nil
+			return nil, userRollupReasonNoState, nil
 		}
-		return nil, false, err
+		return nil, "", err
 	}
 	published, retained = published.UTC(), retained.UTC()
-	if !published.After(retained) || published.After(nowDB) {
-		return nil, false, nil
+	if !userRollupWatermarkValid(published, retained, nowDB) {
+		return nil, userRollupReasonWatermark, nil
 	}
 
 	rows, err := tx.QueryContext(ctx, `
@@ -148,22 +183,22 @@ func loadUserRollupSnapshot(ctx context.Context, tx *sql.Tx) (*userRollupSnapsho
 		ORDER BY bucket_start
 	`, retained, published)
 	if err != nil {
-		return nil, false, err
+		return nil, "", err
 	}
 	dirty := make([]time.Time, 0)
 	for rows.Next() {
 		var h time.Time
 		if err := rows.Scan(&h); err != nil {
 			_ = rows.Close()
-			return nil, false, err
+			return nil, "", err
 		}
 		dirty = append(dirty, h.UTC())
 	}
 	if err := rows.Close(); err != nil {
-		return nil, false, err
+		return nil, "", err
 	}
 	if err := rows.Err(); err != nil {
-		return nil, false, err
+		return nil, "", err
 	}
 
 	return &userRollupSnapshot{
@@ -172,12 +207,13 @@ func loadUserRollupSnapshot(ctx context.Context, tx *sql.Tx) (*userRollupSnapsho
 		published: published,
 		retained:  retained,
 		dirty:     dirty,
-	}, true, nil
+	}, "", nil
 }
 
 // split 切分 [qs, qe)（nil 表示无界）。forceRaw 为 true 时整段读原表。
-func (s *userRollupSnapshot) split(qs, qe *time.Time, forceRaw bool) userRollupRange {
-	rng := userRollupRange{qs: qs, qe: qe}
+func (s *userRollupSnapshot) split(qs, qe *time.Time, forceRaw bool) (rng userRollupRange) {
+	defer func() { s.used = rng }()
+	rng = userRollupRange{qs: qs, qe: qe}
 	if forceRaw {
 		return rng
 	}
@@ -216,6 +252,9 @@ func (q *userRollupSQL) arg(v any) string {
 
 // ownerCond 只使用调用方给定的条件，与原查询一致（不按 api_keys 当前归属补 user_id）。
 func (q *userRollupSQL) ownerCond(owner userRollupOwner, alias string) string {
+	if owner.allUsers {
+		return "TRUE"
+	}
 	conds := make([]string, 0, 2)
 	if owner.userID > 0 {
 		conds = append(conds, fmt.Sprintf("%suser_id = %s", alias, q.arg(owner.userID)))
@@ -228,6 +267,7 @@ func (q *userRollupSQL) ownerCond(owner userRollupOwner, alias string) string {
 
 const userRollupRawColumns = `
 	ul.created_at AS ts,
+	ul.user_id,
 	COALESCE(ul.group_id, 0) AS group_id,
 	ul.account_id,
 	COALESCE(NULLIF(TRIM(ul.requested_model), ''), ul.model) AS model,
@@ -247,6 +287,7 @@ const userRollupRawColumns = `
 
 const userRollupRollupColumns = `
 	r.bucket_start AS ts,
+	r.user_id,
 	r.group_id,
 	r.account_id,
 	r.model,
@@ -355,10 +396,11 @@ func (r *usageLogRepository) tryUserRollupTrend(ctx context.Context, startTime, 
 
 func (r *usageLogRepository) tryUserRollupModelStats(ctx context.Context, startTime, endTime time.Time, owner userRollupOwner) ([]ModelStat, bool, error) {
 	if owner.userID <= 0 && owner.apiKeyID <= 0 {
-		return nil, false, nil
+		// 未限定用户或 Key 即全站统计，由管理员开关控制。
+		owner = userRollupOwner{allUsers: true}
 	}
 	var results []ModelStat
-	ok, err := r.withUserRollupRead(ctx, "models", func(s *userRollupSnapshot) error {
+	ok, err := r.withOwnerRollupRead(ctx, owner, "models", func(s *userRollupSnapshot) error {
 		q := &userRollupSQL{}
 		src := q.source(owner, s.split(timePtr(startTime), timePtr(endTime), false))
 		query := `
@@ -394,10 +436,11 @@ func (r *usageLogRepository) tryUserRollupModelStats(ctx context.Context, startT
 
 func (r *usageLogRepository) tryUserRollupGroupStats(ctx context.Context, startTime, endTime time.Time, owner userRollupOwner) ([]usagestats.GroupStat, bool, error) {
 	if owner.userID <= 0 && owner.apiKeyID <= 0 {
-		return nil, false, nil
+		// 未限定用户或 Key 即全站统计，由管理员开关控制。
+		owner = userRollupOwner{allUsers: true}
 	}
 	var results []usagestats.GroupStat
-	ok, err := r.withUserRollupRead(ctx, "groups", func(s *userRollupSnapshot) error {
+	ok, err := r.withOwnerRollupRead(ctx, owner, "groups", func(s *userRollupSnapshot) error {
 		q := &userRollupSQL{}
 		src := q.source(owner, s.split(timePtr(startTime), timePtr(endTime), false))
 		query := `
@@ -741,4 +784,3 @@ func (r *usageLogRepository) tryUserRollupList(ctx context.Context, filters Usag
 	}
 	return logs, page, true, nil
 }
-
