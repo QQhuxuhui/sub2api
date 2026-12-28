@@ -1381,6 +1381,22 @@ describe("admin SettingsView payment visible method controls", () => {
     expect(getProviders).toHaveBeenCalledTimes(2);
   });
 
+  it.each([true, false])("saves settings after a provider save only when they were loaded (%s)", async (loaded) => {
+    if (!loaded) getSettings.mockRejectedValueOnce(new Error("db down"));
+    createProvider.mockResolvedValue({ data: {} });
+    const wrapper = mountView();
+    await flushPromises();
+
+    wrapper
+      .findComponent({ name: "PaymentProviderDialog" })
+      .vm.$emit("save", { provider_key: "easypay", name: "pay", enabled: false, supported_types: [] });
+    await flushPromises();
+
+    expect(createProvider).toHaveBeenCalledTimes(1);
+    expect(updateSettings).toHaveBeenCalledTimes(loaded ? 1 : 0);
+    if (!loaded) expect(showError).toHaveBeenLastCalledWith("admin.settings.notLoadedCannotSave");
+  });
+
   it("renders advanced scheduler copy as local experimental gateway policy", async () => {
     const wrapper = mountView();
 

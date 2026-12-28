@@ -11417,6 +11417,11 @@ const siteBillingModeHint = computed(() =>
 );
 
 async function saveSettings() {
+  // 渠道保存后会自动调用这里，绕过按钮的禁用；设置没加载成功时表单是默认值，不能写回去。
+  if (loading.value || loadFailed.value) {
+    appStore.showError(t("admin.settings.notLoadedCannotSave"));
+    return;
+  }
   saving.value = true;
   try {
     const normalizedTableDefaultPageSize = Math.floor(

@@ -1370,6 +1370,7 @@ export default {
       smtpConnectionSuccess: 'SMTP 连接成功',
       testEmailSent: '测试邮件发送成功',
       failedToLoad: '加载设置失败',
+      notLoadedCannotSave: '系统设置尚未加载成功，未保存。请刷新页面后再试',
       failedToSave: '保存设置失败',
       failedToTestSmtp: 'SMTP 连接测试失败',
       failedToSendTestEmail: '发送测试邮件失败'

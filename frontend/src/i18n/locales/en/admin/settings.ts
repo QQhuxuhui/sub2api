@@ -1376,6 +1376,7 @@ export default {
       smtpConnectionSuccess: 'SMTP connection successful',
       testEmailSent: 'Test email sent successfully',
       failedToLoad: 'Failed to load settings',
+      notLoadedCannotSave: 'System settings were not loaded, so nothing was saved. Refresh the page and try again',
       failedToSave: 'Failed to save settings',
       failedToTestSmtp: 'SMTP connection test failed',
       failedToSendTestEmail: 'Failed to send test email'
