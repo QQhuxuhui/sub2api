@@ -226,6 +226,10 @@ type openAIStreamPreludeWriter struct {
 	errBuf  []byte
 	// std rewrites a Responses stream with the standard opening; nil without.
 	std *openAIStreamPreludeStandard
+	// dropped counts the keepalive bytes taken out before the opening. The
+	// service counts them as written and subtracts them from Size to tell
+	// whether the client has output, so Size includes them.
+	dropped int
 
 	preludeAt  time.Time
 	outputAt   time.Time
@@ -471,10 +475,14 @@ func (w *openAIStreamPreludeWriter) Status() int {
 func (w *openAIStreamPreludeWriter) Size() int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	size := w.fwdSize
 	if w.state != preludeActive {
-		return w.ResponseWriter.Size()
+		size = w.ResponseWriter.Size()
 	}
-	return w.fwdSize
+	if w.dropped > 0 {
+		size = max(size, 0) + w.dropped
+	}
+	return size
 }
 
 func (w *openAIStreamPreludeWriter) Written() bool {
@@ -500,7 +508,9 @@ func (w *openAIStreamPreludeWriter) Write(p []byte) (int, error) {
 		w.syncHeaderLocked()
 		n := len(p)
 		if w.std != nil && w.ResponseWriter.Status() < http.StatusBadRequest {
-			if p = w.std.dropKeepalives(p); len(p) == 0 {
+			p = w.std.dropKeepalives(p)
+			w.dropped += n - len(p)
+			if len(p) == 0 {
 				return n, nil
 			}
 		}

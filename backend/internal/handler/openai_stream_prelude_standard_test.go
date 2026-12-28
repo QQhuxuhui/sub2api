@@ -5,6 +5,7 @@ package handler
 import (
 	"bufio"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -396,9 +397,77 @@ func TestStandardOpening_ManyDataLinesStayLinear(t *testing.T) {
 	result := testing.Benchmark(func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
 			s := &openAIStreamPreludeStandard{}
-			out, _ := s.rewrite(raw)
+			out, _ := s.feed(raw)
 			require.Greater(b, len(out), 4_000_000)
 		}
 	})
 	require.Less(t, result.AllocedBytesPerOp(), int64(20*len(raw)))
+}
+
+func TestStandardOpening_LongFirstLineIsJudgedOnce(t *testing.T) {
+	raw := []byte("data: {\"type\":\"x\",\"b\":\"" + strings.Repeat("y", 1<<20) + "\",\"a\":[\n" + strings.Repeat("data: 1,\n", 4000) + "data: 1]}\n\n")
+	start := time.Now()
+	out, real := (&openAIStreamPreludeStandard{}).feed(raw)
+	require.True(t, real)
+	require.Greater(t, len(out), 1<<20)
+	require.Less(t, time.Since(start), 2*time.Second)
+}
+
+const standardKeepaliveBytesKey = "openai_stream_keepalive_bytes" // the service's
+
+// Dropped keepalives must not hide later output from the failover decision.
+func TestStandardOpening_DroppedKeepalivesStayAccountedFor(t *testing.T) {
+	for name, at := range map[string]time.Duration{"disarmed": time.Hour, "active": 30 * time.Millisecond} {
+		t.Run(name, func(t *testing.T) {
+			serveStandard(t, func(c *gin.Context) {
+				w := armStandard(t, c, time.Now().Add(at))
+				c.Header("Content-Type", "text/event-stream")
+				before := service.OpenAICompactKeepaliveAdjustedWrittenSize(c)
+				kept := 0
+				for i := 0; i < 5; i++ {
+					for _, line := range []string{"event: keepalive\n", "data: {\"type\":\"keepalive\"}\n", "\n"} {
+						n, _ := c.Writer.WriteString(line)
+						kept += n
+						c.Set(standardKeepaliveBytesKey, kept)
+						require.Equal(t, before, service.OpenAICompactKeepaliveAdjustedWrittenSize(c))
+					}
+				}
+				if name == "active" {
+					require.Eventually(t, func() bool { return preludeState(w) == preludeActive }, time.Second, time.Millisecond)
+					require.Equal(t, before, service.OpenAICompactKeepaliveAdjustedWrittenSize(c), "the opening is not output")
+				}
+				require.True(t, openAIForwardMayFailover(c, before, &service.UpstreamFailoverError{}))
+				short := "data: {\"type\":\"x\"}\n\n"
+				_, _ = c.Writer.WriteString(short)
+				require.Equal(t, len(short), service.OpenAICompactKeepaliveAdjustedWrittenSize(c))
+				require.False(t, openAIForwardMayFailover(c, before, &service.UpstreamFailoverError{}))
+			})
+		})
+	}
+}
+
+// The service's own keepalive path: the first account sends keepalives and
+// breaks off, the second one answers.
+func TestStandardOpening_KeepalivesThenFailoverThroughTheHandler(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	first := preludeUpstreamStream()
+	first.Body = io.NopCloser(strings.NewReader(strings.Repeat("event: keepalive\ndata: {\"type\":\"keepalive\"}\n\n", 5) + "event: keepalive\n"))
+	upstream := newAstraProCapturedUpstream(first, preludeUpstreamStream())
+	h := newOpenAIResponsesFailoverTestHandler(t, upstream)
+	c, rec := newAstraProFailoverContext(t, preludeStreamRequestBody)
+	w := &openAIStreamPreludeWriter{ResponseWriter: c.Writer, c: c, router: &service.IntentRouterService{}, fwdSize: -1}
+	c.Writer = w
+	apiKey := c.MustGet("api_key").(*service.APIKey)
+	w.arm(openAIStreamPreludeRequest{apiKey: apiKey, userID: 100, model: "gpt-6.1", standard: true}, "", *apiKey.GroupID, time.Now().Add(time.Hour))
+
+	h.Responses(c)
+	w.finish()
+
+	_, accountIDs, _ := upstream.snapshot()
+	t.Log(accountIDs, c.GetInt(standardKeepaliveBytesKey), w.dropped, rec.Body.String())
+	require.Positive(t, c.GetInt(standardKeepaliveBytesKey), "through the service's keepalive path")
+	require.Equal(t, c.GetInt(standardKeepaliveBytesKey), w.dropped)
+	require.Len(t, accountIDs, 2)
+	require.True(t, strings.HasPrefix(rec.Body.String(), "event: response.created\n"), rec.Body.String())
+	require.Equal(t, 1, strings.Count(rec.Body.String(), "event: response.completed\n"))
 }
