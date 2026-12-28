@@ -1030,6 +1030,18 @@ describe('PaymentView method pricing', () => {
     expect(view.option('alipay')?.available).toBe(true)
   })
 
+  it('auto-switches only between methods in the same currency', async () => {
+    const stripe: MethodLimit = { ...base, currency: 'USD' }
+    const capped = { ...alipay, single_max: 100 }
+    const alone = await mountPricing({ methods: { alipay: capped, stripe } })
+    await alone.type(100)
+    expect(alone.selector().props('selected')).toBe('alipay')
+
+    const withWxpay = await mountPricing({ methods: { alipay: capped, stripe, wxpay: { ...alipay } } })
+    await withWxpay.type(100)
+    expect(withWxpay.selector().props('selected')).toBe('wxpay')
+  })
+
   it('leaves USDT out of the subscription confirmation and returns to it afterwards', async () => {
     const plans = checkoutInfoWithPlansFixture().data.plans
     const view = await mountPricing({ plans }, { tab: 'subscription', group: '3' })

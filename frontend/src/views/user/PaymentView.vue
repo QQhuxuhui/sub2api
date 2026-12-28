@@ -851,7 +851,9 @@ const canSubmitSubscription = computed(() =>
 watch(() => [selectedLimitAmount.value, selectedMethod.value] as const, ([amt, method]) => {
   if (activeTab.value !== 'recharge' || isQuotedMethod(method)) return
   if (amt <= 0 || amountFitsMethod(amt, method)) return
-  const available = enabledMethods.value.find((m) => !isQuotedMethod(m) && amountFitsMethod(limitAmountForMethod(m), m))
+  // The number is kept as typed, so only a method in the same currency may take over.
+  const available = enabledMethods.value.find((m) => sameUnit(methodUnit(m), methodUnit(method))
+    && visibleMethods.value[m]?.available !== false && amountFitsMethod(limitAmountForMethod(m), m))
   if (available) selectedMethod.value = available
 })
 
