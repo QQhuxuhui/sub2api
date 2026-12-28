@@ -88,7 +88,7 @@ describe('StreamPreludeCard', () => {
     await wrapper.get('[data-test="stream-prelude-key-22"] button').trigger('click')
     await wrapper.get('[data-test="stream-prelude-save"]').trigger('click')
     await flushPromises()
-    expect(api.saveStreamPrelude).toHaveBeenCalledWith(4, { enabled: true, delay_min_ms: 600, delay_max_ms: 1200, size_delay_max_ms: 2500, responses_event: 'response.heartbeat', scope: 'listed', user_ids: [14], api_keys: [], exclude_user_ids: [], exclude_api_keys: [] })
+    expect(api.saveStreamPrelude).toHaveBeenCalledWith(4, { enabled: true, delay_min_ms: 600, delay_max_ms: 1200, size_delay_max_ms: 2500, responses_event: 'response.heartbeat', scope: 'listed', user_ids: [14], api_keys: [], exclude_user_ids: [], exclude_api_keys: [], standard_opening: '' })
     expect(toast.showSuccess).toHaveBeenCalledWith('intentRouter.streamPrelude.saved')
   })
 
@@ -145,5 +145,26 @@ describe('StreamPreludeCard', () => {
     await flushPromises()
     expect(locked()).toEqual([false, false])
     expect((wrapper.get('[data-test="stream-prelude-delay-max"]').element as HTMLInputElement).value).toBe('1700')
+  })
+
+  it('edits the standard opening, and names the list by its use', async () => {
+    const view = { ...listedView, config: { ...listedView.config, scope: 'all', user_ids: [], api_keys: [], exclude_user_ids: [1], exclude_api_keys: [], standard_opening: 'all' }, exclude_labels: { users: [{ id: 1, email: 'test@x.com', username: '' }], api_keys: [] } }
+    api.streamPrelude.mockResolvedValue({ data: view })
+    api.saveStreamPrelude.mockImplementation(async (_id: number, config: object) => ({ data: { ...view, config } }))
+    const wrapper = mount(StreamPreludeCard, { props: { groupId: 4 } })
+    await flushPromises()
+    const checked = (name: string) => (wrapper.get(`[data-test="stream-prelude-standard-${name}"]`).element as HTMLInputElement).checked
+    expect([checked('off'), checked('listed'), checked('all')]).toEqual([false, false, true])
+    expect(wrapper.get('[data-test="stream-prelude-exclude-title"]').text()).toContain('intentRouter.streamPrelude.exclude')
+    await wrapper.get('[data-test="stream-prelude-standard-listed"]').setValue()
+    expect(wrapper.get('[data-test="stream-prelude-exclude-title"]').text()).toContain('intentRouter.streamPrelude.standardUsers')
+    expect(wrapper.get('[data-test="stream-prelude-exclude-whole"]').text()).toContain('intentRouter.streamPrelude.standardUsersWhole')
+    await wrapper.get('[data-test="stream-prelude-save"]').trigger('click')
+    await flushPromises()
+    expect(api.saveStreamPrelude).toHaveBeenLastCalledWith(4, expect.objectContaining({ standard_opening: 'listed', exclude_user_ids: [1] }))
+    await wrapper.get('[data-test="stream-prelude-standard-off"]').setValue()
+    await wrapper.get('[data-test="stream-prelude-save"]').trigger('click')
+    await flushPromises()
+    expect(api.saveStreamPrelude).toHaveBeenLastCalledWith(4, expect.objectContaining({ standard_opening: '' }))
   })
 })

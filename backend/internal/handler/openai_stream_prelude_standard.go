@@ -1,0 +1,267 @@
+package handler
+
+import (
+	"bytes"
+	"encoding/json"
+	"log/slog"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
+
+	"github.com/Wei-Shaw/sub2api/internal/pkg/firstbyte"
+)
+
+// The standard opening of a Responses stream. An early event that comes before
+// response.created, or without a sequence_number, breaks clients that hold the
+// stream to the protocol: openai-python's responses.stream() raises on it. With
+// this option the gateway opens the stream itself — response.created and
+// response.in_progress, then the early event — and fits the upstream's stream
+// behind it: its own lifecycle openings are dropped, every event is numbered on
+// from ours, and the response keeps the id and creation time it was opened
+// with. Nothing else of an event is touched.
+//
+// The client therefore sees another response id than the upstream's, so the
+// option is only used for responses that cannot be continued (store false).
+// Everything inside the prelude writer still sees the upstream's id.
+
+// openAIStreamPreludeFrameMax bounds the memory one event may take; a larger
+// one goes through as it is. Tests lower it.
+var openAIStreamPreludeFrameMax = 32 << 20
+
+// openAIResponsesStateless reports whether the client said it will not continue
+// the response by its id.
+func openAIResponsesStateless(body []byte, previousResponseID string) bool {
+	return previousResponseID == "" && gjson.GetBytes(body, "store").Type == gjson.False
+}
+
+// openAIStreamPreludeStandard is the state of one client stream. The writer's
+// lock guards it.
+type openAIStreamPreludeStandard struct {
+	id         string
+	createdAt  int64
+	next       int    // the next event's sequence_number
+	upstreamID string // the last id an upstream gave the response
+
+	frame    []byte // the event being received, without its closing blank line
+	lineOpen bool   // the current line has content
+	skipping bool   // dropping the current event up to its blank line
+	passing  bool   // passing the current event up to its blank line
+}
+
+func (s *openAIStreamPreludeStandard) take() int {
+	n := s.next
+	s.next++
+	return n
+}
+
+func (s *openAIStreamPreludeStandard) event(eventType string) []byte {
+	return []byte("event: " + eventType + "\ndata: {\"type\":\"" + eventType + "\",\"sequence_number\":" + strconv.Itoa(s.take()) + "}\n\n")
+}
+
+// opening is response.created, response.in_progress and the early event.
+func (s *openAIStreamPreludeStandard) opening(model, event string) []byte {
+	s.id = "resp_" + openAIStreamPreludeRandomHex(25)
+	s.createdAt = time.Now().Unix()
+	var out []byte
+	for _, eventType := range []string{"response.created", "response.in_progress"} {
+		payload, _ := json.Marshal(struct {
+			Type           string `json:"type"`
+			SequenceNumber int    `json:"sequence_number"`
+			Response       any    `json:"response"`
+		}{eventType, s.take(), struct {
+			ID        string `json:"id"`
+			Object    string `json:"object"`
+			CreatedAt int64  `json:"created_at"`
+			Status    string `json:"status"`
+			Model     string `json:"model"`
+			Output    []any  `json:"output"`
+			Store     bool   `json:"store"`
+		}{ID: s.id, Object: "response", CreatedAt: s.createdAt, Status: "in_progress", Model: model, Output: []any{}}})
+		out = append(out, "event: "+eventType+"\ndata: "...)
+		out = append(out, payload...)
+		out = append(out, "\n\n"...)
+	}
+	return append(out, s.event(event)...)
+}
+
+// dropKeepalives takes the upstream's keepalive events (written line by line
+// before its first output) out of what is written before the opening, which has
+// to be the first event. Comments stay. From the first other line on, p is
+// returned as it is.
+func (s *openAIStreamPreludeStandard) dropKeepalives(p []byte) []byte {
+	var out []byte
+	for rest := p; len(rest) > 0; {
+		line := rest
+		if i := bytes.IndexByte(rest, '\n'); i >= 0 {
+			line = rest[:i+1]
+		}
+		content := bytes.TrimRight(line, "\r\n")
+		switch {
+		case s.skipping:
+			if len(content) == 0 {
+				s.skipping = false
+			}
+		case len(content) == 0 || content[0] == ':':
+			out = append(out, line...)
+		case firstbyte.IsSSEHeartbeatOnly(content):
+			s.skipping = true
+		default:
+			return append(out, rest...)
+		}
+		rest = rest[len(line):]
+	}
+	return out
+}
+
+// feed takes what the handler wrote and returns what the client gets for it:
+// whole events only, so a repeated keepalive never lands inside one. real
+// reports whether that includes anything but keepalives.
+func (s *openAIStreamPreludeStandard) feed(p []byte) (out []byte, real bool) {
+	for len(p) > 0 {
+		part, ended := p, false
+		if i := bytes.IndexByte(p, '\n'); i >= 0 {
+			part, ended = p[:i+1], true
+		}
+		p = p[len(part):]
+		if len(bytes.TrimRight(part, "\r\n")) > 0 {
+			s.lineOpen = true
+		}
+		frameEnd := ended && !s.lineOpen
+		if ended {
+			s.lineOpen = false
+		}
+		switch {
+		case s.skipping:
+			s.skipping = !frameEnd
+		case s.passing:
+			out = append(out, part...)
+			s.passing = !frameEnd
+		case ended && len(s.frame) == 0 && part[0] == ':':
+			out = append(out, part...) // a comment between events goes out at once
+		default:
+			s.frame = append(s.frame, part...)
+			if frameEnd {
+				rewritten, isReal := s.rewrite(s.frame)
+				out = append(out, rewritten...)
+				real = real || isReal
+				s.frame = s.frame[:0]
+				if cap(s.frame) > openAIStreamPreludeLineBufferMax {
+					s.frame = nil
+				}
+			} else if len(s.frame) > openAIStreamPreludeFrameMax {
+				slog.Warn("openai_stream_prelude.frame_too_large", "bytes", len(s.frame))
+				out, real = append(out, s.frame...), true
+				s.frame, s.passing = nil, true
+			}
+		}
+	}
+	return out, real
+}
+
+// flush returns what is left of an event the stream ended in.
+func (s *openAIStreamPreludeStandard) flush() (out []byte, real bool) {
+	if len(s.frame) == 0 {
+		return nil, false
+	}
+	out, real = s.rewrite(s.frame)
+	s.frame = nil
+	return out, real
+}
+
+// rewrite fits one event behind the opening: nil when the client already has
+// it, the event as it is when it carries no JSON object.
+func (s *openAIStreamPreludeStandard) rewrite(frame []byte) (out []byte, real bool) {
+	var payload []byte
+	eventType, dataLines := "", 0
+	lines := bytes.SplitAfter(frame, []byte("\n"))
+	for _, line := range lines {
+		content := bytes.TrimRight(line, "\r\n")
+		if value, ok := bytes.CutPrefix(content, []byte("event:")); ok {
+			eventType = strings.TrimSpace(string(value))
+		} else if value, ok := bytes.CutPrefix(content, []byte("data:")); ok {
+			if dataLines++; dataLines == 1 {
+				payload = bytes.TrimPrefix(value, []byte(" "))
+				continue
+			}
+			payload = append(append(bytes.Clone(payload), '\n'), bytes.TrimPrefix(value, []byte(" "))...)
+		}
+	}
+	if dataLines == 0 {
+		return frame, false
+	}
+	if trimmed := bytes.TrimSpace(payload); len(trimmed) == 0 || trimmed[0] != '{' || !gjson.ValidBytes(payload) {
+		return frame, true
+	}
+	if dataLines > 1 {
+		var compact bytes.Buffer
+		if json.Compact(&compact, payload) != nil {
+			return frame, true
+		}
+		payload = compact.Bytes()
+	}
+	if t := strings.TrimSpace(gjson.GetBytes(payload, "type").String()); t != "" {
+		eventType = t
+	}
+	response := gjson.GetBytes(payload, "response")
+	upstreamID := response.Get("id").String()
+	if upstreamID != "" {
+		s.upstreamID = upstreamID
+	}
+	switch eventType {
+	case "response.created", "response.in_progress", "response.queued":
+		return nil, false
+	}
+
+	var err error
+	set := func(path string, value any) {
+		if err == nil {
+			payload, err = sjson.SetBytes(payload, path, value)
+		}
+	}
+	if upstreamID != "" {
+		set("response.id", s.id)
+	}
+	if response.Get("created_at").Exists() {
+		set("response.created_at", s.createdAt)
+	}
+	if id := gjson.GetBytes(payload, "response_id").String(); id != "" && id == s.upstreamID {
+		set("response_id", s.id)
+	}
+	set("sequence_number", s.next)
+	if err != nil {
+		slog.Warn("openai_stream_prelude.rewrite_failed", "event", eventType, "error", err)
+		return frame, true
+	}
+	s.next++
+
+	out = make([]byte, 0, len(frame)+64)
+	written := false
+	for _, line := range lines {
+		if !bytes.HasPrefix(line, []byte("data:")) {
+			out = append(out, line...)
+			continue
+		}
+		if written {
+			continue
+		}
+		written = true
+		out = append(out, "data: "...)
+		out = append(out, payload...)
+		out = append(out, line[len(bytes.TrimRight(line, "\r\n")):]...)
+	}
+	return out, eventType != "keepalive"
+}
+
+// passStandard writes what the rewriter returned.
+func (w *openAIStreamPreludeWriter) passStandard(out []byte, real bool) {
+	if real && !w.output {
+		w.output = true
+		w.outputAt = time.Now()
+	}
+	if len(out) > 0 && w.writeErr == nil {
+		_, w.writeErr = w.ResponseWriter.Write(out)
+	}
+}

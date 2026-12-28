@@ -1,0 +1,335 @@
+//go:build unit
+
+package handler
+
+import (
+	"bufio"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+
+	"github.com/Wei-Shaw/sub2api/internal/service"
+)
+
+// parseSSE reads a stream the way a client does: data lines of an event are
+// joined, comments and events without data are skipped.
+func parseSSE(t *testing.T, body string) (events []gjson.Result) {
+	t.Helper()
+	var data []string
+	name := ""
+	sc := bufio.NewScanner(strings.NewReader(body))
+	sc.Buffer(nil, 64<<20)
+	for sc.Scan() {
+		line := strings.TrimSuffix(sc.Text(), "\r")
+		switch {
+		case line == "":
+			if len(data) > 0 && data[0] != "[DONE]" {
+				raw := strings.Join(data, "\n")
+				require.True(t, json.Valid([]byte(raw)), raw)
+				event := gjson.Parse(raw)
+				if name != "" && event.Get("type").Exists() {
+					require.Equal(t, name, event.Get("type").String())
+				}
+				events = append(events, event)
+			}
+			data, name = nil, ""
+		case strings.HasPrefix(line, "data:"):
+			data = append(data, strings.TrimPrefix(strings.TrimPrefix(line, "data:"), " "))
+		case strings.HasPrefix(line, "event:"):
+			name = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		}
+	}
+	require.Empty(t, data, "the stream ends between events")
+	return events
+}
+
+// requireStandardStream checks what the option promises and returns the id.
+func requireStandardStream(t *testing.T, events []gjson.Result) string {
+	t.Helper()
+	require.GreaterOrEqual(t, len(events), 3)
+	types := []string{}
+	for i, e := range events {
+		require.Equal(t, gjson.Number, e.Get("sequence_number").Type, e.Raw)
+		require.EqualValues(t, i, e.Get("sequence_number").Int(), e.Raw)
+		types = append(types, e.Get("type").String())
+	}
+	require.Equal(t, []string{"response.created", "response.in_progress", "response.heartbeat"}, types[:3])
+	require.NotContains(t, types[3:], "response.created")
+	require.NotContains(t, types[3:], "response.in_progress")
+	require.NotContains(t, types[3:], "response.queued")
+	first := events[0].Get("response")
+	id := first.Get("id").String()
+	require.Regexp(t, `^resp_[0-9a-f]{50}$`, id)
+	require.Equal(t, "in_progress", first.Get("status").String())
+	require.Equal(t, "gpt-6.1", first.Get("model").String())
+	require.Equal(t, "[]", first.Get("output").Raw)
+	require.Equal(t, "false", first.Get("store").Raw)
+	for _, e := range events {
+		if r := e.Get("response"); r.Exists() {
+			require.Equal(t, id, r.Get("id").String(), e.Raw)
+			require.Equal(t, first.Get("created_at").Int(), r.Get("created_at").Int(), e.Raw)
+		}
+	}
+	return id
+}
+
+func standardWriter(t *testing.T, c *gin.Context) *openAIStreamPreludeWriter {
+	t.Helper()
+	value, ok := c.Get(openAIStreamPreludeWriterKey)
+	require.True(t, ok)
+	return value.(*openAIStreamPreludeWriter)
+}
+
+func armStandard(t *testing.T, c *gin.Context, at time.Time) *openAIStreamPreludeWriter {
+	t.Helper()
+	w := standardWriter(t, c)
+	req := preludeTestRequest(false)
+	req.standard = true
+	w.arm(req, "", 1, at)
+	return w
+}
+
+func serveStandard(t *testing.T, handler func(c *gin.Context)) string {
+	t.Helper()
+	r := preludeTestEngine("/v1/responses", handler)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{}`)))
+	return rec.Body.String()
+}
+
+const standardTricky = `{"type":"response.output_text.delta","item_id":"msg_1","sequence_number":7,"delta":"\"sequence_number\":99 response.id resp_up \"response\":{\"id\":\"resp_up\"} data: {}\nevent: response.created","n":12345678901234567890}`
+
+func standardUpstream() string {
+	return `event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_up","created_at":5,"status":"in_progress"}}
+
+event: response.in_progress
+data: {"type":"response.in_progress","sequence_number":1,"response":{"id":"resp_up","created_at":5}}
+
+data: {"type":"response.queued","sequence_number":2,"response":{"id":"resp_up"}}
+
+: ping
+
+event: response.metadata
+data: {"type":"response.metadata","sequence_number":4,"response_id":"resp_up","other_id":"resp_up"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","item":{"id":"rs_1","encrypted_content":"gAAAA==","call_id":"call_1"}}
+
+event: response.output_text.delta
+data: ` + standardTricky + `
+
+event: keepalive
+data: {"type":"keepalive"}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":9,"response":{"id":"resp_up","created_at":5,"status":"completed","output":[{"id":"resp_up"}],"usage":{"input_tokens":3}}}
+
+data: [DONE]
+
+`
+}
+
+func requireStandardUpstream(t *testing.T, body string) {
+	t.Helper()
+	events := parseSSE(t, body)
+	id := requireStandardStream(t, events)
+	require.Len(t, events, 8)
+	require.Equal(t, id, events[3].Get("response_id").String())
+	require.Equal(t, "resp_up", events[3].Get("other_id").String(), "only the known fields change")
+	require.Equal(t, `{"id":"rs_1","encrypted_content":"gAAAA==","call_id":"call_1"}`, events[4].Get("item").Raw)
+	require.Equal(t, strings.Replace(standardTricky, `"sequence_number":7`, `"sequence_number":5`, 1), events[5].Raw, "the rest of an event is untouched")
+	require.Equal(t, "resp_up", events[7].Get("response.output.0.id").String())
+	require.EqualValues(t, 3, events[7].Get("response.usage.input_tokens").Int())
+	require.Contains(t, body, ": ping")
+	require.True(t, strings.HasSuffix(strings.ReplaceAll(body, "\r", ""), "data: [DONE]\n\n"))
+}
+
+func TestStandardOpening_FitsTheUpstreamBehindIt(t *testing.T) {
+	for name, stream := range map[string]string{"lf": standardUpstream(), "crlf": strings.ReplaceAll(standardUpstream(), "\n", "\r\n")} {
+		for _, size := range []int{1, 2, 3, 7, 64, 1 << 20} {
+			body := serveStandard(t, func(c *gin.Context) {
+				w := armStandard(t, c, time.Time{})
+				c.Header("Content-Type", "text/event-stream")
+				for rest := stream; rest != ""; {
+					n := min(size, len(rest))
+					m, err := c.Writer.WriteString(rest[:n])
+					require.NoError(t, err)
+					require.Equal(t, n, m)
+					rest = rest[n:]
+				}
+				require.Equal(t, len(stream), c.Writer.Size(), "inside, the upstream's own bytes")
+				require.False(t, w.failed)
+			})
+			t.Log(name, size)
+			requireStandardUpstream(t, body)
+		}
+	}
+}
+
+func TestStandardOpening_KeepalivesUntilRealOutput(t *testing.T) {
+	old := openAIStreamPreludeHeartbeat
+	openAIStreamPreludeHeartbeat = 10 * time.Millisecond
+	t.Cleanup(func() { openAIStreamPreludeHeartbeat = old })
+	body := serveStandard(t, func(c *gin.Context) {
+		w := armStandard(t, c, time.Time{})
+		beats := func() int { w.mu.Lock(); defer w.mu.Unlock(); return w.heartbeats }
+		c.Header("Content-Type", "text/event-stream")
+		_, _ = c.Writer.WriteString("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_a\"}}\n\n")
+		n := beats()
+		require.Eventually(t, func() bool { return beats() > n+1 }, time.Second, time.Millisecond, "a dropped opening is not output")
+		_, _ = c.Writer.WriteString("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",")
+		n = beats()
+		require.Eventually(t, func() bool { return beats() > n }, time.Second, time.Millisecond, "not inside the held-back half")
+		_, _ = c.Writer.WriteString("\"delta\":\"x\"}\n\n")
+		n = beats()
+		time.Sleep(40 * time.Millisecond)
+		require.Equal(t, n, beats())
+		// Another account took over: neither id nor numbers start again.
+		_, _ = c.Writer.WriteString("data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_b\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_b\",\"created_at\":1}}\n\n")
+	})
+	events := parseSSE(t, body)
+	requireStandardStream(t, events)
+	require.Equal(t, "response.completed", events[len(events)-1].Get("type").String())
+	require.Contains(t, body, "event: keepalive\ndata: {\"type\":\"keepalive\",\"sequence_number\":3}\n\n")
+}
+
+func TestStandardOpening_Failures(t *testing.T) {
+	outcome := ""
+	last := func(handler func(c *gin.Context)) gjson.Result {
+		events := parseSSE(t, serveStandard(t, func(c *gin.Context) {
+			w := armStandard(t, c, time.Time{})
+			t.Cleanup(func() { outcome = w.outcome })
+			handler(c)
+			w.finish()
+			outcome = w.outcome
+		}))
+		requireStandardStream(t, events)
+		e := events[len(events)-1]
+		require.Equal(t, "response.failed", e.Get("type").String())
+		require.Equal(t, service.OpenAIStreamPreludeOutcomeFailed, outcome)
+		return e
+	}
+	e := last(func(c *gin.Context) {
+		c.JSON(http.StatusBadGateway, gin.H{"error": gin.H{"type": "upstream_error", "message": "boom"}})
+		require.Equal(t, http.StatusBadGateway, c.Writer.Status())
+	})
+	require.Equal(t, "boom", e.Get("response.error.message").String())
+	require.EqualValues(t, 3, e.Get("sequence_number").Int())
+	e = last(func(c *gin.Context) {
+		c.Header("Content-Type", "text/event-stream")
+		require.True(t, writeResponsesFailedSSE(c, "upstream_error", "", "late"))
+	})
+	require.Equal(t, "late", e.Get("response.error.message").String())
+}
+
+func TestStandardOpening_OddEvents(t *testing.T) {
+	old := openAIStreamPreludeFrameMax
+	openAIStreamPreludeFrameMax = 256
+	t.Cleanup(func() { openAIStreamPreludeFrameMax = old })
+	big := "event: response.big\ndata: {\"type\":\"response.big\",\"sequence_number\":3,\"x\":\"" + strings.Repeat("y", 1000) + "\"}\n\n"
+	body := serveStandard(t, func(c *gin.Context) {
+		armStandard(t, c, time.Time{})
+		c.Header("Content-Type", "text/event-stream")
+		for _, s := range []string{
+			"event: a\ndata: {\"type\":\"a\",\ndata:  \"text\":\"l1\\nl2\",\nid: 4\ndata: \"n\":12345678901234567890}\n\n",
+			"event: response.in_progress\ndata: {\"response\":{\"id\":\"resp_up\"}}\n\n", // typed by its event line
+			big[:300], big[300:],
+			"data: not json\n\n",
+			"data: {\"type\":\"b\"}\n\n",
+			"data: {\"type\":\"c\"}\n", // cut off
+		} {
+			_, _ = c.Writer.WriteString(s)
+		}
+	})
+	require.Contains(t, body, "event: a\ndata: {\"type\":\"a\",\"text\":\"l1\\nl2\",\"n\":12345678901234567890,\"sequence_number\":3}\nid: 4\n\n")
+	require.Contains(t, body, big, "nothing of it is lost")
+	require.Contains(t, body, "data: not json\n\ndata: {\"type\":\"b\",\"sequence_number\":4}\n\ndata: {\"type\":\"c\",\"sequence_number\":5}\n")
+	require.NotContains(t, body, "resp_up")
+}
+
+func TestStandardOpening_KeepalivesBeforeTheMoment(t *testing.T) {
+	keepalive := []string{"event: keepalive\n", "data: {}\n", "\n"} // typed by its event line only
+	real := "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_up\"}}\n\n"
+
+	t.Run("real output first", func(t *testing.T) {
+		body := serveStandard(t, func(c *gin.Context) {
+			w := armStandard(t, c, time.Now().Add(time.Hour))
+			c.Header("Content-Type", "text/event-stream")
+			for _, s := range append([]string{": ping\n\n"}, keepalive...) {
+				n, err := c.Writer.WriteString(s)
+				require.NoError(t, err)
+				require.Equal(t, len(s), n)
+			}
+			require.Equal(t, preludeArmed, preludeState(w))
+			_, _ = c.Writer.WriteString("data: {\"type\":\"keepalive\"}\n\n" + real)
+			require.Equal(t, preludeDormant, preludeState(w))
+		})
+		require.Equal(t, ": ping\n\n"+real, body, "the upstream's stream as it is, response.created first")
+	})
+	t.Run("the moment falls inside one", func(t *testing.T) {
+		body := serveStandard(t, func(c *gin.Context) {
+			w := armStandard(t, c, time.Now().Add(20*time.Millisecond))
+			c.Header("Content-Type", "text/event-stream")
+			_, _ = c.Writer.WriteString(keepalive[0])
+			require.Eventually(t, func() bool { return preludeState(w) == preludeActive }, time.Second, time.Millisecond)
+			_, _ = c.Writer.WriteString(keepalive[1])
+			_, _ = c.Writer.WriteString(keepalive[2])
+			require.False(t, w.output)
+			_, _ = c.Writer.WriteString(real + "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_up\",\"created_at\":1}}\n\n")
+		})
+		events := parseSSE(t, body)
+		requireStandardStream(t, events)
+		require.Len(t, events, 4)
+	})
+	t.Run("an error keeps its status", func(t *testing.T) {
+		r := preludeTestEngine("/v1/responses", func(c *gin.Context) {
+			armStandard(t, c, time.Now().Add(time.Hour))
+			c.JSON(http.StatusBadGateway, gin.H{"error": "x"})
+		})
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{}`)))
+		require.Equal(t, http.StatusBadGateway, rec.Code)
+		require.Equal(t, `{"error":"x"}`, rec.Body.String())
+	})
+}
+
+// The whole Responses handler, with a failover: the second account's stream
+// goes on behind the opening.
+func TestStandardOpening_FailoverThroughTheHandler(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	upstream := newAstraProCapturedUpstream(astra403(), preludeUpstreamStream())
+	h := newOpenAIResponsesFailoverTestHandler(t, upstream)
+	c, rec := newAstraProFailoverContext(t, preludeStreamRequestBody)
+	w := &openAIStreamPreludeWriter{ResponseWriter: c.Writer, c: c, router: &service.IntentRouterService{}, fwdSize: -1}
+	c.Writer = w
+	apiKey := c.MustGet("api_key").(*service.APIKey)
+	w.arm(openAIStreamPreludeRequest{apiKey: apiKey, userID: 100, model: "gpt-6.1", standard: true}, "", *apiKey.GroupID, time.Time{})
+
+	h.Responses(c)
+	w.finish()
+
+	_, accountIDs, _ := upstream.snapshot()
+	require.ElementsMatch(t, []int64{1, 2}, accountIDs)
+	events := parseSSE(t, rec.Body.String())
+	require.Equal(t, "ok", events[3].Get("delta").String())
+	last := events[len(events)-1]
+	require.Equal(t, "response.completed", last.Get("type").String())
+	require.Equal(t, events[0].Get("response.id").String(), last.Get("response.id").String())
+	require.NotContains(t, rec.Body.String(), "resp_1")
+}
+
+func TestOpenAIResponsesStateless(t *testing.T) {
+	require.True(t, openAIResponsesStateless([]byte(`{"input":"x","store":false}`), ""))
+	require.False(t, openAIResponsesStateless([]byte(`{"store":false}`), "resp_1"))
+	for _, body := range []string{`{}`, `{"store":true}`, `{"store":null}`, `{"store":"false"}`, `{"store":0}`, `{"metadata":{"store":false}}`} {
+		require.False(t, openAIResponsesStateless([]byte(body), ""), body)
+	}
+}

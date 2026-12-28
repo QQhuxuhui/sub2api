@@ -49,11 +49,17 @@
           <label class="flex items-center gap-2"><input v-model="form.scope" data-test="stream-prelude-scope-all" type="radio" value="all" />{{ t('intentRouter.jev.scopeAll') }}</label>
           <label class="flex items-center gap-2"><input v-model="form.scope" data-test="stream-prelude-scope-listed" type="radio" value="listed" />{{ t('intentRouter.jev.scopeListed') }}</label>
         </div>
+        <div class="mt-4">
+          <div class="input-label flex items-center gap-1">{{ t('intentRouter.streamPrelude.standard') }} <InfoTip :text="t('intentRouter.streamPrelude.standardHint')" :label="t('intentRouter.streamPrelude.standard')" /></div>
+          <div class="flex flex-wrap gap-4 text-sm text-gray-700 dark:text-gray-300">
+            <label v-for="option in standardOptions" :key="option.value" class="flex items-center gap-2"><input v-model="form.standard" :data-test="`stream-prelude-standard-${option.value || 'off'}`" type="radio" :value="option.value" />{{ t(`intentRouter.streamPrelude.${option.label}`) }}</label>
+          </div>
+        </div>
         <ScopePicker v-if="form.scope === 'listed'" v-model:users="form.users" v-model:keys="form.keys" test-prefix="stream-prelude" class="mt-3" />
         <div v-else data-test="stream-prelude-exclude" class="mt-4">
-          <div class="input-label flex items-center gap-1">{{ t('intentRouter.streamPrelude.exclude') }} <InfoTip :text="t('intentRouter.streamPrelude.excludeHint')" :label="t('intentRouter.streamPrelude.exclude')" /></div>
+          <div data-test="stream-prelude-exclude-title" class="input-label flex items-center gap-1">{{ t(`intentRouter.streamPrelude.${listUse}`) }} <InfoTip :text="t(`intentRouter.streamPrelude.${listUse}Hint`)" :label="t(`intentRouter.streamPrelude.${listUse}`)" /></div>
           <ScopePicker v-model:users="form.excludeUsers" v-model:keys="form.excludeKeys" test-prefix="stream-prelude-exclude" />
-          <p v-if="wholeExcluded" data-test="stream-prelude-exclude-whole" class="mt-2 break-words text-xs text-amber-700 dark:text-amber-300">{{ t('intentRouter.streamPrelude.excludeWhole', { users: wholeExcluded }) }}</p>
+          <p v-if="wholeExcluded" data-test="stream-prelude-exclude-whole" class="mt-2 break-words text-xs text-amber-700 dark:text-amber-300">{{ t(`intentRouter.streamPrelude.${listUse}Whole`, { users: wholeExcluded }) }}</p>
         </div>
       </div>
     </fieldset>
@@ -140,7 +146,10 @@ const appStore = useAppStore()
 
 const defaultSizeDelay = 2500
 const defaultEvent = 'response.heartbeat'
-const form = reactive<{ enabled: boolean; delayMin: number; delayMax: number; sizeDelay: number; event: string; scope: 'all' | 'listed'; users: ScopeUser[]; keys: ScopeKey[]; excludeUsers: ScopeUser[]; excludeKeys: ScopeKey[] }>({ enabled: false, delayMin: 800, delayMax: 1800, sizeDelay: defaultSizeDelay, event: defaultEvent, scope: 'all', users: [], keys: [], excludeUsers: [], excludeKeys: [] })
+const form = reactive<{ enabled: boolean; delayMin: number; delayMax: number; sizeDelay: number; event: string; scope: 'all' | 'listed'; users: ScopeUser[]; keys: ScopeKey[]; excludeUsers: ScopeUser[]; excludeKeys: ScopeKey[]; standard: '' | 'listed' | 'all' }>({ enabled: false, delayMin: 800, delayMax: 1800, sizeDelay: defaultSizeDelay, event: defaultEvent, scope: 'all', users: [], keys: [], excludeUsers: [], excludeKeys: [], standard: '' })
+const standardOptions = [{ value: '', label: 'standardOff' }, { value: 'listed', label: 'standardListed' }, { value: 'all', label: 'standardAll' }] as const
+// What the list shown with scope "all" is for.
+const listUse = computed(() => (form.standard === 'listed' ? 'standardUsers' : 'exclude'))
 const baseline = ref('')
 // Until the current group's setting has arrived, the form holds nothing
 // worth saving.
@@ -149,7 +158,7 @@ const saving = ref(false)
 const status = ref<OpenAIStreamPreludeStatus | null>(null)
 
 function toConfig(): OpenAIStreamPreludeConfig {
-  return { enabled: form.enabled, delay_min_ms: Number(form.delayMin) || 0, delay_max_ms: Number(form.delayMax) || 0, size_delay_max_ms: Number(form.sizeDelay) || 0, responses_event: form.event, scope: form.scope, user_ids: form.users.map((u) => u.id), api_keys: form.keys.map((k) => ({ id: k.id })), exclude_user_ids: form.excludeUsers.map((u) => u.id), exclude_api_keys: form.excludeKeys.map((k) => ({ id: k.id })) }
+  return { enabled: form.enabled, delay_min_ms: Number(form.delayMin) || 0, delay_max_ms: Number(form.delayMax) || 0, size_delay_max_ms: Number(form.sizeDelay) || 0, responses_event: form.event, scope: form.scope, user_ids: form.users.map((u) => u.id), api_keys: form.keys.map((k) => ({ id: k.id })), exclude_user_ids: form.excludeUsers.map((u) => u.id), exclude_api_keys: form.excludeKeys.map((k) => ({ id: k.id })), standard_opening: form.standard }
 }
 // An excluded user without a chosen key is excluded with every key, also after
 // the last chosen key was removed: say so.
@@ -182,6 +191,7 @@ function fill(view: OpenAIStreamPreludeView) {
   form.keys = namedKeys(view.config.api_keys, view.scope_labels.api_keys)
   form.excludeUsers = named(view.config.exclude_user_ids, view.exclude_labels?.users)
   form.excludeKeys = namedKeys(view.config.exclude_api_keys, view.exclude_labels?.api_keys)
+  form.standard = view.config.standard_opening ?? ''
   baseline.value = JSON.stringify(toConfig())
 }
 
@@ -196,6 +206,7 @@ function reset() {
   form.keys = []
   form.excludeUsers = []
   form.excludeKeys = []
+  form.standard = ''
   baseline.value = JSON.stringify(toConfig())
 }
 

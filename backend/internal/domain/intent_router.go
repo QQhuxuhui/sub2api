@@ -145,6 +145,12 @@ type MonitorProbeAnswerConfig struct {
 	APIKeys []IntentJevAPIKey `json:"api_keys"`
 }
 
+// Values of OpenAIStreamPreludeConfig.StandardOpening besides empty.
+const (
+	StreamPreludeStandardListed = "listed"
+	StreamPreludeStandardAll    = "all"
+)
+
 // OpenAIStreamPreludeConfig sends a protocol-neutral first event on OpenAI
 // streaming requests in scope as soon as the request is known to be servable,
 // so a downstream that times the first byte sees it at once. The real upstream
@@ -172,4 +178,11 @@ type OpenAIStreamPreludeConfig struct {
 	// kept, but not used, while Scope is "listed".
 	ExcludeUserIDs []int64           `json:"exclude_user_ids,omitempty"`
 	ExcludeAPIKeys []IntentJevAPIKey `json:"exclude_api_keys,omitempty"`
+	// StandardOpening opens a Responses stream with response.created and
+	// response.in_progress of our own before the early event, for requests
+	// whose response cannot be continued (store false): empty is off,
+	// StreamPreludeStandardListed uses it for the listed users (with scope
+	// "all" the exclusion list, which then no longer excludes them on
+	// Responses), StreamPreludeStandardAll for everyone who gets the event.
+	StandardOpening string `json:"standard_opening,omitempty"`
 }

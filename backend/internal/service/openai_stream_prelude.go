@@ -85,6 +85,9 @@ type OpenAIStreamPreludePlan struct {
 	// SizeDelay is added in full for a request of about 100k tokens.
 	MinDelay, MaxDelay, SizeDelay time.Duration
 	ResponsesEvent                string
+	// StandardOpening puts response.created and response.in_progress before
+	// the event (Responses only).
+	StandardOpening bool
 }
 
 // openAIStreamPreludeConfig is the hot-path copy of a group's setting.
@@ -93,7 +96,9 @@ type openAIStreamPreludeConfig struct {
 	// exclude lists who gets no early event although scope is everyone; nil
 	// excludes nobody.
 	exclude *intentJevConfig
-	plan    OpenAIStreamPreludePlan
+	// standard is domain.OpenAIStreamPreludeConfig.StandardOpening.
+	standard string
+	plan     OpenAIStreamPreludePlan
 }
 
 // OpenAIStreamPreludePlanFor reports whether the group sends an early first
@@ -107,6 +112,33 @@ func (s *IntentRouterService) OpenAIStreamPreludePlanFor(ctx context.Context, gr
 		return OpenAIStreamPreludePlan{}, false
 	}
 	return cfg.plan, true
+}
+
+// ResponsesStreamPreludePlanFor is OpenAIStreamPreludePlanFor for a Responses
+// request, which may get the standard opening instead. stateless reports
+// whether the response cannot be continued later; it is only asked when the
+// group uses the standard opening. A request that does not qualify is treated
+// as if the option were off.
+func (s *IntentRouterService) ResponsesStreamPreludePlanFor(ctx context.Context, groupID, userID, apiKeyID int64, stateless func() bool) (OpenAIStreamPreludePlan, bool) {
+	cfg := s.openAIStreamPreludeConfig(ctx, groupID)
+	if cfg == nil || !cfg.scope.covers(userID, apiKeyID) {
+		return OpenAIStreamPreludePlan{}, false
+	}
+	plan := cfg.plan
+	excluded := cfg.exclude != nil && cfg.exclude.covers(userID, apiKeyID)
+	switch cfg.standard {
+	case domain.StreamPreludeStandardListed:
+		if (excluded || !cfg.scope.AllUsers) && stateless() {
+			plan.StandardOpening = true
+			return plan, true
+		}
+	case domain.StreamPreludeStandardAll:
+		plan.StandardOpening = !excluded && stateless()
+	}
+	if excluded {
+		return OpenAIStreamPreludePlan{}, false
+	}
+	return plan, true
 }
 
 // openAIStreamPreludeAvailability is the part of the availability check the
@@ -171,8 +203,9 @@ func (s *IntentRouterService) reloadOpenAIStreamPreludeConfigs(ctx context.Conte
 			exclude = &listed
 		}
 		next[row.GroupID] = &openAIStreamPreludeConfig{
-			exclude: exclude,
-			scope:   newIntentJevConfig("", domain.IntentJevConfig{Scope: cfg.Scope, UserIDs: cfg.UserIDs, APIKeys: cfg.APIKeys}),
+			exclude:  exclude,
+			standard: cfg.StandardOpening,
+			scope:    newIntentJevConfig("", domain.IntentJevConfig{Scope: cfg.Scope, UserIDs: cfg.UserIDs, APIKeys: cfg.APIKeys}),
 			plan: OpenAIStreamPreludePlan{
 				MinDelay:       time.Duration(cfg.DelayMinMs) * time.Millisecond,
 				MaxDelay:       time.Duration(cfg.DelayMaxMs) * time.Millisecond,
@@ -367,6 +400,11 @@ func (s *IntentRouterService) SaveOpenAIStreamPrelude(ctx context.Context, group
 	}
 	if *in.SizeDelayMaxMs < 0 || *in.SizeDelayMaxMs > openAIStreamPreludeMaxDelayMs {
 		return nil, infraerrors.BadRequest("STREAM_PRELUDE_INVALID_SIZE_DELAY", fmt.Sprintf("size delay must be within 0..%d ms", openAIStreamPreludeMaxDelayMs))
+	}
+	switch in.StandardOpening {
+	case "", domain.StreamPreludeStandardListed, domain.StreamPreludeStandardAll:
+	default:
+		return nil, infraerrors.BadRequest("STREAM_PRELUDE_INVALID_STANDARD_OPENING", "standard opening must be empty, listed or all")
 	}
 	if !openAIStreamPreludeEventUsable(in.ResponsesEvent) {
 		return nil, infraerrors.BadRequest("STREAM_PRELUDE_INVALID_EVENT", "responses event must be a lower-case dotted name that clients ignore and that is not a lifecycle or output event")

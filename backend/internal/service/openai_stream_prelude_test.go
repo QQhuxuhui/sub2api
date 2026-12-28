@@ -195,3 +195,70 @@ func TestOpenAIStreamPrelude_Exclude(t *testing.T) {
 	require.NotNil(t, got.Config.ExcludeUserIDs)
 	require.NotNil(t, got.Config.ExcludeAPIKeys)
 }
+
+func TestResponsesStreamPreludePlanFor_StandardOpening(t *testing.T) {
+	ctx := context.Background()
+	f := newIntentRouteFixture(t)
+	alice, aliceKeys := jevUserWithKeys(t, f, "alice@example.com", 2)
+	bob, bobKeys := jevUserWithKeys(t, f, "bob@example.com", 1)
+	const none, plain, standard = "none", "plain", "standard"
+	plan := func(user, key int64, stateless bool) string {
+		p, ok := f.svc.ResponsesStreamPreludePlanFor(ctx, f.groupID, user, key, func() bool { return stateless })
+		switch {
+		case !ok:
+			return none
+		case p.StandardOpening:
+			require.Equal(t, "response.heartbeat", p.ResponsesEvent)
+			return standard
+		}
+		return plain
+	}
+	// Alice is listed with her first key only.
+	list := func(scope, option string) domain.OpenAIStreamPreludeConfig {
+		cfg := domain.OpenAIStreamPreludeConfig{Enabled: true, Scope: scope, StandardOpening: option}
+		keys := []domain.IntentJevAPIKey{{ID: aliceKeys[0]}}
+		cfg.ExcludeUserIDs, cfg.ExcludeAPIKeys = []int64{alice}, keys
+		if scope == domain.IntentJevScopeListed {
+			cfg.UserIDs, cfg.APIKeys = []int64{alice}, keys
+		}
+		return cfg
+	}
+	for _, tc := range []struct {
+		scope, option                 string
+		listed, listedStateful        string
+		other, otherStateful, chatSee string // chatSee: the listed key on Chat and Gemini
+	}{
+		{"all", "", none, none, plain, plain, none},
+		{"all", "listed", standard, none, plain, plain, none},
+		{"all", "all", none, none, standard, plain, none},
+		{"listed", "", plain, plain, none, none, plain},
+		{"listed", "listed", standard, plain, none, none, plain},
+		{"listed", "all", standard, plain, none, none, plain},
+	} {
+		name := tc.scope + "/" + tc.option
+		view, err := f.svc.SaveOpenAIStreamPrelude(ctx, f.groupID, list(tc.scope, tc.option))
+		require.NoError(t, err, name)
+		require.Equal(t, tc.option, view.Config.StandardOpening, name)
+		require.Equal(t, []int64{alice}, view.Config.ExcludeUserIDs, name)
+		require.Equal(t, tc.listed, plan(alice, aliceKeys[0], true), name)
+		require.Equal(t, tc.listedStateful, plan(alice, aliceKeys[0], false), name)
+		for _, other := range [][2]int64{{alice, aliceKeys[1]}, {bob, bobKeys[0]}} {
+			require.Equal(t, tc.other, plan(other[0], other[1], true), name)
+			require.Equal(t, tc.otherStateful, plan(other[0], other[1], false), name)
+		}
+		p, ok := f.svc.OpenAIStreamPreludePlanFor(ctx, f.groupID, alice, aliceKeys[0])
+		require.Equal(t, tc.chatSee == plain, ok, name)
+		require.False(t, p.StandardOpening, name)
+	}
+
+	_, err := f.svc.SaveOpenAIStreamPrelude(ctx, f.groupID, list("all", "some"))
+	require.Equal(t, "STREAM_PRELUDE_INVALID_STANDARD_OPENING", infraerrors.Reason(err))
+
+	// A value edited in by hand counts as off, and off never asks about the request.
+	cfg := list("all", "some")
+	_, err = f.client.OpenAIStreamPrelude.Update().SetConfig(cfg).Save(ctx)
+	require.NoError(t, err)
+	f.svc.InvalidateConfig(ctx)
+	_, ok := f.svc.ResponsesStreamPreludePlanFor(ctx, f.groupID, bob, bobKeys[0], func() bool { t.Fatal("asked"); return true })
+	require.True(t, ok)
+}

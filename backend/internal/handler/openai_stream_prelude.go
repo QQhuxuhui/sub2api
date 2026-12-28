@@ -102,6 +102,12 @@ type openAIStreamPreludeRequest struct {
 	chat       bool // Chat Completions; otherwise Responses
 	// bodyBytes is the request body's size, which pushes the moment back.
 	bodyBytes int
+	// stateless reports whether the response cannot be continued by its id
+	// (Responses only; nil means it can). Asked at most once, before arming.
+	stateless func() bool
+	// standard is set when the early event follows our own response.created
+	// (openai_stream_prelude_standard.go).
+	standard bool
 }
 
 // startOpenAIStreamPrelude arms the early event when the request is in the
@@ -119,7 +125,14 @@ func startOpenAIStreamPrelude(c *gin.Context, req openAIStreamPreludeRequest) {
 	}
 	ctx := c.Request.Context()
 	groupID := *req.apiKey.GroupID
-	plan, ok := w.router.OpenAIStreamPreludePlanFor(ctx, groupID, req.userID, req.apiKey.ID)
+	var plan service.OpenAIStreamPreludePlan
+	if req.chat || req.stateless == nil {
+		plan, ok = w.router.OpenAIStreamPreludePlanFor(ctx, groupID, req.userID, req.apiKey.ID)
+	} else {
+		plan, ok = w.router.ResponsesStreamPreludePlanFor(ctx, groupID, req.userID, req.apiKey.ID, req.stateless)
+	}
+	req.standard = plan.StandardOpening && !req.chat
+	req.stateless = nil // holds the request body
 	if !ok {
 		return
 	}
@@ -211,6 +224,8 @@ type openAIStreamPreludeWriter struct {
 	lineBuf []byte // Chat: an incomplete line waiting for its end
 	scanBuf []byte // Responses: an incomplete line, for failure detection
 	errBuf  []byte
+	// std rewrites a Responses stream with the standard opening; nil without.
+	std *openAIStreamPreludeStandard
 
 	preludeAt  time.Time
 	outputAt   time.Time
@@ -240,6 +255,9 @@ func (w *openAIStreamPreludeWriter) arm(req openAIStreamPreludeRequest, event st
 	w.reqDone = w.c.Request.Context().Done()
 	if req.chat {
 		w.chatID = "chatcmpl-" + openAIStreamPreludeRandomHex(12)
+	}
+	if req.standard {
+		w.std = &openAIStreamPreludeStandard{}
 	}
 	wait := time.Until(at)
 	if wait <= 0 {
@@ -367,6 +385,12 @@ func (w *openAIStreamPreludeWriter) heartbeat(interval time.Duration) {
 // need to keep the connection busy.
 func (w *openAIStreamPreludeWriter) neutralEvent(first bool) []byte {
 	if !w.req.chat {
+		if w.std != nil {
+			if first {
+				return w.std.opening(w.req.model, w.event)
+			}
+			return w.std.event("keepalive")
+		}
 		if !first {
 			return []byte("event: keepalive\ndata: {\"type\":\"keepalive\"}\n\n")
 		}
@@ -474,11 +498,20 @@ func (w *openAIStreamPreludeWriter) Write(p []byte) (int, error) {
 		return w.ResponseWriter.Write(p)
 	case preludeArmed:
 		w.syncHeaderLocked()
+		n := len(p)
+		if w.std != nil && w.ResponseWriter.Status() < http.StatusBadRequest {
+			if p = w.std.dropKeepalives(p); len(p) == 0 {
+				return n, nil
+			}
+		}
 		// Real output or an error body first: no early event for this request.
 		if len(p) > 0 && (w.ResponseWriter.Status() >= http.StatusBadRequest || !firstbyte.IsSSEHeartbeatOnly(p)) {
 			w.disarmLocked()
 		}
-		return w.ResponseWriter.Write(p)
+		if _, err := w.ResponseWriter.Write(p); err != nil {
+			return 0, err
+		}
+		return n, nil
 	}
 	if w.done {
 		return 0, http.ErrHandlerTimeout
@@ -501,6 +534,15 @@ func (w *openAIStreamPreludeWriter) Write(p []byte) (int, error) {
 	if w.mode == preludeModeError {
 		if room := openAIStreamPreludeErrorBodyMax - len(w.errBuf); room > 0 {
 			w.errBuf = append(w.errBuf, p[:min(room, len(p))]...)
+		}
+		return len(p), nil
+	}
+	if w.std != nil {
+		w.scanResponsesLines(p)
+		out, real := w.std.feed(p)
+		w.passStandard(out, real)
+		if w.writeErr != nil {
+			return 0, w.writeErr
 		}
 		return len(p), nil
 	}
@@ -669,6 +711,9 @@ func (w *openAIStreamPreludeWriter) finish() {
 		if !w.req.chat && len(w.scanBuf) > 0 {
 			w.observeLine(w.scanBuf)
 		}
+		if w.std != nil {
+			w.passStandard(w.std.flush())
+		}
 		if w.writeErr == nil {
 			w.ResponseWriter.Flush()
 		}
@@ -730,12 +775,17 @@ func (w *openAIStreamPreludeWriter) errorEvent() []byte {
 	}
 
 	if !w.req.chat {
+		id, createdAt, sequence := synthesizeResponseID(w.c), time.Now().Unix(), 0
+		if w.std != nil {
+			id, createdAt, sequence = w.std.id, w.std.createdAt, w.std.take()
+		}
 		payload, _ := json.Marshal(responsesFailedEvent{
-			Type: "response.failed",
+			Type:           "response.failed",
+			SequenceNumber: sequence,
 			Response: responsesFailedBody{
-				ID:        synthesizeResponseID(w.c),
+				ID:        id,
 				Object:    "response",
-				CreatedAt: time.Now().Unix(),
+				CreatedAt: createdAt,
 				Model:     w.req.model,
 				Status:    "failed",
 				Output:    []any{},

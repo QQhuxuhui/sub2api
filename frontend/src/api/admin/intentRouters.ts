@@ -366,6 +366,8 @@ export interface OpenAIStreamPreludeConfig {
   /** With scope all: these users get no early event (narrowed to exclude_api_keys when any of theirs are listed). Kept but unused with scope listed. */
   exclude_user_ids?: number[]
   exclude_api_keys?: { id: number; user_id?: number }[]
+  /** Opens a Responses stream with the standard events before the early one: '' off; listed: only the listed users (with scope all, the exclusion list); all: everyone who gets the early event. */
+  standard_opening?: '' | 'listed' | 'all'
 }
 
 export interface OpenAIStreamPreludeView {
