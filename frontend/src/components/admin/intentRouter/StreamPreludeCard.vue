@@ -2,7 +2,7 @@
   <div class="card space-y-4 p-5" data-test="stream-prelude">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <label class="flex min-w-0 items-center gap-2.5">
-        <input v-model="form.enabled" data-test="stream-prelude-enabled" type="checkbox" class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500" />
+        <input v-model="form.enabled" data-test="stream-prelude-enabled" type="checkbox" :disabled="saving" class="h-4 w-4 rounded border-gray-300 text-primary-600 focus:ring-primary-500" />
         <span class="text-sm font-semibold text-gray-900 dark:text-white">{{ t('intentRouter.streamPrelude.title') }}</span>
         <InfoTip :text="t('intentRouter.streamPrelude.intro')" :label="t('intentRouter.streamPrelude.title')" />
         <span v-if="status" data-test="stream-prelude-badge" class="rounded-full bg-primary-50 px-2 py-0.5 text-xs tabular-nums text-primary-700 dark:bg-primary-900/30 dark:text-primary-300" :title="t('intentRouter.streamPrelude.today', { n: status.days[0]?.sent ?? 0, failed: status.days[0]?.failed ?? 0 })">{{ status.days[0]?.sent ?? 0 }}</span>
@@ -17,43 +17,46 @@
       </div>
     </div>
 
-    <div>
-      <label class="input-label flex items-center gap-1">{{ t('intentRouter.streamPrelude.delay') }} <InfoTip :text="t('intentRouter.streamPrelude.delayHint')" :label="t('intentRouter.streamPrelude.delay')" /></label>
-      <div class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
-        <input v-model.number="form.delayMin" data-test="stream-prelude-delay-min" type="number" min="0" max="10000" step="100" class="input w-28" />
-        <span>~</span>
-        <input v-model.number="form.delayMax" data-test="stream-prelude-delay-max" type="number" min="0" max="10000" step="100" class="input w-28" />
-        <span>ms</span>
-      </div>
-    </div>
-
-    <div class="flex flex-wrap gap-6">
+    <!-- Locked while saving: the response refills the form and would drop later edits. -->
+    <fieldset :disabled="saving" data-test="stream-prelude-fields" class="min-w-0 space-y-4">
       <div>
-        <label class="input-label flex items-center gap-1">{{ t('intentRouter.streamPrelude.sizeDelay') }} <InfoTip :text="t('intentRouter.streamPrelude.sizeDelayHint')" :label="t('intentRouter.streamPrelude.sizeDelay')" /></label>
+        <label class="input-label flex items-center gap-1">{{ t('intentRouter.streamPrelude.delay') }} <InfoTip :text="t('intentRouter.streamPrelude.delayHint')" :label="t('intentRouter.streamPrelude.delay')" /></label>
         <div class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
-          <input v-model.number="form.sizeDelay" data-test="stream-prelude-size-delay" type="number" min="0" max="10000" step="100" class="input w-28" />
+          <input v-model.number="form.delayMin" data-test="stream-prelude-delay-min" type="number" min="0" max="10000" step="100" class="input w-28" />
+          <span>~</span>
+          <input v-model.number="form.delayMax" data-test="stream-prelude-delay-max" type="number" min="0" max="10000" step="100" class="input w-28" />
           <span>ms</span>
         </div>
       </div>
-      <div>
-        <label class="input-label flex items-center gap-1">{{ t('intentRouter.streamPrelude.event') }} <InfoTip :text="t('intentRouter.streamPrelude.eventHint')" :label="t('intentRouter.streamPrelude.event')" /></label>
-        <input v-model.trim="form.event" data-test="stream-prelude-event" type="text" maxlength="64" class="input w-56 font-mono text-sm" />
-      </div>
-    </div>
 
-    <div>
-      <label class="input-label">{{ t('intentRouter.jev.scope') }}</label>
-      <div class="flex flex-wrap gap-4 text-sm text-gray-700 dark:text-gray-300">
-        <label class="flex items-center gap-2"><input v-model="form.scope" data-test="stream-prelude-scope-all" type="radio" value="all" />{{ t('intentRouter.jev.scopeAll') }}</label>
-        <label class="flex items-center gap-2"><input v-model="form.scope" data-test="stream-prelude-scope-listed" type="radio" value="listed" />{{ t('intentRouter.jev.scopeListed') }}</label>
+      <div class="flex flex-wrap gap-6">
+        <div>
+          <label class="input-label flex items-center gap-1">{{ t('intentRouter.streamPrelude.sizeDelay') }} <InfoTip :text="t('intentRouter.streamPrelude.sizeDelayHint')" :label="t('intentRouter.streamPrelude.sizeDelay')" /></label>
+          <div class="flex items-center gap-2 text-sm text-gray-700 dark:text-gray-300">
+            <input v-model.number="form.sizeDelay" data-test="stream-prelude-size-delay" type="number" min="0" max="10000" step="100" class="input w-28" />
+            <span>ms</span>
+          </div>
+        </div>
+        <div>
+          <label class="input-label flex items-center gap-1">{{ t('intentRouter.streamPrelude.event') }} <InfoTip :text="t('intentRouter.streamPrelude.eventHint')" :label="t('intentRouter.streamPrelude.event')" /></label>
+          <input v-model.trim="form.event" data-test="stream-prelude-event" type="text" maxlength="64" class="input w-56 font-mono text-sm" />
+        </div>
       </div>
-      <ScopePicker v-if="form.scope === 'listed'" v-model:users="form.users" v-model:keys="form.keys" test-prefix="stream-prelude" class="mt-3" />
-      <div v-else data-test="stream-prelude-exclude" class="mt-4">
-        <div class="input-label flex items-center gap-1">{{ t('intentRouter.streamPrelude.exclude') }} <InfoTip :text="t('intentRouter.streamPrelude.excludeHint')" :label="t('intentRouter.streamPrelude.exclude')" /></div>
-        <ScopePicker v-model:users="form.excludeUsers" v-model:keys="form.excludeKeys" test-prefix="stream-prelude-exclude" />
-        <p v-if="wholeExcluded" data-test="stream-prelude-exclude-whole" class="mt-2 break-words text-xs text-amber-700 dark:text-amber-300">{{ t('intentRouter.streamPrelude.excludeWhole', { users: wholeExcluded }) }}</p>
+
+      <div>
+        <label class="input-label">{{ t('intentRouter.jev.scope') }}</label>
+        <div class="flex flex-wrap gap-4 text-sm text-gray-700 dark:text-gray-300">
+          <label class="flex items-center gap-2"><input v-model="form.scope" data-test="stream-prelude-scope-all" type="radio" value="all" />{{ t('intentRouter.jev.scopeAll') }}</label>
+          <label class="flex items-center gap-2"><input v-model="form.scope" data-test="stream-prelude-scope-listed" type="radio" value="listed" />{{ t('intentRouter.jev.scopeListed') }}</label>
+        </div>
+        <ScopePicker v-if="form.scope === 'listed'" v-model:users="form.users" v-model:keys="form.keys" test-prefix="stream-prelude" class="mt-3" />
+        <div v-else data-test="stream-prelude-exclude" class="mt-4">
+          <div class="input-label flex items-center gap-1">{{ t('intentRouter.streamPrelude.exclude') }} <InfoTip :text="t('intentRouter.streamPrelude.excludeHint')" :label="t('intentRouter.streamPrelude.exclude')" /></div>
+          <ScopePicker v-model:users="form.excludeUsers" v-model:keys="form.excludeKeys" test-prefix="stream-prelude-exclude" />
+          <p v-if="wholeExcluded" data-test="stream-prelude-exclude-whole" class="mt-2 break-words text-xs text-amber-700 dark:text-amber-300">{{ t('intentRouter.streamPrelude.excludeWhole', { users: wholeExcluded }) }}</p>
+        </div>
       </div>
-    </div>
+    </fieldset>
 
     <details v-if="status" data-test="stream-prelude-status" class="text-sm">
       <summary class="flex cursor-pointer select-none items-center justify-between gap-3 text-xs text-gray-500 dark:text-gray-400">

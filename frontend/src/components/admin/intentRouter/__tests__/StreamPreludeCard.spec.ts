@@ -122,4 +122,28 @@ describe('StreamPreludeCard', () => {
     await flushPromises()
     expect(api.saveStreamPrelude).toHaveBeenLastCalledWith(4, expect.objectContaining({ scope: 'all', exclude_user_ids: [1], exclude_api_keys: [] }))
   })
+
+  it('locks the form while saving, so the response cannot drop a later edit', async () => {
+    let finish: (value: unknown) => void = () => {}
+    api.saveStreamPrelude.mockImplementation(() => new Promise((resolve) => { finish = resolve }))
+    const wrapper = mount(StreamPreludeCard, { props: { groupId: 4 } })
+    await flushPromises()
+    const locked = () => ['enabled', 'fields'].map((name) => (wrapper.get(`[data-test="stream-prelude-${name}"]`).element as HTMLInputElement).disabled)
+    expect(locked()).toEqual([false, false])
+    await wrapper.get('[data-test="stream-prelude-delay-max"]').setValue('1500')
+    await wrapper.get('[data-test="stream-prelude-save"]').trigger('click')
+    expect(locked()).toEqual([true, true])
+    expect(wrapper.get('[data-test="stream-prelude-fields"]').element.contains(wrapper.get('[data-test="stream-prelude-user-search"]').element)).toBe(true)
+    finish({ data: { ...listedView, config: { ...listedView.config, delay_max_ms: 1500 } } })
+    await flushPromises()
+    expect(locked()).toEqual([false, false])
+
+    // A failed save unlocks too, keeping what was typed.
+    api.saveStreamPrelude.mockRejectedValueOnce(new Error('x'))
+    await wrapper.get('[data-test="stream-prelude-delay-max"]').setValue('1700')
+    await wrapper.get('[data-test="stream-prelude-save"]').trigger('click')
+    await flushPromises()
+    expect(locked()).toEqual([false, false])
+    expect((wrapper.get('[data-test="stream-prelude-delay-max"]').element as HTMLInputElement).value).toBe('1700')
+  })
 })
