@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -330,8 +331,11 @@ func TestStandardOpening_FailoverThroughTheHandler(t *testing.T) {
 
 func TestOpenAIResponsesStateless(t *testing.T) {
 	require.True(t, openAIResponsesStateless([]byte(`{"input":"x","store":false}`), ""))
+	require.True(t, openAIResponsesStateless([]byte(`{"previous_response_id":null,"store":false,"input":[]}`), ""))
 	require.False(t, openAIResponsesStateless([]byte(`{"store":false}`), "resp_1"))
-	for _, body := range []string{`{}`, `{"store":true}`, `{"store":null}`, `{"store":"false"}`, `{"store":0}`, `{"metadata":{"store":false}}`} {
+	for _, body := range []string{`{}`, `{"store":true}`, `{"store":null}`, `{"store":"false"}`, `{"store":0}`, `{"metadata":{"store":false}}`,
+		`{"store":false,"store":true}`, `{"store":true,"store":false}`, `{"store":false,"store":false}`,
+		`{"store":false,"previous_response_id":null,"previous_response_id":"resp_1"}`, `[]`, ``} {
 		require.False(t, openAIResponsesStateless([]byte(body), ""), body)
 	}
 }
@@ -398,7 +402,7 @@ func TestStandardOpening_ManyDataLinesStayLinear(t *testing.T) {
 	result := testing.Benchmark(func(b *testing.B) {
 		for i := 0; i < b.N; i++ {
 			s := &openAIStreamPreludeStandard{}
-			out, _ := s.feed(raw)
+			out, _ := feedStandard(s, raw)
 			require.Greater(b, len(out), 4_000_000)
 		}
 	})
@@ -408,7 +412,7 @@ func TestStandardOpening_ManyDataLinesStayLinear(t *testing.T) {
 func TestStandardOpening_LongFirstLineIsJudgedOnce(t *testing.T) {
 	raw := []byte("data: {\"type\":\"x\",\"b\":\"" + strings.Repeat("y", 1<<20) + "\",\"a\":[\n" + strings.Repeat("data: 1,\n", 4000) + "data: 1]}\n\n")
 	start := time.Now()
-	out, real := (&openAIStreamPreludeStandard{}).feed(raw)
+	out, real := feedStandard(&openAIStreamPreludeStandard{}, raw)
 	require.True(t, real)
 	require.Greater(t, len(out), 1<<20)
 	require.Less(t, time.Since(start), 2*time.Second)
@@ -495,7 +499,7 @@ func TestStandardOpening_BrokenKeepalivesInEveryOrder(t *testing.T) {
 								out = append(out, s.dropKeepalives([]byte(line))...)
 								continue
 							}
-							got, real := s.feed([]byte(line))
+							got, real := feedStandard(s, []byte(line))
 							require.Equal(t, piece == delta && len(got) > 0, real, "%q fired after %d", pieces, fireAfter)
 							out = append(out, got...)
 						}
@@ -514,5 +518,37 @@ func TestStandardOpening_BrokenKeepalivesInEveryOrder(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+func feedStandard(s *openAIStreamPreludeStandard, p []byte) (out []byte, real bool) {
+	real = s.feed(p, func(b []byte) { out = append(out, b...) })
+	return out, real
+}
+
+// An event over the limit costs no more memory than the limit, however it is
+// written, and the next event is numbered again.
+func TestStandardOpening_HugeEventIsNotGathered(t *testing.T) {
+	old := openAIStreamPreludeFrameMax
+	openAIStreamPreludeFrameMax = 1 << 20
+	t.Cleanup(func() { openAIStreamPreludeFrameMax = old })
+	huge := []byte("event: x\ndata: {\"type\":\"x\",\"b\":\"" + strings.Repeat("y", 64<<20) + "\"}\n\n")
+	for _, size := range []int{len(huge), 100_000} {
+		s := &openAIStreamPreludeStandard{next: 3}
+		sent := 0
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for i := 0; i < 3; i++ {
+			for rest := huge; len(rest) > 0; {
+				n := min(size, len(rest))
+				s.feed(rest[:n], func(b []byte) { sent += len(b) })
+				rest = rest[n:]
+			}
+		}
+		runtime.ReadMemStats(&after)
+		require.Equal(t, 3*len(huge), sent)
+		require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(24<<20), size)
+		out, _ := feedStandard(s, []byte("data: {\"type\":\"y\"}\n\n"))
+		require.Equal(t, "data: {\"type\":\"y\",\"sequence_number\":3}\n\n", string(out))
 	}
 }

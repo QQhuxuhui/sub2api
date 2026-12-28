@@ -549,8 +549,7 @@ func (w *openAIStreamPreludeWriter) Write(p []byte) (int, error) {
 	}
 	if w.std != nil {
 		w.scanResponsesLines(p)
-		out, real := w.std.feed(p)
-		w.passStandard(out, real)
+		w.writeStandard(p)
 		if w.writeErr != nil {
 			return 0, w.writeErr
 		}
@@ -722,7 +721,7 @@ func (w *openAIStreamPreludeWriter) finish() {
 			w.observeLine(w.scanBuf)
 		}
 		if w.std != nil {
-			w.passStandard(w.std.flush())
+			w.finishStandard()
 		}
 		if w.writeErr == nil {
 			w.ResponseWriter.Flush()

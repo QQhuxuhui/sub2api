@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -32,9 +33,25 @@ import (
 var openAIStreamPreludeFrameMax = 32 << 20
 
 // openAIResponsesStateless reports whether the client said it will not continue
-// the response by its id.
+// the response by its id. The upstream may read a repeated field differently, so
+// such a request does not qualify.
 func openAIResponsesStateless(body []byte, previousResponseID string) bool {
-	return previousResponseID == "" && gjson.GetBytes(body, "store").Type == gjson.False
+	if previousResponseID != "" || len(body) == 0 {
+		return false
+	}
+	stores, stateless := 0, true
+	// Read-only view of the body: parsing does not keep it.
+	gjson.Parse(unsafe.String(unsafe.SliceData(body), len(body))).ForEach(func(key, value gjson.Result) bool {
+		switch key.String() {
+		case "store":
+			stores++
+			stateless = stateless && value.Type == gjson.False
+		case "previous_response_id":
+			stateless = stateless && value.String() == ""
+		}
+		return stateless
+	})
+	return stateless && stores == 1
 }
 
 // openAIStreamPreludeStandard is the state of one client stream. The writer's
@@ -165,10 +182,12 @@ func (s *openAIStreamPreludeStandard) dropBrokenKeepalive() {
 	}
 }
 
-// feed takes what the handler wrote and returns what the client gets for it:
+// feed takes what the handler wrote and emits what the client gets for it:
 // whole events only, so a repeated keepalive never lands inside one. real
-// reports whether that includes anything but keepalives.
-func (s *openAIStreamPreludeStandard) feed(p []byte) (out []byte, real bool) {
+// reports whether that includes anything but keepalives. What is emitted is only
+// valid during the call. An event over the limit is emitted piece by piece
+// without being gathered first.
+func (s *openAIStreamPreludeStandard) feed(p []byte, emit func([]byte)) (real bool) {
 	for len(p) > 0 {
 		part, ended := p, false
 		if i := bytes.IndexByte(p, '\n'); i >= 0 {
@@ -184,36 +203,47 @@ func (s *openAIStreamPreludeStandard) feed(p []byte) (out []byte, real bool) {
 		}
 		switch {
 		case s.passing:
-			out = append(out, part...)
+			emit(part)
 			s.passing = !frameEnd
 		case ended && len(s.frame) == 0 && part[0] == ':':
-			out = append(out, part...) // a comment between events goes out at once
+			emit(part) // a comment between events goes out at once
+		case len(s.frame)+len(part) > openAIStreamPreludeFrameMax:
+			slog.Warn("openai_stream_prelude.frame_too_large", "buffered", len(s.frame), "bytes", len(part))
+			if len(s.frame) > 0 && !s.skipping {
+				emit(s.frame)
+			}
+			emit(part)
+			real = true
+			s.resetFrame()
+			s.frame, s.passing = nil, !frameEnd
 		default:
 			s.frame = append(s.frame, part...)
 			if ended && !frameEnd {
 				s.dropBrokenKeepalive()
 				s.lineStart = len(s.frame)
 			}
-			if frameEnd {
-				if s.skipping {
-					s.skipping = false
-				} else {
-					rewritten, isReal := s.rewrite(s.frame)
-					out = append(out, rewritten...)
-					real = real || isReal
-				}
-				s.frame, s.lineStart, s.keepalive, s.complete = s.frame[:0], 0, false, false
-				if cap(s.frame) > openAIStreamPreludeLineBufferMax {
-					s.frame = nil
-				}
-			} else if len(s.frame) > openAIStreamPreludeFrameMax {
-				slog.Warn("openai_stream_prelude.frame_too_large", "bytes", len(s.frame))
-				out, real = append(out, s.frame...), true
-				s.frame, s.lineStart, s.passing = nil, 0, true
+			if !frameEnd {
+				continue
 			}
+			if !s.skipping {
+				rewritten, isReal := s.rewrite(s.frame)
+				if len(rewritten) > 0 {
+					emit(rewritten)
+				}
+				real = real || isReal
+			}
+			s.resetFrame()
 		}
 	}
-	return out, real
+	return real
+}
+
+func (s *openAIStreamPreludeStandard) resetFrame() {
+	s.frame = s.frame[:0]
+	if cap(s.frame) > openAIStreamPreludeLineBufferMax {
+		s.frame = nil
+	}
+	s.lineStart, s.skipping, s.keepalive, s.complete = 0, false, false, false
 }
 
 // flush returns what is left of an event the stream ended in.
@@ -311,12 +341,26 @@ func (s *openAIStreamPreludeStandard) rewrite(frame []byte) (out []byte, real bo
 	return out, eventType != "keepalive"
 }
 
-// passStandard writes what the rewriter returned.
-func (w *openAIStreamPreludeWriter) passStandard(out []byte, real bool) {
+// writeStandard passes the handler's output on through the rewriter.
+func (w *openAIStreamPreludeWriter) writeStandard(p []byte) {
+	w.standardOutput(w.std.feed(p, w.emitStandard))
+}
+
+// finishStandard passes on what is left of an event the stream ended in.
+func (w *openAIStreamPreludeWriter) finishStandard() {
+	out, real := w.std.flush()
+	w.standardOutput(real)
+	w.emitStandard(out)
+}
+
+func (w *openAIStreamPreludeWriter) standardOutput(real bool) {
 	if real && !w.output {
 		w.output = true
 		w.outputAt = time.Now()
 	}
+}
+
+func (w *openAIStreamPreludeWriter) emitStandard(out []byte) {
 	if len(out) > 0 && w.writeErr == nil {
 		_, w.writeErr = w.ResponseWriter.Write(out)
 	}
