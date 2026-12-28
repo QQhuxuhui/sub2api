@@ -701,6 +701,8 @@ type ClaudeUsage struct {
 	cacheCreationInputTokensFromDetails bool
 	promptTotalTokens                   int
 	promptTotalPresent                  bool
+
+	refusal anthropicRefusalObservation
 }
 
 // ForwardResult 转发结果

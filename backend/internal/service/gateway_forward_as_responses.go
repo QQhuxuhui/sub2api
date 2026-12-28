@@ -529,6 +529,7 @@ func (s *GatewayService) handleResponsesBufferedStreamingResponse(
 		}
 
 		observer.ObserveAnthropic([]byte(payload))
+		observeAnthropicRefusalEvent(payload, &usage)
 		streamStatus.observe(&event, payload)
 		if streamStatus.upstreamErrType != "" {
 			break
@@ -820,6 +821,7 @@ func (s *GatewayService) handleResponsesStreamingResponse(
 			}
 
 			observer.ObserveAnthropic(payload)
+			observeAnthropicRefusalEvent(string(payload), &usage)
 			stream.observe(&event, string(payload))
 			if stream.upstreamErrType != "" {
 				break

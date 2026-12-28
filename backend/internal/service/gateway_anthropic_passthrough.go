@@ -651,6 +651,7 @@ func parseSSEUsagePassthrough(data string, usage *ClaudeUsage) {
 	if usage == nil || data == "" || data == "[DONE]" {
 		return
 	}
+	observeAnthropicRefusalEvent(data, usage)
 
 	parsed := gjson.Parse(data)
 	switch parsed.Get("type").String() {
@@ -750,6 +751,8 @@ func parseClaudeUsageFromResponseBody(body []byte) *ClaudeUsage {
 	if len(body) == 0 {
 		return usage
 	}
+
+	observeAnthropicRefusalBody(body, usage)
 
 	parsed := gjson.ParseBytes(body)
 	usageNode := parsed.Get("usage")
