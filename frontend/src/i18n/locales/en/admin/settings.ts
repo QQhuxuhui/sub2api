@@ -794,6 +794,11 @@ export default {
         subscriptionUsdToCnyRateDisabled: 'Disabled (price charged as-is)',
         rechargeFeeRate: 'Recharge Fee Rate',
         rechargeFeeRateHint: 'Percentage of service fee charged on top of recharge amount, 0 means no fee',
+        alipayWxpayFeeRate: 'Alipay/WeChat Fee Rate',
+        alipayWxpayFeeRateHint: 'Overrides the site-wide fee rate when above 0; 0 uses the site-wide rate',
+        usdtDiscountRate: 'USDT Discount',
+        usdtDiscountRateHint: '2 means pay 98%, up to 20. Discounted USDT pays no fee; 0 turns it off',
+        usdtDiscountPreview: 'Preview: enter 100 USDT, pay {pay} USDT',
         rechargeFeePreview: 'Preview: Recharge 100, fee {fee}',
         rechargeBonus: {
           label: 'Recharge Promotion Tiers',

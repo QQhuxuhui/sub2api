@@ -34,6 +34,13 @@ var usdtCNYRate = payment.USDTCNYRate
 type usdtQuote struct {
 	rate       decimal.Decimal
 	multiplier float64
+	// 仅折扣订单写入快照，供审计。
+	faceAmount   float64
+	discountRate float64
+}
+
+func errUSDTBalanceOnly() error {
+	return infraerrors.BadRequest("USDT_QUOTE_BALANCE_ONLY", "USDT payments can only be used for balance recharge")
 }
 
 func isUSDTQuotedSelection(sel *payment.InstanceSelection) bool {
@@ -47,7 +54,7 @@ func isUSDTQuotedConfig(providerKey string, cfg map[string]string) bool {
 // prepareUSDTQuote validates a USDT-quoted balance order and locks the rate.
 func prepareUSDTQuote(ctx context.Context, req CreateOrderRequest, cfg *PaymentConfig) (*usdtQuote, error) {
 	if req.OrderType != payment.OrderTypeBalance {
-		return nil, infraerrors.BadRequest("USDT_QUOTE_BALANCE_ONLY", "USDT payments can only be used for balance recharge")
+		return nil, errUSDTBalanceOnly()
 	}
 	if req.Amount != math.Trunc(req.Amount) {
 		return nil, infraerrors.BadRequest("INVALID_AMOUNT", "USDT amount must be a whole number").
@@ -134,6 +141,10 @@ func (q *usdtQuote) applyToSnapshot(snapshot map[string]any) map[string]any {
 	snapshot[snapshotKeyQuoteUnit] = usdtQuoteUnit
 	snapshot[snapshotKeyUSDTCNYRate] = q.rate.String()
 	snapshot[snapshotKeyMultiplier] = decimal.NewFromFloat(q.multiplier).String()
+	if q.discountRate > 0 {
+		snapshot[snapshotKeyUSDTFaceAmount] = decimal.NewFromFloat(q.faceAmount).String()
+		snapshot[snapshotKeyUSDTDiscountRate] = decimal.NewFromFloat(q.discountRate).String()
+	}
 	return snapshot
 }
 

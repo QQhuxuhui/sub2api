@@ -39,6 +39,9 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 	if normalized := NormalizeVisibleMethod(req.PaymentType); normalized != "" {
 		req.PaymentType = normalized
 	}
+	if req.OrderType == payment.OrderTypeSubscription && req.PaymentType == payment.TypeUSDT {
+		return nil, errUSDTBalanceOnly()
+	}
 	cfg, err := s.configService.GetPaymentConfig(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("get payment config: %w", err)
@@ -63,7 +66,6 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 	if s.notificationEmailService != nil {
 		s.notificationEmailService.RememberRecipientLocale(ctx, req.UserID, user.Email, req.Locale)
 	}
-	feeRate := cfg.RechargeFeeRate
 	methodCurrency := payment.DefaultPaymentCurrency
 	if s.configService != nil {
 		methodCurrency, err = s.configService.ValidateMethodCurrencyConsistency(ctx, req.PaymentType)
@@ -85,11 +87,12 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 		bonusAmount = quote.Bonus
 		orderAmount = quote.Credited
 	}
-	payAmountStr, payAmount, err := calculateCreateOrderPayAmountForOrderType(limitAmount, feeRate, methodCurrency, req.OrderType, cfg.SubscriptionUSDToCNYRate)
+	chargeAmount := limitAmount
+	price, err := priceForMethod(cfg, req.PaymentType, methodCurrency, req.OrderType, chargeAmount)
 	if err != nil {
 		return nil, err
 	}
-	sel, err := s.selectCreateOrderInstance(ctx, req, cfg, payAmount)
+	sel, err := s.selectCreateOrderInstance(ctx, req, cfg, price.pay)
 	if err != nil {
 		return nil, err
 	}
@@ -101,11 +104,13 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 		selectedCurrency = paymentProviderConfigCurrency(sel.ProviderKey, sel.Config)
 	}
 	if selectedCurrency != methodCurrency {
-		payAmountStr, payAmount, err = calculateCreateOrderPayAmountForOrderType(limitAmount, feeRate, selectedCurrency, req.OrderType, cfg.SubscriptionUSDToCNYRate)
+		price, err = priceForMethod(cfg, req.PaymentType, selectedCurrency, req.OrderType, chargeAmount)
 		if err != nil {
 			return nil, err
 		}
 	}
+	limitAmount = price.base
+	feeRate, payAmountStr, payAmount := price.feeRate, price.payStr, price.pay
 	if err := validateSelectedCreateOrderAmountCurrency(payAmountStr, sel); err != nil {
 		return nil, err
 	}
@@ -116,6 +121,11 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 		}
 		req.usdtQuote = quote
 		orderAmount = quote.credit(decimal.NewFromFloat(req.Amount))
+		if discount := effectiveUSDTDiscountRate(cfg, req.PaymentType, selectedCurrency); discount > 0 {
+			quote.discountRate = discount
+			quote.faceAmount = req.Amount
+			bonusAmount = usdtDiscountBonus(quote, req.Amount, price.base)
+		}
 		if err := s.cancelPendingUSDTOrders(ctx, req.UserID, req.PaymentType); err != nil {
 			return nil, err
 		}

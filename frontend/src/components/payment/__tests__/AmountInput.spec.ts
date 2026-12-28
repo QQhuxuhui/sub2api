@@ -23,6 +23,17 @@ describe('recharge amount input', () => {
     expect(wrapper.emitted('update:modelValue')).toBeUndefined()
   })
 
+  it('clears the text when the amount is cleared from outside but keeps a half-typed "0."', async () => {
+    const wrapper = mountInput(100)
+    await wrapper.setProps({ modelValue: null })
+    expect((wrapper.get('input').element as HTMLInputElement).value).toBe('')
+
+    await wrapper.setProps({ modelValue: 5 })
+    await wrapper.get('input').setValue('0.')
+    await wrapper.setProps({ modelValue: null })
+    expect((wrapper.get('input').element as HTMLInputElement).value).toBe('0.')
+  })
+
   it('restores the last typed amount rather than a stale prop', async () => {
     const wrapper = mountInput()
     const input = wrapper.get('input')

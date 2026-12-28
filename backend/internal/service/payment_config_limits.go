@@ -21,6 +21,10 @@ func (s *PaymentConfigService) GetAvailableMethodLimits(ctx context.Context) (*M
 	if err != nil {
 		return nil, fmt.Errorf("query provider instances: %w", err)
 	}
+	pricing, err := s.loadMethodPricing(ctx)
+	if err != nil {
+		return nil, err
+	}
 	typeInstances := pcGroupByPaymentType(instances)
 	typeInstances = s.pcApplyEnabledVisibleMethodInstances(ctx, typeInstances, instances)
 	resp := &MethodLimitsResponse{
@@ -34,7 +38,8 @@ func (s *PaymentConfigService) GetAvailableMethodLimits(ctx context.Context) (*M
 		ml := pcAggregateMethodLimits(pt, insts)
 		ml.DisplayName = s.pcAggregateMethodDisplayName(pt, insts)
 		ml.Currency = currency
-		s.applyUSDTQuoteLimits(ctx, &ml, insts)
+		applyMethodPricing(pricing, &ml)
+		s.applyUSDTQuoteLimits(ctx, pricing, &ml, insts)
 		resp.Methods[ml.PaymentType] = ml
 	}
 	resp.GlobalMin, resp.GlobalMax = pcComputeGlobalRange(resp.Methods)
@@ -83,6 +88,10 @@ func (s *PaymentConfigService) GetMethodLimits(ctx context.Context, types []stri
 	if err != nil {
 		return nil, fmt.Errorf("query provider instances: %w", err)
 	}
+	pricing, err := s.loadMethodPricing(ctx)
+	if err != nil {
+		return nil, err
+	}
 	result := make([]MethodLimits, 0, len(types))
 	for _, pt := range types {
 		var matching []*dbent.PaymentProviderInstance
@@ -98,6 +107,7 @@ func (s *PaymentConfigService) GetMethodLimits(ctx context.Context, types []stri
 		ml := pcAggregateMethodLimits(pt, matching)
 		ml.DisplayName = s.pcAggregateMethodDisplayName(pt, matching)
 		ml.Currency = currency
+		applyMethodPricing(pricing, &ml)
 		result = append(result, ml)
 	}
 	return result, nil
@@ -336,7 +346,7 @@ func pcComputeGlobalRange(methods map[string]MethodLimits) (globalMin, globalMax
 
 // applyUSDTQuoteLimits marks a method whose instances are all USDT-quoted
 // Epusdt instances, raising its minimum to the USDT floor.
-func (s *PaymentConfigService) applyUSDTQuoteLimits(ctx context.Context, ml *MethodLimits, insts []*dbent.PaymentProviderInstance) {
+func (s *PaymentConfigService) applyUSDTQuoteLimits(ctx context.Context, pricing *PaymentConfig, ml *MethodLimits, insts []*dbent.PaymentProviderInstance) {
 	if len(insts) == 0 {
 		return
 	}
@@ -362,6 +372,8 @@ func (s *PaymentConfigService) applyUSDTQuoteLimits(ctx context.Context, ml *Met
 	ml.QuoteUnit = usdtQuoteUnit
 	ml.QuoteNetwork = network
 	ml.QuoteAutoSettle = autoSettle
+	// 实例限额按实付判断，页面按填写金额判断：先换算，再套最低填写金额。
+	usdtFaceLimits(pricing, ml)
 	if ml.SingleMin < usdtQuoteMinAmount {
 		ml.SingleMin = usdtQuoteMinAmount
 	}

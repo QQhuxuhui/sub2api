@@ -56,6 +56,8 @@ export interface MethodLimit {
   single_min: number
   single_max: number
   fee_rate: number
+  /** 减免百分比（2 = 98 折）；缺失 = 无折扣 */
+  discount_rate?: number
   available: boolean
   /** "USDT" when the amount is entered in whole USDT and credited by what arrives. */
   quote_unit?: string

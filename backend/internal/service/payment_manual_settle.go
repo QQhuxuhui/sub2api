@@ -327,6 +327,7 @@ func (s *PaymentService) commitChainSettlement(ctx context.Context, o *dbent.Pay
 	if quote != nil {
 		snapshot[snapshotKeyGatewayAmount] = decimal.NewFromFloat(paymentGatewayAmount(o)).String()
 		outcome.creditedAmount = usdtQuotedCredit(o, cs.received)
+		update.SetBonusAmount(usdtQuotedBonus(o, cs.received.InexactFloat64()))
 		update.SetAmount(outcome.creditedAmount).SetPayAmount(cs.received.Round(2).InexactFloat64())
 	}
 	updated, err := update.Save(ctx)

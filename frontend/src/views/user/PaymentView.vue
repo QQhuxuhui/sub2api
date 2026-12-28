@@ -68,6 +68,8 @@
                 :bonus-mode="rechargeBonusMode"
                 :multiplier="balanceRechargeMultiplier"
                 :currency="selectedCurrency"
+                :unit="amountUnit"
+                :fee-rate="feeRate"
               />
               <p v-if="amountError" class="mt-2 text-xs text-amber-600 dark:text-amber-300">{{ amountError }}</p>
             </div>
@@ -75,18 +77,22 @@
               <PaymentMethodSelector
                 :methods="methodOptions"
                 :selected="selectedMethod"
-                @select="selectedMethod = $event"
+                @select="selectMethod($event)"
               />
             </div>
             <div v-if="validAmount > 0" class="card p-6">
               <div class="space-y-2 text-sm">
                 <div class="flex justify-between">
                   <span class="text-gray-500 dark:text-gray-400">{{ t('payment.paymentAmount') }}</span>
-                  <span :class="discountAmount > 0 ? 'text-gray-400 line-through dark:text-gray-500' : 'text-gray-900 dark:text-white'">{{ formatSelectedPaymentAmount(validAmount) }}</span>
+                  <span :class="discountAmount > 0 || usdtDiscountAmount > 0 ? 'text-gray-400 line-through dark:text-gray-500' : 'text-gray-900 dark:text-white'">{{ formatSelectedPaymentAmount(validAmount) }}</span>
                 </div>
                 <div v-if="discountAmount > 0" class="flex justify-between" data-testid="recharge-discount-row">
                   <span class="text-gray-500 dark:text-gray-400">{{ t('payment.rechargeBonus.discountLabelWithPercent', { percent: formatRechargeBonusNumber(bonusQuote.percent) }) }}</span>
                   <span class="font-medium text-red-600 dark:text-red-400">-{{ formatSelectedPaymentAmount(discountAmount) }}</span>
+                </div>
+                <div v-if="usdtDiscountAmount > 0" class="flex justify-between" data-testid="usdt-discount-row">
+                  <span class="text-gray-500 dark:text-gray-400">{{ t('payment.usdtQuote.discountRow', { badge: discountBadge(usdtDiscountRate, t) }) }}</span>
+                  <span class="font-medium text-red-600 dark:text-red-400">-{{ formatSelectedPaymentAmount(usdtDiscountAmount) }}</span>
                 </div>
                 <div v-if="feeRate > 0" class="flex justify-between">
                   <span class="text-gray-500 dark:text-gray-400">{{ t('payment.fee') }} ({{ feeRate }}%)</span>
@@ -96,11 +102,11 @@
                   <span class="font-medium text-gray-700 dark:text-gray-300">{{ t('payment.actualPay') }}</span>
                   <span class="text-lg font-bold text-primary-600 dark:text-primary-400">{{ formatSelectedPaymentAmount(totalAmount) }}</span>
                 </div>
-                <div v-if="usdtQuoted && usdtCnyPreview > 0" data-test="usdt-cny-preview" class="flex justify-between">
-                  <span class="text-gray-500 dark:text-gray-400">{{ t('payment.usdtQuote.approxCny') }}</span>
-                  <span class="text-gray-900 dark:text-white">≈ ¥{{ usdtCnyPreview.toFixed(2) }}</span>
+                <div v-if="usdtCreditedPreview > 0" data-test="usdt-credited-preview" class="flex justify-between">
+                  <span class="text-gray-500 dark:text-gray-400">{{ t('payment.usdtQuote.approxCredited') }}</span>
+                  <span class="text-gray-900 dark:text-white">${{ usdtCreditedPreview.toFixed(2) }}</span>
                 </div>
-                <p v-if="usdtQuoted && selectedLimit?.quote_auto_settle" class="text-xs text-gray-500 dark:text-gray-400">{{ t('payment.usdtQuote.creditRule') }}</p>
+                <p v-if="usdtQuoted && selectedLimit?.quote_auto_settle" class="text-xs text-gray-500 dark:text-gray-400">{{ usdtDiscountAmount > 0 ? t('payment.usdtQuote.creditRuleDiscount', { amount: formatUsdtAmount(totalAmount) }) : t('payment.usdtQuote.creditRule') }}</p>
                 <div v-if="showBonusRow" class="flex justify-between" :class="{ 'border-t border-gray-200 pt-2 dark:border-dark-600': !showActualPay }" data-testid="recharge-bonus-row">
                   <span class="text-gray-500 dark:text-gray-400">{{ t('payment.rechargeBonus.amountLabelWithPercent', { percent: formatRechargeBonusNumber(bonusQuote.percent) }) }}</span>
                   <span class="font-medium text-red-600 dark:text-red-400">+${{ bonusQuote.bonus.toFixed(2) }}</span>
@@ -114,7 +120,7 @@
                 </p>
               </div>
             </div>
-            <UsdtPaymentNotice v-if="selectedMethod === 'usdt'" :quoted="usdtQuoted" :amount="validAmount" :network="selectedLimit?.quote_network" :auto-settle="selectedLimit?.quote_auto_settle === true" />
+            <UsdtPaymentNotice v-if="selectedMethod === 'usdt'" :quoted="usdtQuoted" :amount="totalAmount" :network="selectedLimit?.quote_network" :auto-settle="selectedLimit?.quote_auto_settle === true" />
             <button :class="['btn w-full py-3 text-base font-medium', paymentButtonClass]" :disabled="!canSubmit || submitting" @click="handleSubmitRecharge">
               <span v-if="submitting" class="flex items-center justify-center gap-2">
                 <span class="h-4 w-4 animate-spin rounded-full border-2 border-white border-t-transparent"></span>
@@ -184,7 +190,7 @@
                 <PaymentMethodSelector
                   :methods="subMethodOptions"
                   :selected="selectedMethod"
-                  @select="selectedMethod = $event"
+                  @select="selectMethod($event)"
                 />
               </div>
               <div v-if="feeRate > 0 && selectedPlan.price > 0" class="card p-6">
@@ -327,6 +333,7 @@ import PaymentStatusPanel from '@/components/payment/PaymentStatusPanel.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { DEFAULT_PAYMENT_CURRENCY, formatPaymentAmount, normalizePaymentCurrency } from '@/components/payment/currency'
 import { USDT_QUOTE_UNIT, formatUsdtAmount } from '@/components/payment/usdtQuote'
+import { convertRechargeAmount, discountBadge, discountedAmount, feeAmountFor, payWithFee, type MethodUnit } from '@/components/payment/methodPricing'
 import { planValiditySuffix as validitySuffixOf } from '@/components/payment/validity'
 import type { PaymentMethodOption } from '@/components/payment/PaymentMethodSelector.vue'
 import { buildPaymentErrorToastMessage, describePaymentScenarioError } from './paymentUx'
@@ -613,15 +620,24 @@ function amountFitsMethod(amt: number, methodType: string): boolean {
   return true
 }
 
-// Visible methods decide the amount range shown to users.
+// USDT 计价方式以整数 USDT 填写，单位与其他方式不同，金额不能直接互比。
+function isQuotedMethod(type: string): boolean {
+  return visibleMethods.value[type]?.quote_unit === USDT_QUOTE_UNIT
+}
+
+// The amount range shown to users: the selected USDT method's own range, or the
+// widest range of the methods that share the fiat unit.
+const rangeLimits = computed(() => isQuotedMethod(selectedMethod.value)
+  ? [visibleMethods.value[selectedMethod.value]!]
+  : Object.entries(visibleMethods.value).filter(([type]) => !isQuotedMethod(type)).map(([, limit]) => limit))
 const globalMinAmount = computed(() => {
-  const limits = Object.values(visibleMethods.value)
+  const limits = rangeLimits.value
   if (limits.length === 0) return 0
   if (limits.some(limit => limit.single_min <= 0)) return 0
   return Math.min(...limits.map(limit => limit.single_min))
 })
 const globalMaxAmount = computed(() => {
-  const limits = Object.values(visibleMethods.value)
+  const limits = rangeLimits.value
   if (limits.length === 0) return 0
   if (limits.some(limit => limit.single_max <= 0)) return 0
   return Math.max(...limits.map(limit => limit.single_max))
@@ -656,23 +672,45 @@ function roundPaymentAmount(value: number, currency: string): number {
   return Math.round(value * factor) / factor
 }
 
-function ceilPaymentAmount(value: number, currency: string): number {
-  if (!Number.isFinite(value)) return 0
-  const factor = 10 ** currencyFractionDigits(currency)
-  return Math.ceil(value * factor) / factor
-}
-
 function subscriptionPaymentAmountForCurrency(value: number, currency: string): number {
   const rate = subscriptionUsdToCnyRate.value
   if (rate <= 0 || currency !== DEFAULT_PAYMENT_CURRENCY) return roundPaymentAmount(value, currency)
   return roundPaymentAmount(value * rate, currency)
 }
 
-const usdtQuoted = computed(() => selectedLimit.value?.quote_unit === USDT_QUOTE_UNIT)
-const usdtCnyPreview = computed(() => {
+const usdtQuoted = computed(() => isQuotedMethod(selectedMethod.value))
+const amountUnit = computed(() => usdtQuoted.value ? USDT_QUOTE_UNIT : selectedCurrency.value === 'CNY' ? '¥' : '$')
+// 与后端 usdtQuote.credit 一致：填写额 × 汇率取两位，再乘倍率。
+const usdtCreditedPreview = computed(() => {
   const rate = selectedLimit.value?.quote_cny_rate ?? 0
-  return usdtQuoted.value && rate > 0 ? Math.round(validAmount.value * rate * 100) / 100 : 0
+  if (!usdtQuoted.value || rate <= 0) return 0
+  return roundPaymentAmount(roundPaymentAmount(validAmount.value * rate, 'CNY') * balanceRechargeMultiplier.value, 'USD')
 })
+
+function methodUnit(type: string): MethodUnit {
+  const ml = visibleMethods.value[type]
+  return { quoted: isQuotedMethod(type), currency: normalizePaymentCurrency(ml?.currency), cnyRate: ml?.quote_cny_rate ?? 0 }
+}
+
+// 用户切换支付方式的唯一入口：跨 USDT / 人民币时换算金额，未改金额再切回时恢复原值。
+let lastConversion: { fromQuoted: boolean; original: number | null; converted: number | null } | null = null
+function amountAfterSwitch(type: string): number | null {
+  const from = methodUnit(selectedMethod.value)
+  const to = methodUnit(type)
+  if (from.quoted !== to.quoted && lastConversion && lastConversion.fromQuoted === to.quoted && lastConversion.converted === amount.value) {
+    return lastConversion.original
+  }
+  return convertRechargeAmount(amount.value, from, to)
+}
+function selectMethod(type: string) {
+  const fromQuoted = isQuotedMethod(selectedMethod.value)
+  if (selectedMethod.value && fromQuoted !== isQuotedMethod(type)) {
+    const converted = amountAfterSwitch(type)
+    lastConversion = { fromQuoted, original: amount.value, converted }
+    amount.value = converted
+  }
+  selectedMethod.value = type
+}
 
 function formatSelectedPaymentAmount(value: number): string {
   if (usdtQuoted.value) return formatUsdtAmount(value)
@@ -691,16 +729,20 @@ const bonusQuote = computed(() => quoteRechargeBonus(rechargeBonusTiers.value, v
   currencyDigits: currencyFractionDigits(selectedCurrency.value),
 }))
 const payBaseAmount = computed(() => bonusQuote.value.payBase)
-// 各支付方式的优惠不同（USDT 无优惠），判断某个方式能否承接金额时要用它自己的实付基数。
-function payBaseForMethod(method: string): number {
-  if (method === selectedMethod.value) return payBaseAmount.value
-  const currency = normalizePaymentCurrency(visibleMethods.value[method]?.currency)
-  return quoteRechargeBonus(rechargeBonusTiersForMethod(method), validAmount.value, {
+// 某方式用来比对单笔限额的金额，按切过去之后的填写额算：USDT 限额按填写额，
+// 其他方式按折后基数加手续费（后端也按含费实付选择渠道）。无法换算时返回 0，不因限额置灰。
+function limitAmountForMethod(method: string): number {
+  const entered = (method === selectedMethod.value ? amount.value : amountAfterSwitch(method)) ?? 0
+  if (isQuotedMethod(method)) return entered
+  const digits = currencyFractionDigits(normalizePaymentCurrency(visibleMethods.value[method]?.currency))
+  const { payBase } = quoteRechargeBonus(rechargeBonusTiersForMethod(method), entered, {
     multiplier: balanceRechargeMultiplier.value,
     mode: rechargeBonusMode.value,
-    currencyDigits: currencyFractionDigits(currency),
-  }).payBase
+    currencyDigits: digits,
+  })
+  return payWithFee(payBase, visibleMethods.value[method]?.fee_rate ?? 0, digits)
 }
+const selectedLimitAmount = computed(() => limitAmountForMethod(selectedMethod.value))
 const discountAmount = computed(() => roundPaymentAmount(validAmount.value - payBaseAmount.value, selectedCurrency.value))
 const creditedAmount = computed(() => bonusQuote.value.credited)
 const showBonusRow = computed(() => bonusQuote.value.mode !== 'discount' && bonusQuote.value.bonus > 0)
@@ -713,36 +755,37 @@ const methodOptions = computed<PaymentMethodOption[]>(() =>
       type,
       display_name: ml?.display_name,
       fee_rate: ml?.fee_rate ?? 0,
-      available: ml?.available !== false && amountFitsMethod(payBaseForMethod(type), type),
+      discount_rate: ml?.discount_rate,
+      available: ml?.available !== false && amountFitsMethod(limitAmountForMethod(type), type),
     }
   })
 )
 
-const feeRate = computed(() => checkout.value?.recharge_fee_rate ?? 0)
-const feeAmount = computed(() =>
-  feeRate.value > 0 && payBaseAmount.value > 0
-    ? Math.ceil(((payBaseAmount.value * feeRate.value) / 100) * 100) / 100
-    : 0
+// 手续费与折扣都是方式级的，后端已把全站费率并入 fee_rate。
+const feeRate = computed(() => selectedLimit.value?.fee_rate ?? 0)
+const usdtDiscountRate = computed(() => usdtQuoted.value ? selectedLimit.value?.discount_rate ?? 0 : 0)
+const usdtDiscountAmount = computed(() =>
+  roundPaymentAmount(payBaseAmount.value - discountedAmount(payBaseAmount.value, usdtDiscountRate.value), selectedCurrency.value)
 )
-const totalAmount = computed(() =>
-  feeRate.value > 0 && payBaseAmount.value > 0
-    ? Math.round((payBaseAmount.value + feeAmount.value) * 100) / 100
-    : payBaseAmount.value
+const feeAmount = computed(() => feeAmountFor(payBaseAmount.value, feeRate.value, currencyFractionDigits(selectedCurrency.value)))
+const totalAmount = computed(() => usdtDiscountRate.value > 0
+  ? discountedAmount(payBaseAmount.value, usdtDiscountRate.value)
+  : payWithFee(payBaseAmount.value, feeRate.value, currencyFractionDigits(selectedCurrency.value))
 )
-const showActualPay = computed(() => feeRate.value > 0 || discountAmount.value > 0)
+const showActualPay = computed(() => feeRate.value > 0 || discountAmount.value > 0 || usdtDiscountAmount.value > 0)
 
 const amountError = computed(() => {
   if (validAmount.value <= 0) return ''
   // No method can handle this amount
-  if (!enabledMethods.value.some((m) => amountFitsMethod(payBaseForMethod(m), m))) {
+  if (!enabledMethods.value.some((m) => amountFitsMethod(limitAmountForMethod(m), m))) {
     return t('payment.amountNoMethod')
   }
   if (usdtQuoted.value && !Number.isInteger(validAmount.value)) return t('payment.usdtQuote.wholeNumber')
   // Selected method can't handle this amount (but others can)
   const ml = selectedLimit.value
   if (ml) {
-    if (ml.single_min > 0 && payBaseAmount.value < ml.single_min) return t('payment.amountTooLow', { min: formatSelectedPaymentAmount(ml.single_min) })
-    if (ml.single_max > 0 && payBaseAmount.value > ml.single_max) return t('payment.amountTooHigh', { max: formatSelectedPaymentAmount(ml.single_max) })
+    if (ml.single_min > 0 && selectedLimitAmount.value < ml.single_min) return t('payment.amountTooLow', { min: formatSelectedPaymentAmount(ml.single_min) })
+    if (ml.single_max > 0 && selectedLimitAmount.value > ml.single_max) return t('payment.amountTooHigh', { max: formatSelectedPaymentAmount(ml.single_max) })
   }
   return ''
 })
@@ -750,7 +793,7 @@ const amountError = computed(() => {
 const canSubmit = computed(() =>
   validAmount.value > 0
     && (!usdtQuoted.value || Number.isInteger(validAmount.value))
-    && amountFitsMethod(payBaseAmount.value, selectedMethod.value)
+    && amountFitsMethod(selectedLimitAmount.value, selectedMethod.value)
     && selectedLimit.value?.available !== false
 )
 
@@ -761,7 +804,7 @@ const subPaymentAmount = computed(() => {
 
 const subFeeAmount = computed(() => {
   if (feeRate.value <= 0 || subPaymentAmount.value <= 0) return 0
-  return ceilPaymentAmount((subPaymentAmount.value * feeRate.value) / 100, selectedCurrency.value)
+  return feeAmountFor(subPaymentAmount.value, feeRate.value, currencyFractionDigits(selectedCurrency.value))
 })
 
 const subTotalAmount = computed(() => {
@@ -769,39 +812,57 @@ const subTotalAmount = computed(() => {
   return roundPaymentAmount(subPaymentAmount.value + subFeeAmount.value, selectedCurrency.value)
 })
 
-function subscriptionTotalAmountForCurrency(value: number, currency: string): number {
-  const paymentAmount = subscriptionPaymentAmountForCurrency(value, currency)
-  if (feeRate.value <= 0 || paymentAmount <= 0) return paymentAmount
-  const fee = ceilPaymentAmount((paymentAmount * feeRate.value) / 100, currency)
-  return roundPaymentAmount(paymentAmount + fee, currency)
+function subscriptionTotalAmountForMethod(value: number, type: string): number {
+  const ml = visibleMethods.value[type]
+  const currency = normalizePaymentCurrency(ml?.currency)
+  return payWithFee(subscriptionPaymentAmountForCurrency(value, currency), ml?.fee_rate ?? 0, currencyFractionDigits(currency))
 }
 
 // Subscription-specific: method options based on gateway pay amount
 const subMethodOptions = computed<PaymentMethodOption[]>(() => {
   const price = selectedPlan.value?.price ?? 0
-  return enabledMethods.value.map((type) => {
+  // USDT 只能充值余额
+  return enabledMethods.value.filter((type) => type !== 'usdt').map((type) => {
     const ml = visibleMethods.value[type]
-    const currency = normalizePaymentCurrency(ml?.currency)
     return {
       type,
       display_name: ml?.display_name,
       fee_rate: ml?.fee_rate ?? 0,
-      available: ml?.available !== false && amountFitsMethod(subscriptionTotalAmountForCurrency(price, currency), type),
+      available: ml?.available !== false && amountFitsMethod(subscriptionTotalAmountForMethod(price, type), type),
     }
   })
 })
 
 const canSubmitSubscription = computed(() =>
   selectedPlan.value !== null
+    && selectedMethod.value !== 'usdt'
     && amountFitsMethod(subTotalAmount.value, selectedMethod.value)
     && selectedLimit.value?.available !== false
 )
 
 // Auto-switch to first available method when current selection can't handle the amount
-watch(() => [payBaseAmount.value, selectedMethod.value] as const, ([amt, method]) => {
+// (top-up tab only). USDT is left out on both sides: its amounts are in another unit, and
+// typing the first digit of "100" must not kick the user out of it.
+watch(() => [selectedLimitAmount.value, selectedMethod.value] as const, ([amt, method]) => {
+  if (activeTab.value !== 'recharge' || isQuotedMethod(method)) return
   if (amt <= 0 || amountFitsMethod(amt, method)) return
-  const available = enabledMethods.value.find((m) => amountFitsMethod(payBaseForMethod(m), m))
+  const available = enabledMethods.value.find((m) => !isQuotedMethod(m) && amountFitsMethod(limitAmountForMethod(m), m))
   if (available) selectedMethod.value = available
+})
+
+// 订阅确认时 USDT 不可用：换到第一个能付的方式，离开确认后还原。
+let usdtLeftForPlan = false
+watch(selectedPlan, (plan) => {
+  if (plan && selectedMethod.value === 'usdt') {
+    const next = subMethodOptions.value.find((m) => m.available)
+    if (next) {
+      selectMethod(next.type)
+      usdtLeftForPlan = true
+    }
+  } else if (!plan && usdtLeftForPlan) {
+    usdtLeftForPlan = false
+    if (visibleMethods.value.usdt) selectMethod('usdt')
+  }
 })
 
 // Payment button class: follows selected payment method color
@@ -1209,7 +1270,9 @@ onMounted(async () => {
         const bi = order.indexOf(b)
         return (ai === -1 ? 999 : ai) - (bi === -1 ? 999 : bi)
       })
-      selectedMethod.value = sorted[0]
+      // USDT 没有汇率时后端会拒单，不作为默认
+      selectedMethod.value = sorted.find((m) => visibleMethods.value[m]?.available !== false
+        && (!isQuotedMethod(m) || (visibleMethods.value[m]?.quote_cny_rate ?? 0) > 0)) ?? sorted[0]
     }
     if (typeof window !== 'undefined') {
       if (hasWechatResumeQuery(route.query)) {

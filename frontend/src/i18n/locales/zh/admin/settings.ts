@@ -789,6 +789,11 @@ export default {
         subscriptionUsdToCnyRateDisabled: '未启用（按 price 直付）',
         rechargeFeeRate: '充值手续费率',
         rechargeFeeRateHint: '用户充值时额外收取的手续费百分比，0 表示不收取手续费',
+        alipayWxpayFeeRate: '支付宝/微信手续费率',
+        alipayWxpayFeeRateHint: '大于 0 时覆盖上面的全站手续费率，0 表示沿用全站',
+        usdtDiscountRate: 'USDT 减免',
+        usdtDiscountRateHint: '2 表示 98 折，最多 20；有折扣时 USDT 不收手续费，0 表示关闭',
+        usdtDiscountPreview: '预览：填 100 USDT，实付 {pay} USDT',
         rechargeFeePreview: '预览：充值 100 元，手续费 {fee} 元',
         rechargeBonus: {
           label: '充值优惠阶梯',

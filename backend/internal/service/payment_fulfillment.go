@@ -314,6 +314,7 @@ func (s *PaymentService) toPaid(ctx context.Context, o *dbent.PaymentOrder, trad
 		// The gateway may have shifted the quote by a few cents to tell orders
 		// apart; credit what arrived, by the same rule as chain settlement.
 		paidUpdate.SetAmount(credited).SetPayAmount(actual)
+		paidUpdate.SetBonusAmount(usdtQuotedBonus(o, actual))
 	}
 	c, err := paidUpdate.Save(ctx)
 	if err != nil {
