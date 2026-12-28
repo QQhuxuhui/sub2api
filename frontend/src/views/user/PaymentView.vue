@@ -333,7 +333,7 @@ import PaymentStatusPanel from '@/components/payment/PaymentStatusPanel.vue'
 import Icon from '@/components/icons/Icon.vue'
 import { DEFAULT_PAYMENT_CURRENCY, formatPaymentAmount, normalizePaymentCurrency } from '@/components/payment/currency'
 import { USDT_QUOTE_UNIT, formatUsdtAmount } from '@/components/payment/usdtQuote'
-import { convertRechargeAmount, discountBadge, discountedAmount, feeAmountFor, payWithFee, type MethodUnit } from '@/components/payment/methodPricing'
+import { convertRechargeAmount, discountBadge, discountedAmount, feeAmountFor, payWithFee, sameUnit, type MethodUnit } from '@/components/payment/methodPricing'
 import { planValiditySuffix as validitySuffixOf } from '@/components/payment/validity'
 import type { PaymentMethodOption } from '@/components/payment/PaymentMethodSelector.vue'
 import { buildPaymentErrorToastMessage, describePaymentScenarioError } from './paymentUx'
@@ -692,15 +692,12 @@ function methodUnit(type: string): MethodUnit {
   return { quoted: isQuotedMethod(type), currency: normalizePaymentCurrency(ml?.currency), cnyRate: ml?.quote_cny_rate ?? 0 }
 }
 
-// 用户切换支付方式的唯一入口：跨 USDT / 人民币时换算金额，未改金额再切回时恢复原值。
+// 用户切换支付方式的唯一入口：单位不同时换算或清空金额，未改金额再切回时恢复原值。
 let lastConversion: { from: MethodUnit; to: MethodUnit; original: number | null; converted: number | null } | null = null
-function sameUnit(a: MethodUnit, b: MethodUnit): boolean {
-  return a.quoted === b.quoted && a.currency === b.currency
-}
 function amountAfterSwitch(type: string): number | null {
   const from = methodUnit(selectedMethod.value)
   const to = methodUnit(type)
-  if (from.quoted !== to.quoted && lastConversion && lastConversion.converted === amount.value
+  if (!sameUnit(from, to) && lastConversion && lastConversion.converted === amount.value
     && sameUnit(lastConversion.from, to) && sameUnit(lastConversion.to, from)) {
     return lastConversion.original
   }
@@ -709,7 +706,7 @@ function amountAfterSwitch(type: string): number | null {
 function selectMethod(type: string) {
   const from = methodUnit(selectedMethod.value)
   const to = methodUnit(type)
-  if (selectedMethod.value && from.quoted !== to.quoted) {
+  if (selectedMethod.value && !sameUnit(from, to)) {
     const converted = amountAfterSwitch(type)
     lastConversion = { from, to, original: amount.value, converted }
     amount.value = converted
@@ -781,8 +778,8 @@ const showActualPay = computed(() => feeRate.value > 0 || discountAmount.value >
 
 const amountError = computed(() => {
   if (validAmount.value <= 0) return ''
-  // No method can handle this amount
-  if (!enabledMethods.value.some((m) => amountFitsMethod(limitAmountForMethod(m), m))) {
+  // No method can handle this amount (0 = cannot be converted to that method's unit)
+  if (!enabledMethods.value.some((m) => limitAmountForMethod(m) > 0 && amountFitsMethod(limitAmountForMethod(m), m))) {
     return t('payment.amountNoMethod')
   }
   if (usdtQuoted.value && !Number.isInteger(validAmount.value)) return t('payment.usdtQuote.wholeNumber')

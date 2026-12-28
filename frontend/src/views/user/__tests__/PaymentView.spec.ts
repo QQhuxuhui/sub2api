@@ -1030,6 +1030,20 @@ describe('PaymentView method pricing', () => {
     expect(view.option('alipay')?.available).toBe(true)
   })
 
+  it('clears the amount when switching by hand between CNY and USD methods', async () => {
+    const stripe: MethodLimit = { ...base, currency: 'USD' }
+    const view = await mountPricing({ methods: { alipay, usdt, stripe } })
+    await view.type(100)
+    await view.pick('alipay')
+    expect(view.input().props('modelValue')).toBe(710)
+    await view.pick('stripe')
+    expect(view.input().props('modelValue')).toBeNull()
+    const submit = view.wrapper.findAll('button').find((b) => b.text().includes('payment.createOrder'))!
+    expect(submit.attributes('disabled')).toBeDefined()
+    await view.pick('alipay')
+    expect(view.input().props('modelValue')).toBe(710)
+  })
+
   it('auto-switches only between methods in the same currency', async () => {
     const stripe: MethodLimit = { ...base, currency: 'USD' }
     const capped = { ...alipay, single_max: 100 }

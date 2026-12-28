@@ -49,13 +49,18 @@ export interface MethodUnit {
   cnyRate: number
 }
 
+export function sameUnit(a: MethodUnit, b: MethodUnit): boolean {
+  return a.quoted === b.quoted && a.currency === b.currency
+}
+
 /**
- * 切换支付方式后的填写金额。只有跨 USDT / 人民币时才换算；
- * 无法换算（没有汇率或不是人民币）时返回 null，避免把旧数字当成新单位。
+ * 切换支付方式后的填写金额。同单位保留原值，USDT 与人民币之间按汇率换算；
+ * 其余情况（没有汇率、人民币与美元等）返回 null，避免把旧数字当成新单位。
  */
 export function convertRechargeAmount(amount: number | null, from: MethodUnit, to: MethodUnit): number | null {
   if (amount === null || !(amount > 0)) return null
-  if (from.quoted === to.quoted) return amount
+  if (sameUnit(from, to)) return amount
+  if (from.quoted === to.quoted) return null
   const cnySide = from.quoted ? to : from
   const rate = (from.quoted ? from : to).cnyRate
   if (cnySide.currency !== 'CNY' || !(rate > 0)) return null
