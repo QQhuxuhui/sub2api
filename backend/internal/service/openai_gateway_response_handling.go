@@ -1019,6 +1019,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 				// switch, so one stalled request cannot walk the whole pool and apply
 				// HandleStreamTimeout to every account it touches.
 				failoverErr.SafeToFailoverAfterWrite = true
+				markOpenAIStreamIdleSwitch(ctx, failoverErr)
 				return resultWithUsage(), failoverErr
 			}
 			// Grok: short cool + account failover when no client-visible bytes

@@ -100,6 +100,7 @@ type openAIRuleHarness struct {
 	router   *gin.Engine
 	repo     *grokCredentialHandlerRepo
 	upstream *openAIRuleUpstream
+	cfg      *config.Config
 	cleanup  func()
 }
 
@@ -173,7 +174,7 @@ func newOpenAIRuleHarness(t *testing.T, reject map[int64]bool, rulesEnabled bool
 	router.POST("/v1/chat/completions", h.ChatCompletions)
 	router.POST("/v1/messages", h.Messages)
 	router.POST("/v1/responses", h.Responses)
-	return &openAIRuleHarness{handler: h, router: router, repo: repo, upstream: upstream, cleanup: billingCache.Stop}
+	return &openAIRuleHarness{handler: h, router: router, repo: repo, upstream: upstream, cfg: cfg, cleanup: billingCache.Stop}
 }
 
 func (hh *openAIRuleHarness) do(t *testing.T, path, body string) *httptest.ResponseRecorder {
