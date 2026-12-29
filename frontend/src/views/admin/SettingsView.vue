@@ -9721,6 +9721,14 @@ const { copyToClipboard } = useClipboard();
 
 const loading = ref(true);
 const loadFailed = ref(false);
+// 上次从后端得到的支付费率；没改过就不提交，避免旧页面覆盖别处刚保存的值。
+let savedMethodPricing = { alipayWxpayFeeRate: 0, usdtDiscountRate: 0 };
+function currentMethodPricing() {
+  return {
+    alipayWxpayFeeRate: Number(form.payment_alipay_wxpay_fee_rate) || 0,
+    usdtDiscountRate: Number(form.payment_usdt_discount_rate) || 0,
+  };
+}
 const saving = ref(false);
 const testingSmtp = ref(false);
 const sendingTestEmail = ref(false);
@@ -11714,6 +11722,7 @@ async function loadSettings() {
         (form as Record<string, unknown>)[key] = value;
       }
     }
+    savedMethodPricing = currentMethodPricing();
     savedGeminiInterruptedBillingWaiver =
       form.gemini_interrupted_billing_waiver_enabled;
     // For this optional override, null explicitly selects per-account rates.
@@ -12393,10 +12402,6 @@ async function saveSettings() {
       payment_subscription_usd_to_cny_rate:
         Number(form.payment_subscription_usd_to_cny_rate) || 0,
       payment_recharge_fee_rate: Number(form.payment_recharge_fee_rate) || 0,
-      payment_alipay_wxpay_fee_rate:
-        Number(form.payment_alipay_wxpay_fee_rate) || 0,
-      payment_usdt_discount_rate:
-        Number(form.payment_usdt_discount_rate) || 0,
       payment_recharge_bonus_tiers: sanitizeRechargeBonusTiersForSubmit(
         form.payment_recharge_bonus_tiers,
       ),
@@ -12530,6 +12535,14 @@ async function saveSettings() {
         form.gemini_interrupted_billing_waiver_enabled;
     }
 
+    const pricing = currentMethodPricing();
+    if (pricing.alipayWxpayFeeRate !== savedMethodPricing.alipayWxpayFeeRate) {
+      payload.payment_alipay_wxpay_fee_rate = pricing.alipayWxpayFeeRate;
+    }
+    if (pricing.usdtDiscountRate !== savedMethodPricing.usdtDiscountRate) {
+      payload.payment_usdt_discount_rate = pricing.usdtDiscountRate;
+    }
+
     const updated = await settingsStepUp.run(() =>
       adminAPI.settings.updateSettings(payload),
     );
@@ -12539,6 +12552,7 @@ async function saveSettings() {
         (form as Record<string, unknown>)[key] = value;
       }
     }
+    savedMethodPricing = currentMethodPricing();
     savedGeminiInterruptedBillingWaiver =
       form.gemini_interrupted_billing_waiver_enabled;
     if (updated.openai_oauth_scheduling_rate_multiplier === null) {
