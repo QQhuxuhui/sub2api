@@ -341,6 +341,10 @@ export default {
     enterAmount: '输入金额',
     paymentMethod: '支付方式',
     fee: '手续费',
+    feeBadge: '+{rate}% 手续费',
+    discountFold: '{fold}折',
+    discountMinus: '减{percent}%',
+    usdtDiscountRow: 'USDT 折扣（{badge}）',
     actualPay: '实付金额',
     createOrder: '确认支付',
     usdtCalc: {

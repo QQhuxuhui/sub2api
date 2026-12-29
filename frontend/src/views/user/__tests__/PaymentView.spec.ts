@@ -4,6 +4,7 @@ import PaymentView from '../PaymentView.vue'
 import { PAYMENT_RECOVERY_STORAGE_KEY } from '@/components/payment/paymentFlow'
 import { formatPaymentAmount } from '@/components/payment/currency'
 import AmountInput from '@/components/payment/AmountInput.vue'
+import PaymentMethodSelector, { type PaymentMethodOption } from '@/components/payment/PaymentMethodSelector.vue'
 import SubscriptionPlanCard from '@/components/payment/SubscriptionPlanCard.vue'
 import en from '@/i18n/locales/en'
 import zh from '@/i18n/locales/zh'
@@ -482,6 +483,7 @@ describe('PaymentView subscription confirmation amounts', () => {
         recharge_fee_rate: 2.5,
       },
       method: {
+        fee_rate: 2.5,
         currency: 'CNY',
       },
       plan: {
@@ -920,5 +922,94 @@ describe('PaymentView recharge bonus with USDT', () => {
     expect(warn.mock.calls.flat().join(' ')).not.toContain('Maximum recursive updates')
     expect(translate).toHaveBeenCalledWith('payment.amountNoMethod')
     warn.mockRestore()
+  })
+})
+
+describe('PaymentView method pricing', () => {
+  const base = checkoutInfoFixture().data.methods.wxpay
+  const alipay: MethodLimit = { ...base, currency: 'CNY', fee_rate: 5 }
+  const usdt: MethodLimit = { ...base, currency: 'CNY', discount_rate: 2 }
+
+  async function mountPricing(overrides: Partial<CheckoutInfoResponse> = {}, query: Record<string, unknown> = {}) {
+    routeState.path = '/purchase'
+    routeState.query = query
+    createOrder.mockReset().mockRejectedValue(new Error('stop'))
+    window.localStorage.clear()
+    getCheckoutInfo.mockReset().mockResolvedValue(checkoutInfoFixture({ methods: { alipay, usdt }, ...overrides }))
+    const wrapper = shallowMount(PaymentView, {
+      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Teleport: true, Transition: false } },
+    })
+    await flushPromises()
+    await flushPromises()
+    const input = () => wrapper.getComponent(AmountInput)
+    const selector = () => wrapper.getComponent(PaymentMethodSelector)
+    return {
+      wrapper, input, selector,
+      type: async (value: number | null) => { input().vm.$emit('update:modelValue', value); await flushPromises() },
+      pick: async (method: string) => { selector().vm.$emit('select', method); await flushPromises() },
+      option: (method: string) => (selector().props('methods') as PaymentMethodOption[]).find((m) => m.type === method),
+    }
+  }
+
+  it('defaults to USDT and does not leave it while the amount is being typed', async () => {
+    const view = await mountPricing()
+    expect(view.selector().props('selected')).toBe('usdt')
+    expect(view.input().props('unit')).toBe('¥')
+    for (const partial of [1, 10, 100]) {
+      await view.type(partial)
+      expect(view.selector().props('selected')).toBe('usdt')
+    }
+    expect(view.option('usdt')?.discount_rate).toBe(2)
+    expect(view.option('alipay')?.fee_rate).toBe(5)
+  })
+
+  it('shows the discounted amount while submitting the amount typed in', async () => {
+    const view = await mountPricing()
+    await view.type(1000)
+    expect(view.wrapper.get('[data-testid="usdt-discount-row"]').text()).toContain(formatPaymentAmount(20, 'CNY'))
+    expect(view.wrapper.get('[data-testid="recharge-credited-row"]').text()).toContain('$1000.00')
+    const submit = view.wrapper.findAll('button').find((b) => b.text().includes('payment.createOrder'))!
+    expect(submit.text()).toContain(formatPaymentAmount(980, 'CNY'))
+    await submit.trigger('click')
+    await flushPromises()
+    expect(createOrder.mock.calls[0]![0]).toMatchObject({ amount: 1000, payment_type: 'usdt' })
+  })
+
+  it('keeps the amount and adds the fee when switching to alipay', async () => {
+    const view = await mountPricing()
+    await view.type(1000)
+    await view.pick('alipay')
+    expect(view.input().props('modelValue')).toBe(1000)
+    expect(view.wrapper.find('[data-testid="usdt-discount-row"]').exists()).toBe(false)
+    expect(view.wrapper.text()).toContain(formatPaymentAmount(1050, 'CNY'))
+  })
+
+  it('checks the USDT limit against the discounted amount', async () => {
+    const view = await mountPricing({ methods: { alipay, usdt: { ...usdt, single_max: 980 } } })
+    await view.type(1000)
+    expect(view.option('usdt')?.available).toBe(true)
+    expect(view.selector().props('selected')).toBe('usdt')
+    await view.type(1001)
+    expect(view.selector().props('selected')).toBe('alipay')
+  })
+
+  it('checks fiat limits against the pay amount including the fee', async () => {
+    const view = await mountPricing({ methods: { alipay: { ...alipay, single_max: 100 } } })
+    await view.type(100)
+    expect(view.option('alipay')?.available).toBe(false)
+    await view.type(95)
+    expect(view.option('alipay')?.available).toBe(true)
+  })
+
+  it('leaves USDT out of the subscription confirmation and returns to it afterwards', async () => {
+    const plans = checkoutInfoWithPlansFixture().data.plans
+    const view = await mountPricing({ plans }, { tab: 'subscription', group: '3' })
+    expect(view.option('usdt')).toBeUndefined()
+    expect(view.selector().props('selected')).toBe('alipay')
+    expect(view.wrapper.text()).toContain(formatPaymentAmount(134.4, 'CNY'))
+    await view.wrapper.findAll('button').find((b) => b.text() === 'common.cancel')!.trigger('click')
+    await view.wrapper.findAll('button').find((b) => b.text() === 'payment.tabTopUp')!.trigger('click')
+    await flushPromises()
+    expect(view.selector().props('selected')).toBe('usdt')
   })
 })

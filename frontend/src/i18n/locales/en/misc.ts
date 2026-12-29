@@ -317,6 +317,10 @@ export default {
     enterAmount: 'Enter amount',
     paymentMethod: 'Payment Method',
     fee: 'Fee',
+    feeBadge: '+{rate}% fee',
+    discountFold: '{percent}% OFF',
+    discountMinus: '{percent}% OFF',
+    usdtDiscountRow: 'USDT discount ({badge})',
     actualPay: 'Actual Payment',
     createOrder: 'Confirm Payment',
     usdtCalc: {

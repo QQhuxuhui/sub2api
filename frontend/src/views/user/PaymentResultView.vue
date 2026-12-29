@@ -101,6 +101,7 @@
 </template>
 
 <script setup lang="ts">
+import { baseAmountFromPay } from '@/components/payment/methodPricing'
 import { ref, computed, onBeforeUnmount, onMounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
@@ -148,12 +149,12 @@ let statusRefreshTimer: ReturnType<typeof setTimeout> | null = null
 let userBalanceRefreshStarted = false
 const refreshAttempts = ref(0)
 
-/** 充值金额 = pay_amount / (1 + fee_rate/100)，fee_rate=0 时等于 pay_amount */
+/** 充值金额由 pay_amount 按「手续费向上取整」规则反推，fee_rate=0 时等于 pay_amount */
 const baseAmount = computed(() => {
   if (!hasAmountFields(order.value)) return 0
   const feeRate = Number(order.value.fee_rate) || 0
   if (feeRate <= 0) return order.value.pay_amount ?? 0
-  return Math.round((order.value.pay_amount / (1 + feeRate / 100)) * 100) / 100
+  return baseAmountFromPay(order.value.pay_amount, feeRate)
 })
 
 /** 手续费 = pay_amount - baseAmount */

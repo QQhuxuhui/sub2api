@@ -60,4 +60,22 @@ describe('PaymentMethodSelector', () => {
     expect(button.classes()).toContain('border-primary-500')
     expect(button.classes()).not.toContain('border-[#02A9F1]')
   })
+
+  it('badges the discount and the fee, and nothing when both are off', () => {
+    const mountWith = (discount: number, fee: number) => mount(PaymentMethodSelector, {
+      props: {
+        selected: 'usdt',
+        methods: [
+          { type: 'alipay', fee_rate: fee, available: true },
+          { type: 'usdt', fee_rate: 0, discount_rate: discount, available: true },
+        ],
+      },
+    })
+    const on = mountWith(2, 5)
+    expect(on.findAll('button')[0]!.find('[data-testid="payment-method-discount"]').exists()).toBe(true)
+    expect(on.findAll('button')[1]!.find('[data-testid="payment-method-fee"]').exists()).toBe(true)
+    const off = mountWith(0, 0)
+    expect(off.find('[data-testid="payment-method-discount"]').exists()).toBe(false)
+    expect(off.find('[data-testid="payment-method-fee"]').exists()).toBe(false)
+  })
 })

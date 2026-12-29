@@ -813,6 +813,11 @@ export default {
         subscriptionUsdToCnyRateDisabled: 'Disabled (price charged as-is)',
         rechargeFeeRate: 'Recharge Fee Rate',
         rechargeFeeRateHint: 'Percentage of service fee charged on top of recharge amount, 0 means no fee',
+        alipayWxpayFeeRate: 'Alipay/WeChat Fee Rate',
+        alipayWxpayFeeRateHint: 'Overrides the site-wide fee rate when above 0; 0 uses the site-wide rate',
+        usdtDiscountRate: 'USDT Discount',
+        usdtDiscountRateHint: '2 means pay 98%, up to 20. Discounted USDT pays no fee; 0 turns it off',
+        usdtDiscountPreview: 'Preview: recharge ¥100, pay ¥{pay}',
         rechargeFeePreview: 'Preview: Recharge 100, fee {fee}',
         rechargeBonus: {
           label: 'Recharge Promotion Tiers',
@@ -1409,6 +1414,7 @@ export default {
       smtpConnectionSuccess: 'SMTP connection successful',
       testEmailSent: 'Test email sent successfully',
       failedToLoad: 'Failed to load settings',
+      notLoadedCannotSave: 'System settings were not loaded, so nothing was saved. Refresh the page and try again',
       failedToSave: 'Failed to save settings',
       failedToTestSmtp: 'SMTP connection test failed',
       failedToSendTestEmail: 'Failed to send test email'

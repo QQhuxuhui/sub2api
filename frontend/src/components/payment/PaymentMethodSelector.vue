@@ -23,6 +23,13 @@
         ]"
         @click="method.available && emit('select', method.type)"
       >
+        <span
+          v-if="(method.discount_rate ?? 0) > 0"
+          data-testid="payment-method-discount"
+          class="pointer-events-none absolute -right-2 -top-2.5 rounded-md bg-red-600 px-2 py-0.5 text-sm font-bold leading-tight text-white shadow-sm dark:bg-red-500"
+        >
+          {{ discountBadge(method.discount_rate ?? 0, t) }}
+        </span>
         <span class="flex w-full min-w-0 items-center justify-center gap-2">
           <img :src="methodIcon(method.type)" :alt="methodLabel(method)" class="h-7 w-7 shrink-0 object-contain" />
           <span class="flex min-w-0 flex-col items-start leading-none">
@@ -31,9 +38,10 @@
             </span>
             <span
               v-if="method.fee_rate > 0"
-              class="text-[10px] tracking-wide text-gray-500 dark:text-dark-400"
+              data-testid="payment-method-fee"
+              class="mt-1 text-xs font-medium text-red-600 dark:text-red-400"
             >
-              {{ t('payment.fee') }} {{ method.fee_rate }}%
+              {{ t('payment.feeBadge', { rate: method.fee_rate }) }}
             </span>
           </span>
         </span>
@@ -46,6 +54,7 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { METHOD_ORDER, isBuiltInAlipayMethod, isBuiltInWxpayMethod } from './providerConfig'
+import { discountBadge } from './methodPricing'
 import alipayIcon from '@/assets/icons/alipay.svg'
 import wxpayIcon from '@/assets/icons/wxpay.svg'
 import stripeIcon from '@/assets/icons/stripe.svg'
@@ -57,6 +66,7 @@ export interface PaymentMethodOption {
   type: string
   display_name?: string
   fee_rate: number
+  discount_rate?: number
   available: boolean
 }
 

@@ -8663,6 +8663,65 @@
                     </p>
                   </div>
                   <div>
+                    <label class="input-label">{{
+                      t("admin.settings.payment.alipayWxpayFeeRate")
+                    }}</label>
+                    <div class="relative">
+                      <input
+                        v-model.number="form.payment_alipay_wxpay_fee_rate"
+                        data-testid="payment_alipay_wxpay_fee_rate"
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        max="100"
+                        class="input pr-8"
+                      />
+                      <span
+                        class="pointer-events-none absolute inset-y-0 right-0 flex items-center pr-3 text-gray-400"
+                        >%</span
+                      >
+                    </div>
+                    <p class="mt-0.5 text-xs text-gray-400">
+                      {{ t("admin.settings.payment.alipayWxpayFeeRateHint") }}
+                    </p>
+                  </div>
+                  <div>
+                    <label class="input-label">{{
+                      t("admin.settings.payment.usdtDiscountRate")
+                    }}</label>
+                    <div class="relative">
+                      <input
+                        v-model.number="form.payment_usdt_discount_rate"
+                        data-testid="payment_usdt_discount_rate"
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        max="20"
+                        class="input pr-8"
+                      />
+                      <span
+                        class="pointer-events-none absolute inset-y-0 right-0 flex items-center pr-3 text-gray-400"
+                        >%</span
+                      >
+                    </div>
+                    <p class="mt-0.5 text-xs text-gray-400">
+                      {{ t("admin.settings.payment.usdtDiscountRateHint") }}
+                    </p>
+                    <p
+                      v-if="(Number(form.payment_usdt_discount_rate) || 0) > 0"
+                      class="mt-1 text-xs font-medium text-primary-600 dark:text-primary-400"
+                    >
+                      {{
+                        t("admin.settings.payment.usdtDiscountPreview", {
+                          pay: discountedAmount(
+                            100,
+                            Number(form.payment_usdt_discount_rate) || 0,
+                          ),
+                        })
+                      }}
+                    </p>
+                  </div>
+                  <div>
                     <label class="input-label"
                       >{{ t("admin.settings.payment.orderTimeout") }}
                       <span class="text-red-500">*</span></label
@@ -9462,6 +9521,7 @@
 </template>
 
 <script setup lang="ts">
+import { discountedAmount } from "@/components/payment/methodPricing";
 import { ref, reactive, computed, onMounted, watch } from "vue";
 import { listPlatformIds } from "@/constants/platformCatalog";
 import { useI18n } from "vue-i18n";
@@ -10344,6 +10404,8 @@ const form = reactive<SettingsForm>({
   payment_balance_recharge_multiplier: 1,
   payment_subscription_usd_to_cny_rate: 0,
   payment_recharge_fee_rate: 0,
+  payment_alipay_wxpay_fee_rate: 0,
+  payment_usdt_discount_rate: 0,
   payment_recharge_bonus_tiers: [],
   payment_recharge_bonus_mode: "bonus",
   payment_recharge_bonus_notice: "",
@@ -11920,6 +11982,11 @@ const siteBillingModeHint = computed(() =>
 );
 
 async function saveSettings() {
+  // 渠道保存后会自动调用这里，绕过按钮的禁用；设置没加载成功时表单是默认值，不能写回去。
+  if (loading.value || loadFailed.value) {
+    appStore.showError(t("admin.settings.notLoadedCannotSave"));
+    return;
+  }
   saving.value = true;
   try {
     const normalizedTableDefaultPageSize = Math.floor(
@@ -12326,6 +12393,10 @@ async function saveSettings() {
       payment_subscription_usd_to_cny_rate:
         Number(form.payment_subscription_usd_to_cny_rate) || 0,
       payment_recharge_fee_rate: Number(form.payment_recharge_fee_rate) || 0,
+      payment_alipay_wxpay_fee_rate:
+        Number(form.payment_alipay_wxpay_fee_rate) || 0,
+      payment_usdt_discount_rate:
+        Number(form.payment_usdt_discount_rate) || 0,
       payment_recharge_bonus_tiers: sanitizeRechargeBonusTiersForSubmit(
         form.payment_recharge_bonus_tiers,
       ),

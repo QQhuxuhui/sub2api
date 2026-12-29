@@ -35,7 +35,7 @@ func rechargeBonusConfigForPaymentType(cfg *PaymentConfig, paymentType string) *
 
 // balanceOrderAmounts 计算余额充值订单的到账金额、实付基数与赠送额。
 // 阈值按支付金额命中。赠金模式：到账 = 基数 + 赠送；折扣模式：到账 = 基数，实付基数按折扣减少。
-// USDT 不参与充值优惠（U4）：实付基数 = 输入金额、赠送额恒为 0。
+// USDT 不参与充值优惠阶梯（U4，专属折扣另见 payment_method_pricing.go）：实付基数 = 输入金额、赠送额恒为 0。
 func balanceOrderAmounts(cfg *PaymentConfig, paymentType string, amount float64, currency string) (orderAmount, limitAmount, bonusAmount float64) {
 	quote := quoteRechargeBonus(rechargeBonusConfigForPaymentType(cfg, paymentType), amount, currency)
 	return quote.Credited, quote.PayBase, quote.Bonus
@@ -47,6 +47,9 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 	}
 	if normalized := NormalizeVisibleMethod(req.PaymentType); normalized != "" {
 		req.PaymentType = normalized
+	}
+	if req.OrderType == payment.OrderTypeSubscription && req.PaymentType == payment.TypeUSDT {
+		return nil, errUSDTBalanceOnly()
 	}
 	cfg, err := s.configService.GetPaymentConfig(ctx)
 	if err != nil {
@@ -72,7 +75,6 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 	if s.notificationEmailService != nil {
 		s.notificationEmailService.RememberRecipientLocale(ctx, req.UserID, user.Email, req.Locale)
 	}
-	feeRate := cfg.RechargeFeeRate
 	methodCurrency := payment.DefaultPaymentCurrency
 	if s.configService != nil {
 		methodCurrency, err = s.configService.ValidateMethodCurrencyConsistency(ctx, req.PaymentType)
@@ -89,11 +91,12 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 	} else if req.OrderType == payment.OrderTypeBalance {
 		orderAmount, limitAmount, bonusAmount = balanceOrderAmounts(cfg, req.PaymentType, req.Amount, methodCurrency)
 	}
-	payAmountStr, payAmount, err := calculateCreateOrderPayAmountForOrderType(limitAmount, feeRate, methodCurrency, req.OrderType, cfg.SubscriptionUSDToCNYRate)
+	chargeAmount := limitAmount
+	price, err := priceForMethod(cfg, req.PaymentType, methodCurrency, req.OrderType, chargeAmount)
 	if err != nil {
 		return nil, err
 	}
-	sel, err := s.selectCreateOrderInstance(ctx, req, cfg, payAmount)
+	sel, err := s.selectCreateOrderInstance(ctx, req, cfg, price.pay)
 	if err != nil {
 		return nil, err
 	}
@@ -105,13 +108,18 @@ func (s *PaymentService) CreateOrder(ctx context.Context, req CreateOrderRequest
 		selectedCurrency = paymentProviderConfigCurrency(sel.ProviderKey, sel.Config)
 	}
 	if selectedCurrency != methodCurrency {
-		payAmountStr, payAmount, err = calculateCreateOrderPayAmountForOrderType(limitAmount, feeRate, selectedCurrency, req.OrderType, cfg.SubscriptionUSDToCNYRate)
+		price, err = priceForMethod(cfg, req.PaymentType, selectedCurrency, req.OrderType, chargeAmount)
 		if err != nil {
 			return nil, err
 		}
 	}
+	limitAmount = price.base
+	feeRate, payAmountStr, payAmount := price.feeRate, price.payStr, price.pay
 	if err := validateSelectedCreateOrderAmountCurrency(payAmountStr, sel); err != nil {
 		return nil, err
+	}
+	if req.OrderType == payment.OrderTypeBalance && effectiveUSDTDiscountRate(cfg, req.PaymentType) > 0 {
+		bonusAmount = usdtDiscountBonus(cfg, chargeAmount, price.base)
 	}
 	oauthResp, err := s.maybeBuildWeChatOAuthRequiredResponseForSelection(ctx, req, limitAmount, payAmount, feeRate, sel)
 	if err != nil {

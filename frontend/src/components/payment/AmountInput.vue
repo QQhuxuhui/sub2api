@@ -55,14 +55,14 @@
       </label>
       <div class="relative">
         <span class="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 dark:text-dark-500">
-          $
+          {{ unit }}
         </span>
         <input
           type="text"
           inputmode="decimal"
           :value="customText"
           :placeholder="placeholderText"
-          class="input w-full py-3 pl-8 pr-4"
+          :class="['input w-full py-3 pr-4', unit.length > 1 ? 'pl-16' : 'pl-8']"
           @input="handleInput"
         />
       </div>
@@ -76,6 +76,7 @@ import { useI18n } from 'vue-i18n'
 import type { RechargeBonusTier } from '@/types/payment'
 import { formatRechargeBonusNumber, quoteRechargeBonus, type RechargeBonusMode } from '@/utils/rechargeBonus'
 import { formatPaymentAmount } from './currency'
+import { payWithFee } from './methodPricing'
 
 const props = withDefaults(defineProps<{
   amounts?: number[]
@@ -90,6 +91,10 @@ const props = withDefaults(defineProps<{
   multiplier?: number
   /** 支付币种（折扣模式第二行实付金额的币种与精度） */
   currency?: string
+  /** 输入框前缀，提示填写金额的单位 */
+  unit?: string
+  /** 选中方式的手续费率，折扣模式第二行显示含费实付 */
+  feeRate?: number
 }>(), {
   amounts: () => [10, 20, 50, 100, 200, 500, 1000, 2000, 5000],
   min: 0,
@@ -98,6 +103,8 @@ const props = withDefaults(defineProps<{
   bonusMode: 'bonus',
   multiplier: 1,
   currency: undefined,
+  unit: '$',
+  feeRate: 0,
 })
 
 const emit = defineEmits<{
@@ -141,7 +148,7 @@ function badgeText(amt: number): string {
 function secondLine(amt: number): string {
   const quote = quoteFor(amt)
   if (props.bonusMode === 'discount') {
-    return t('payment.rechargeBonus.payShort', { amount: formatPaymentAmount(quote.payBase, props.currency) })
+    return t('payment.rechargeBonus.payShort', { amount: formatPaymentAmount(payWithFee(quote.payBase, props.feeRate, currencyDigits()), props.currency) })
   }
   return t('payment.rechargeBonus.creditedShort', { amount: '$' + quote.credited.toFixed(2) })
 }
@@ -183,6 +190,9 @@ function handleInput(e: Event) {
 watch(() => props.modelValue, (v) => {
   if (v !== null && String(v) !== customText.value) {
     customText.value = String(v)
+  } else if (v === null && parseFloat(customText.value) > 0) {
+    // 外部清空金额（切换到无法换算的方式）；用户正在输入的 "0." 不受影响
+    customText.value = ''
   }
 }, { immediate: true })
 </script>
