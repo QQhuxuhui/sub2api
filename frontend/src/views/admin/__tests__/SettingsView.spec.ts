@@ -1397,6 +1397,39 @@ describe("admin SettingsView payment visible method controls", () => {
     if (!loaded) expect(showError).toHaveBeenLastCalledWith("admin.settings.notLoadedCannotSave");
   });
 
+  it("submits method pricing only when edited so a stale page cannot overwrite it", async () => {
+    // 本页加载到的是 0；之后别处保存了 5 和 2，后端返回最新值。
+    const latest: Record<string, unknown> = { payment_alipay_wxpay_fee_rate: 5, payment_usdt_discount_rate: 2 };
+    updateSettings.mockImplementation(async (payload) => ({
+      ...baseSettingsResponse,
+      ...Object.assign(latest, JSON.parse(JSON.stringify(payload))),
+    }));
+    createProvider.mockResolvedValue({ data: {} });
+    const wrapper = mountView();
+    await flushPromises();
+    await openPaymentTab(wrapper);
+
+    wrapper
+      .findComponent({ name: "PaymentProviderDialog" })
+      .vm.$emit("save", { provider_key: "easypay", name: "pay", enabled: false, supported_types: [] });
+    await flushPromises();
+    expect(updateSettings).toHaveBeenCalledTimes(1);
+    expect(updateSettings.mock.calls[0]![0]).not.toHaveProperty("payment_alipay_wxpay_fee_rate");
+    expect(updateSettings.mock.calls[0]![0]).not.toHaveProperty("payment_usdt_discount_rate");
+    const fee = wrapper.get<HTMLInputElement>('[data-testid="payment_alipay_wxpay_fee_rate"]');
+    expect(fee.element.value).toBe("5");
+
+    await fee.setValue("0");
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings.mock.calls[1]![0]).toMatchObject({ payment_alipay_wxpay_fee_rate: 0 });
+    expect(updateSettings.mock.calls[1]![0]).not.toHaveProperty("payment_usdt_discount_rate");
+
+    await wrapper.find("form").trigger("submit.prevent");
+    await flushPromises();
+    expect(updateSettings.mock.calls[2]![0]).not.toHaveProperty("payment_alipay_wxpay_fee_rate");
+  });
+
   it("renders advanced scheduler copy as local experimental gateway policy", async () => {
     const wrapper = mountView();
 
