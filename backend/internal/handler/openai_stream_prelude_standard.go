@@ -282,9 +282,15 @@ func (s *openAIStreamPreludeStandard) rewrite(frame []byte) (out []byte, real bo
 		}
 	}
 	if dataLines == 0 {
+		if eventType == "keepalive" {
+			return nil, false // no event to a client without data
+		}
 		return frame, false
 	}
 	if trimmed := bytes.TrimSpace(payload); len(trimmed) == 0 || trimmed[0] != '{' || !gjson.ValidBytes(payload) {
+		if eventType == "keepalive" {
+			return s.event(s.early), false
+		}
 		return frame, true
 	}
 	if dataLines > 1 {

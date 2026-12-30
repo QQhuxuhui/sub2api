@@ -259,6 +259,50 @@ func TestStandardOpening_OddEvents(t *testing.T) {
 	require.NotContains(t, body, "resp_up")
 }
 
+// A keepalive is one by its event line alone, whatever its data is: it goes out
+// as the group's early event and is not taken for output.
+func TestStandardOpening_KeepaliveWithOddData(t *testing.T) {
+	old := openAIStreamPreludeHeartbeat
+	openAIStreamPreludeHeartbeat = 10 * time.Millisecond
+	t.Cleanup(func() { openAIStreamPreludeHeartbeat = old })
+	for _, data := range []string{"data: ping\n", "data:\n", "data: null\n", "data: {}\n", "data: {\"type\":\"keepalive\"}\n", ""} {
+		for _, size := range []int{1, 7, 1 << 20} {
+			frame := "event: keepalive\n" + data + "\n"
+			body := serveStandard(t, func(c *gin.Context) {
+				w := standardWriter(t, c)
+				req := preludeTestRequest(false)
+				req.standard = true
+				w.arm(req, "response.custom", 1, time.Time{})
+				c.Header("Content-Type", "text/event-stream")
+				for rest := frame; rest != ""; {
+					n := min(size, len(rest))
+					_, err := c.Writer.WriteString(rest[:n])
+					require.NoError(t, err)
+					rest = rest[n:]
+				}
+				require.Equal(t, len(frame), c.Writer.Size())
+				beats := func() int { w.mu.Lock(); defer w.mu.Unlock(); return w.heartbeats }
+				w.mu.Lock()
+				output := w.output
+				w.mu.Unlock()
+				require.False(t, output, "%q", data)
+				n := beats()
+				require.Eventually(t, func() bool { return beats() > n }, time.Second, time.Millisecond, "%q stopped the repeats", data)
+				_, _ = c.Writer.WriteString("data: {\"type\":\"response.completed\",\"response\":{}}\n\n")
+			})
+			require.NotContains(t, body, "keepalive", "%q", data)
+			events := parseSSE(t, body)
+			for i, e := range events {
+				require.EqualValues(t, i, e.Get("sequence_number").Int(), body)
+				if i > 1 && i < len(events)-1 {
+					require.Equal(t, "response.custom", e.Get("type").String(), body)
+				}
+			}
+			require.Equal(t, "response.completed", events[len(events)-1].Get("type").String())
+		}
+	}
+}
+
 func TestStandardOpening_KeepalivesBeforeTheMoment(t *testing.T) {
 	keepalive := []string{"event: keepalive\n", "data: {}\n", "\n"} // typed by its event line only
 	real := "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_up\"}}\n\n"
