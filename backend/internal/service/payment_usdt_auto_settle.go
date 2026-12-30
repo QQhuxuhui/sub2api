@@ -359,6 +359,10 @@ func recordAutoSettleSkip(ctx context.Context, s *PaymentService, t *autoSettleT
 	defer cancel()
 	slog.Warn("[USDTAutoSettle] transfer needs manual settlement", "tx", t.hash, "amount", t.amount.String(), "reason", d.reason, "orders", d.orderIDs)
 	for _, id := range d.orderIDs {
+		// A restart rescans recent blocks; report each transfer once.
+		if reported, err := autoSettleSkipExists(ctx, s.entClient, id, t.hash); err == nil && reported {
+			continue
+		}
 		s.writeAuditLog(ctx, id, auditActionAutoSkipped, autoSettleOperator, map[string]any{
 			"txHash":         t.hash,
 			"network":        t.network,
@@ -442,7 +446,8 @@ func (p *autoSettlePass) decide(ctx context.Context, q *autoSettleQueue, hashes 
 	decisions := make(map[string]autoSettleDecision, len(hashes))
 	chosen := map[string]*autoSettleAttribution{}
 	byOrder := map[int64][]string{}
-	var undecided []*autoSettleTransfer
+	// Transfers without a verdict of their own may still pay a chosen order.
+	var open []string
 	for _, h := range hashes {
 		c, decision := p.attribute(ctx, q.transfers[h])
 		if c != nil {
@@ -451,8 +456,8 @@ func (p *autoSettlePass) decide(ctx context.Context, q *autoSettleQueue, hashes 
 			continue
 		}
 		decisions[h] = decision
-		if decision.kind == autoSettleRetry && decision.reason != "" {
-			undecided = append(undecided, q.transfers[h])
+		if decision.kind != autoSettleDrop {
+			open = append(open, h)
 		}
 	}
 	for _, h := range hashes {
@@ -464,8 +469,8 @@ func (p *autoSettlePass) decide(ctx context.Context, q *autoSettleQueue, hashes 
 			decisions[h] = skipDecision("MULTIPLE_TRANSFERS", "several transfers match this order: "+strings.Join(rivals, ", "), c.order.ID)
 			continue
 		}
-		if other := undecidedRival(undecided, c.autoSettleCandidate); other != "" {
-			decisions[h] = retryDecision("transfer "+other+" could not be checked and may pay the same order", c.order.ID)
+		if rival := rivalDecision(q, open, decisions, c.autoSettleCandidate); rival != nil {
+			decisions[h] = *rival
 			continue
 		}
 		if obstacle := p.obstacle(ctx, q.transfers[h], c); obstacle != nil {
@@ -477,13 +482,28 @@ func (p *autoSettlePass) decide(ctx context.Context, q *autoSettleQueue, hashes 
 	return decisions
 }
 
-func undecidedRival(undecided []*autoSettleTransfer, c autoSettleCandidate) string {
-	for _, t := range undecided {
-		if inAutoSettleWindow(c.order, t) && withinAutoSettleTolerance(t.amount, c.expected) {
-			return t.hash
+// rivalDecision holds an order back while another transfer that fits it is
+// undecided, and disputes it when that transfer was given to an admin.
+func rivalDecision(q *autoSettleQueue, open []string, decisions map[string]autoSettleDecision, c autoSettleCandidate) *autoSettleDecision {
+	var wait *autoSettleDecision
+	for _, h := range open {
+		t := q.transfers[h]
+		if !inAutoSettleWindow(c.order, t) || !withinAutoSettleTolerance(t.amount, c.expected) {
+			continue
+		}
+		if decisions[h].kind == autoSettleSkip {
+			d := skipDecision("MULTIPLE_TRANSFERS", "transfer "+h+" needs an admin and may pay the same order", c.order.ID)
+			return &d
+		}
+		d := retryDecision("", c.order.ID)
+		if decisions[h].reason != "" {
+			d = retryDecision("transfer "+h+" could not be checked and may pay the same order", c.order.ID)
+		}
+		if wait == nil || d.reason != "" {
+			wait = &d
 		}
 	}
-	return ""
+	return wait
 }
 
 // autoSettleAttribution is the order a transfer pays, with what was read to

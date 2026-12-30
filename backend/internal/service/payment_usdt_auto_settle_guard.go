@@ -3,10 +3,12 @@ package service
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/ent/paymentauditlog"
 	"github.com/Wei-Shaw/sub2api/ent/paymentorder"
 	"github.com/Wei-Shaw/sub2api/ent/paymenttransactionclaim"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
@@ -25,22 +27,31 @@ const (
 // gatewayConflict looks for a gateway order of somebody else, on any site
 // sharing the address, that could own the transfer.
 func (p *autoSettlePass) gatewayConflict(t *autoSettleTransfer, candidates []autoSettleCandidate, chosen autoSettleCandidate, gatewayOrders []payment.GatewayOrder) *autoSettleDecision {
-	ours := map[string]struct{}{}
-	mark := func(o *dbent.PaymentOrder) {
-		ours[strings.TrimSpace(o.PaymentTradeNo)] = struct{}{}
-		ours[strings.TrimSpace(o.OutTradeNo)] = struct{}{}
+	ours, siblings := map[string]struct{}{}, map[string]struct{}{}
+	mark := func(refs map[string]struct{}, o *dbent.PaymentOrder) {
+		refs[strings.TrimSpace(o.PaymentTradeNo)] = struct{}{}
+		refs[strings.TrimSpace(o.OutTradeNo)] = struct{}{}
 	}
 	for _, c := range candidates {
-		mark(c.order)
+		if c.order.ID == chosen.order.ID {
+			mark(ours, c.order)
+		} else {
+			mark(siblings, c.order)
+		}
 	}
 	// Orders this site created after the transfer cannot have been paid by it.
 	for _, o := range p.all {
 		if !createdBeforeTransfer(o, t) {
-			mark(o)
+			mark(ours, o)
 		}
 	}
 	for _, g := range gatewayOrders {
 		if isGatewayOrderOf(g, ours) || g.CreatedAt.After(t.blockTime.Add(manualSettleClockSkew)) {
+			continue
+		}
+		// The payer's other unpaid orders already lost to the chosen one, but one
+		// the gateway calls paid may have been paid by this transfer.
+		if g.Status != payment.GatewayOrderPaid && isGatewayOrderOf(g, siblings) {
 			continue
 		}
 		switch g.Status {
@@ -115,6 +126,16 @@ func gatewayEvidenceProblem(t *autoSettleTransfer, c autoSettleCandidate, gatewa
 // ownerless transfer arrives would otherwise be credited. Each payer can only
 // hold their latest order, for a short time, and must have paid before.
 func (p *autoSettlePass) ambushGuard(ctx context.Context, t *autoSettleTransfer, c autoSettleCandidate) *autoSettleDecision {
+	// Once an order went to an admin it stays there, also after a restart.
+	disputed, err := autoSettleSkipExists(ctx, p.svc.entClient, c.order.ID, "")
+	if err != nil {
+		d := retryDecision("audit lookup failed: "+err.Error(), c.order.ID)
+		return &d
+	}
+	if disputed {
+		d := skipDecision("ALREADY_MANUAL", "an earlier transfer already sent this order to an admin", c.order.ID)
+		return &d
+	}
 	created := c.order.CreatedAt.Truncate(time.Second)
 	for _, o := range p.all {
 		if o.ID != c.order.ID && o.UserID == c.order.UserID && createdBeforeTransfer(o, t) && !o.CreatedAt.Truncate(time.Second).Before(created) {
@@ -149,6 +170,18 @@ func (p *autoSettlePass) ambushGuard(ctx context.Context, t *autoSettleTransfer,
 		return &d
 	}
 	return nil
+}
+
+// autoSettleSkipExists reports whether the order was already left to an admin,
+// because of the given transfer or, with an empty hash, of any.
+func autoSettleSkipExists(ctx context.Context, client *dbent.Client, orderID int64, hash string) (bool, error) {
+	q := client.PaymentAuditLog.Query().Where(
+		paymentauditlog.OrderIDEQ(strconv.FormatInt(orderID, 10)), paymentauditlog.ActionEQ(auditActionAutoSkipped),
+	)
+	if hash != "" {
+		q = q.Where(paymentauditlog.DetailContains(`"txHash":"` + hash + `"`))
+	}
+	return q.Exist(ctx)
 }
 
 // rejectReviewPending fails when the order holds a gateway confirmation an

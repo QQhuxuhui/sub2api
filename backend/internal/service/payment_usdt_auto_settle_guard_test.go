@@ -234,6 +234,83 @@ func TestAutoSettleLateSecondTransferStillDisputesTheOrder(t *testing.T) {
 	}
 }
 
+// Giving an order to an admin is remembered across restarts, even when the
+// rescan only reaches the second transfer.
+func TestAutoSettleDisputedOrderStaysManualAfterRestart(t *testing.T) {
+	f := newAutoSettleFixture(t)
+	f.scanner.head = 10000
+	o := f.order("a@example.com", OrderStatusExpired, "trade-a", "150", "150", f.now.Add(-30*time.Minute))
+	f.transfer(txHash("0a"), "150", f.now.Add(-26*time.Minute), 5000)
+	f.transfer(txHash("0b"), "150", f.now.Add(-25*time.Minute), 9000)
+	require.Equal(t, 0, f.run())
+	require.Len(t, f.audits(o.ID, auditActionAutoSkipped), 2)
+
+	f.restart()
+	require.Equal(t, 0, f.run())
+	require.Len(t, f.audits(o.ID, auditActionAutoSkipped), 2, "a rescan reports nothing twice")
+
+	f.scanner.head = 12000
+	f.restart()
+	require.Equal(t, 0, f.run())
+	require.Equal(t, OrderStatusExpired, f.reload(o.ID).Status)
+	require.Zero(t, f.userRepo.getByIDUser.Balance)
+	require.Len(t, f.audits(o.ID, auditActionAutoSkipped), 2)
+}
+
+func TestAutoSettleOpenRivalHoldsTheOrderBack(t *testing.T) {
+	setup := func(t *testing.T) (f *autoSettleFixture, a, b *dbent.PaymentOrder) {
+		f = newAutoSettleFixture(t)
+		start := f.now.Add(-11 * time.Minute)
+		a = f.order("a@example.com", OrderStatusExpired, "trade-a", "150", "150", start)
+		b = f.order("b@example.com", OrderStatusPending, "trade-b", "150", "150", start.Add(6*time.Minute))
+		f.transfer(txHash("0a"), "150", start.Add(3*time.Minute), 900)
+		f.transfer(txHash("0b"), "150", start.Add(7*time.Minute), 901)
+		require.Equal(t, 0, f.run(), "the second transfer may be this order's too")
+		require.Empty(t, f.audits(a.ID, auditActionAutoSkipped))
+		return f, a, b
+	}
+	t.Run("rival falls back to the same order", func(t *testing.T) {
+		f, a, b := setup(t)
+		require.NoError(t, f.client.PaymentOrder.UpdateOneID(b.ID).SetStatus(OrderStatusCompleted).Exec(context.Background()))
+		f.provider.gateway = []payment.GatewayOrder{{TradeNo: "trade-b", Status: payment.GatewayOrderPaid, TxHash: txHash("0c"), ActualAmount: decimal.NewFromInt(150), CreatedAt: b.CreatedAt}}
+		f.advance(6 * time.Minute)
+		require.Equal(t, 0, f.run())
+		require.Len(t, f.audits(a.ID, auditActionAutoSkipped), 2)
+	})
+	t.Run("rival is ambiguous", func(t *testing.T) {
+		f, a, b := setup(t)
+		f.expire(b)
+		require.Equal(t, 0, f.run())
+		require.Len(t, f.audits(a.ID, auditActionAutoSkipped), 2)
+	})
+	t.Run("rival belonged to the other order", func(t *testing.T) {
+		f, a, b := setup(t)
+		require.NoError(t, f.client.PaymentOrder.UpdateOneID(b.ID).SetStatus(OrderStatusCompleted).Exec(context.Background()))
+		f.provider.gateway = []payment.GatewayOrder{{TradeNo: "trade-b", Status: payment.GatewayOrderPaid, TxHash: txHash("0b"), ActualAmount: decimal.NewFromInt(150), CreatedAt: b.CreatedAt}}
+		f.advance(6 * time.Minute)
+		require.Equal(t, 1, f.run())
+		require.Equal(t, OrderStatusCompleted, f.reload(a.ID).Status)
+	})
+}
+
+func TestAutoSettlePaidSiblingOrderCompetes(t *testing.T) {
+	for name, tc := range map[string]struct {
+		hash     string
+		conflict bool
+	}{"no hash": {"", true}, "truncated hash": {"0xbeef", true}, "another transfer": {txHash("0c"), false}} {
+		t.Run(name, func(t *testing.T) {
+			f, o := expiredOrderAndTransfer(t)
+			older := f.order("a@example.com", OrderStatusCancelled, "trade-old", "150", "150", f.now.Add(-34*time.Minute))
+			f.provider.gateway = []payment.GatewayOrder{{TradeNo: "trade-old", Status: payment.GatewayOrderPaid, TxHash: tc.hash, ActualAmount: decimal.NewFromInt(150), CreatedAt: older.CreatedAt}}
+			if tc.conflict {
+				f.requireSkip(o, "GATEWAY_ORDER_CONFLICT")
+			} else {
+				require.Equal(t, 1, f.run())
+			}
+		})
+	}
+}
+
 func TestAutoSettleTwoOrdersTwoTransfers(t *testing.T) {
 	t.Run("pay, order again, pay", func(t *testing.T) {
 		f := newAutoSettleFixture(t)
