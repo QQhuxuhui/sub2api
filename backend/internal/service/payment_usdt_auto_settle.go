@@ -52,6 +52,9 @@ const (
 	// A transfer is re-evaluated (order still open, gateway or RPC hiccups)
 	// until it is this old on chain; after that only an admin settles it.
 	autoSettleTransferTTL = 3 * time.Hour
+	// Past that it can no longer be credited, but it still counts as a rival for
+	// younger transfers to the same order, so it is kept for one order window.
+	autoSettleRivalTTL = autoSettleTransferTTL + autoSettleGatewayLookback
 	// Public BSC nodes serve logs for about an hour; never start further back.
 	autoSettleMaxCatchUpBlocks = 6000
 	autoSettleScanChunk        = 2000
@@ -304,7 +307,7 @@ func (q *autoSettleQueue) add(now time.Time, network string, addresses []string,
 		if _, queued := q.transfers[hash]; queued {
 			continue
 		}
-		if !now.Before(tr.BlockTime.Add(autoSettleTransferTTL)) {
+		if !now.Before(tr.BlockTime.Add(autoSettleRivalTTL)) {
 			continue
 		}
 		if t, ok := batch[hash]; ok {
@@ -335,7 +338,8 @@ func (q *autoSettleQueue) add(now time.Time, network string, addresses []string,
 }
 
 // expire gives up on transfers that stayed undecided too long, leaving a trace
-// on the orders they may belong to.
+// on the orders they may belong to. One that never got as far as naming an
+// order stays, so that the coming pass can still compare it with the others.
 func (a *usdtAutoSettler) expire(ctx context.Context, s *PaymentService) {
 	now := a.now()
 	for _, q := range a.queues {
@@ -343,13 +347,13 @@ func (a *usdtAutoSettler) expire(ctx context.Context, s *PaymentService) {
 			if now.Before(t.deadline()) {
 				continue
 			}
-			slog.Warn("[USDTAutoSettle] transfer left unsettled", "tx", h, "amount", t.amount.String(), "reason", t.lastReason)
 			switch {
 			case t.unrecorded != nil:
 				q.giveToAdmin(ctx, s, t, *t.unrecorded)
 			case t.lastReason != "" && len(t.lastOrders) > 0:
 				q.giveToAdmin(ctx, s, t, skipDecision("RETRY_TIMED_OUT", t.lastReason, t.lastOrders...))
-			default:
+			case !now.Before(t.blockTime.Add(autoSettleRivalTTL)):
+				slog.Warn("[USDTAutoSettle] transfer left unsettled", "tx", h, "amount", t.amount.String())
 				delete(q.transfers, h)
 			}
 		}
@@ -546,13 +550,14 @@ type autoSettleAttribution struct {
 // attribute finds the one order a transfer pays. It returns either that order
 // or the decision to take without one.
 func (p *autoSettlePass) attribute(ctx context.Context, t *autoSettleTransfer) (*autoSettleAttribution, autoSettleDecision) {
+	// First: the verdict may name other orders than the one that got the hash.
+	if t.unrecorded != nil {
+		return nil, *t.unrecorded
+	}
 	if usedBy, err := p.svc.orderUsingTxHash(ctx, t.hash); err != nil {
 		return nil, retryDecision("claim lookup failed: " + err.Error())
 	} else if usedBy != "" {
 		return nil, autoSettleDecision{kind: autoSettleDrop}
-	}
-	if t.unrecorded != nil {
-		return nil, *t.unrecorded
 	}
 
 	candidates, undecided := p.candidates(ctx, t)
@@ -612,6 +617,10 @@ func (p *autoSettlePass) attribute(ctx context.Context, t *autoSettleTransfer) (
 
 // obstacle reports why an attributed transfer may not be credited, or nil.
 func (p *autoSettlePass) obstacle(ctx context.Context, t *autoSettleTransfer, a *autoSettleAttribution) *autoSettleDecision {
+	if !p.now().Before(t.deadline()) {
+		d := skipDecision("RETRY_TIMED_OUT", "not settled within three hours of the transfer", a.order.ID)
+		return &d
+	}
 	if decision := p.gatewayConflict(t, a.candidates, a.autoSettleCandidate, a.gatewayOrders); decision != nil {
 		return decision
 	}

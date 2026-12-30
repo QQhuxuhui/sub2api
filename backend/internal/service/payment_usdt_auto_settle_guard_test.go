@@ -408,6 +408,86 @@ func TestAutoSettleTimedOutRivalStillDisputesTheOrder(t *testing.T) {
 	require.Contains(t, logs[1].Detail, "ALREADY_MANUAL")
 }
 
+// Both transfers were seen but not judged before the chain node went away; it
+// comes back when only the younger one is still within its three hours.
+func TestAutoSettleExpiredTransferStillCountsAsRival(t *testing.T) {
+	for _, seen := range []bool{true, false} {
+		t.Run(fmt.Sprintf("seen before the outage %t", seen), func(t *testing.T) {
+			f := newAutoSettleFixture(t)
+			start := f.now
+			o := f.order("a@example.com", OrderStatusPending, "trade-a", "150", "150", start)
+			if !seen {
+				require.Equal(t, 0, f.run())
+				f.scanner.head = 1100
+			}
+			block := f.scanner.head - 60
+			f.transfer(txHash("0a"), "150", start.Add(time.Minute), block)
+			f.transfer(txHash("0b"), "150", start.Add(6*time.Minute), block+1)
+			f.now = start.Add(7 * time.Minute)
+			if seen {
+				require.Equal(t, 0, f.run())
+				require.Len(t, f.queue().transfers, 2)
+			}
+			f.expire(o)
+			f.now = start.Add(182 * time.Minute)
+			require.Equal(t, 0, f.run())
+			require.Equal(t, OrderStatusExpired, f.reload(o.ID).Status)
+			logs := f.audits(o.ID, auditActionAutoSkipped)
+			require.Len(t, logs, 2)
+			require.Contains(t, logs[0].Detail, "MULTIPLE_TRANSFERS")
+			require.Empty(t, f.queue().transfers)
+		})
+	}
+	t.Run("alone it is only reported", func(t *testing.T) {
+		f, o := expiredOrderAndTransfer(t)
+		f.advance(3 * time.Hour)
+		f.requireSkip(o, "RETRY_TIMED_OUT")
+	})
+	t.Run("and is forgotten in the end", func(t *testing.T) {
+		f := newAutoSettleFixture(t)
+		f.order("a@example.com", OrderStatusPending, "trade-a", "150", "150", f.now)
+		f.transfer(txHash("0a"), "150", f.now.Add(time.Minute), 900)
+		f.advance(2 * time.Minute)
+		require.Equal(t, 0, f.run())
+		require.Len(t, f.queue().transfers, 1)
+		f.advance(6 * time.Hour)
+		f.svc.usdtAutoSettler.expire(context.Background(), f.svc)
+		require.Empty(t, f.queue().transfers)
+	})
+}
+
+// An admin giving the hash to one of the orders does not free the other.
+func TestAutoSettleUnrecordedVerdictOutlivesAClaim(t *testing.T) {
+	f := newAutoSettleFixture(t)
+	created := f.now.Add(-30 * time.Minute)
+	a := f.order("a@example.com", OrderStatusExpired, "trade-a", "150", "150", created)
+	b := f.order("b@example.com", OrderStatusExpired, "trade-b", "154", "154", created)
+	broken := true
+	f.client.PaymentAuditLog.Use(func(next dbent.Mutator) dbent.Mutator {
+		return dbent.MutateFunc(func(ctx context.Context, m dbent.Mutation) (dbent.Value, error) {
+			action, _ := m.Field("action")
+			if id, _ := m.Field("order_id"); broken && action == auditActionAutoSkipped && id == fmt.Sprint(a.ID) {
+				return nil, errors.New("database unavailable")
+			}
+			return next.Mutate(ctx, m)
+		})
+	})
+	f.transfer(txHash("0a"), "152", created.Add(3*time.Minute), 900)
+	require.Equal(t, 0, f.run())
+	require.Len(t, f.audits(b.ID, auditActionAutoSkipped), 1)
+	require.Empty(t, f.audits(a.ID, auditActionAutoSkipped))
+
+	broken = false
+	require.NoError(t, f.client.PaymentTransactionClaim.Create().SetTxHash(txHash("0a")[2:]).SetOrderID(b.ID).
+		SetSource(claimSourceManual).Exec(context.Background()))
+	require.NoError(t, f.client.PaymentOrder.UpdateOneID(b.ID).SetStatus(OrderStatusCompleted).Exec(context.Background()))
+	f.transfer(txHash("0b"), "149.93", created.Add(4*time.Minute), 1001)
+	f.scanner.head = 1100
+	require.Equal(t, 0, f.run())
+	require.Equal(t, OrderStatusExpired, f.reload(a.ID).Status)
+	require.Len(t, f.audits(a.ID, auditActionAutoSkipped), 2)
+}
+
 // The audit line is the only lasting record of the verdict, so a failed write
 // must neither lose it nor let another transfer through.
 func TestAutoSettleVerdictSurvivesFailedAuditWrites(t *testing.T) {
