@@ -22,6 +22,7 @@ const (
 	// Later payments are still matched, to detect ambiguity, but need an admin.
 	autoSettleMaxPayDelay = 20 * time.Minute
 	reviewPendingReason   = "REVIEW_PENDING"
+	settleDeadlineReason  = "SETTLE_DEADLINE_PASSED"
 )
 
 // gatewayConflict looks for a gateway order of somebody else, on any site
@@ -182,6 +183,15 @@ func autoSettleSkipExists(ctx context.Context, client *dbent.Client, orderID int
 		q = q.Where(paymentauditlog.DetailContains(`"txHash":"` + hash + `"`))
 	}
 	return q.Exist(ctx)
+}
+
+// rejectExpired fails once a settlement ran past its deadline, e.g. while
+// waiting for the settlement lock. Without a deadline it never does.
+func (cs chainSettlement) rejectExpired() error {
+	if cs.expired != nil && cs.expired() {
+		return infraerrors.Conflict(settleDeadlineReason, "the settlement deadline passed")
+	}
+	return nil
 }
 
 // rejectReviewPending fails when the order holds a gateway confirmation an

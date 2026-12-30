@@ -559,6 +559,135 @@ func TestAutoSettleReceiptMustEqualTheScan(t *testing.T) {
 	}
 }
 
+// The verdict names an order whose quote was unreadable at the time; that the
+// amount turns out not to fit does not release it.
+func TestAutoSettleUnrecordedVerdictBindsOrdersOfAnotherAmount(t *testing.T) {
+	f := newAutoSettleFixture(t)
+	start := f.now.Add(-20 * time.Minute)
+	o := f.order("a@example.com", OrderStatusExpired, "trade-a", "150", "150", start)
+	quote := f.provider.targets["trade-a"]
+	delete(f.provider.targets, "trade-a")
+	broken := true
+	f.client.PaymentAuditLog.Use(func(next dbent.Mutator) dbent.Mutator {
+		return dbent.MutateFunc(func(ctx context.Context, m dbent.Mutation) (dbent.Value, error) {
+			if action, _ := m.Field("action"); broken && action == auditActionAutoSkipped {
+				return nil, errors.New("database unavailable")
+			}
+			return next.Mutate(ctx, m)
+		})
+	})
+	f.transfer(txHash("0a"), "10", start.Add(time.Minute), 900)
+	f.transfer(txHash("0b"), "150", start.Add(6*time.Minute), 901)
+	require.Equal(t, 0, f.run())
+
+	f.provider.targets["trade-a"] = quote
+	f.now = start.Add(181*time.Minute + time.Second)
+	require.Equal(t, 0, f.run())
+	require.Equal(t, OrderStatusExpired, f.reload(o.ID).Status)
+	require.Zero(t, f.userRepo.getByIDUser.Balance)
+
+	broken = false
+	require.Equal(t, 0, f.run())
+	require.Equal(t, OrderStatusExpired, f.reload(o.ID).Status)
+	require.Len(t, f.audits(o.ID, auditActionAutoSkipped), 2)
+	require.Empty(t, f.queue().transfers)
+}
+
+func TestAutoSettleReceiptWithoutOurAddressIsKept(t *testing.T) {
+	for name, change := range map[string]func(*autoSettleFixture){
+		"another address": func(f *autoSettleFixture) { f.scanner.transfers[autoSettleTxHash[2:]][0].To = regressionAddressB },
+		"no transfers":    func(f *autoSettleFixture) { f.scanner.transfers[autoSettleTxHash[2:]] = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, o := expiredOrderAndTransfer(t)
+			change(f)
+			f.requireDeferred(o, "none of the order's addresses")
+			f.advance(3 * time.Hour)
+			f.requireSkip(o, "RETRY_TIMED_OUT")
+		})
+	}
+}
+
+func TestAutoSettleOrderPaidWhileVerifying(t *testing.T) {
+	for name, tc := range map[string]struct {
+		hash, settledBy string
+		reported        bool
+	}{
+		"by an admin with another transfer": {txHash("0c"), "manual", true},
+		"by an admin with this transfer":    {autoSettleTxHash, "manual", false},
+		"by the gateway":                    {"", "", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, o := expiredOrderAndTransfer(t)
+			newIncomingScanner = func(map[string][]string) incomingScanner {
+				return &reviewRaisingScanner{f.scanner, func() {
+					ctx := context.Background()
+					snapshot := map[string]any{}
+					for k, v := range o.ProviderSnapshot {
+						snapshot[k] = v
+					}
+					if tc.settledBy != "" {
+						snapshot[snapshotKeySettledBy] = tc.settledBy
+						require.NoError(t, f.client.PaymentTransactionClaim.Create().SetTxHash(tc.hash[2:]).SetOrderID(o.ID).
+							SetSource(claimSourceManual).Exec(ctx))
+					}
+					require.NoError(t, f.client.PaymentOrder.UpdateOneID(o.ID).SetStatus(OrderStatusCompleted).SetProviderSnapshot(snapshot).Exec(ctx))
+				}}
+			}
+			require.Equal(t, 0, f.run())
+			require.Zero(t, f.userRepo.getByIDUser.Balance)
+			logs := f.audits(o.ID, auditActionAutoSkipped)
+			if tc.reported {
+				require.Len(t, logs, 1)
+				require.Contains(t, logs[0].Detail, "MULTIPLE_TRANSFERS")
+			} else {
+				require.Empty(t, logs)
+			}
+			require.Empty(t, f.queue().transfers)
+		})
+	}
+}
+
+// Waiting for the settlement lock must not carry a settlement past its deadline.
+func TestAutoSettleDeadlineHoldsUnderTheLock(t *testing.T) {
+	for name, passes := range map[string]int{"while waiting for the lock": 0, "right before commit": 1} {
+		t.Run(name, func(t *testing.T) {
+			f, o := expiredOrderAndTransfer(t)
+			trs := f.scanner.transfers[autoSettleTxHash[2:]]
+			asked := 0
+			_, err := f.svc.commitChainSettlement(context.Background(), o, chainSettlement{
+				txHash: autoSettleTxHash[2:], network: "binance", transfers: trs, received: trs[0].Amount,
+				expected: decimal.NewFromInt(150), claimSource: claimSourceAuto, auditAction: auditActionAutoSettled,
+				expired: func() bool { asked++; return asked > passes },
+			})
+			requireManualSettleReason(t, err, settleDeadlineReason)
+			require.Equal(t, OrderStatusExpired, f.reload(o.ID).Status)
+			used, err := f.svc.orderUsingTxHash(context.Background(), autoSettleTxHash[2:])
+			require.NoError(t, err)
+			require.Empty(t, used)
+			require.Empty(t, f.audits(o.ID, auditActionAutoSettled))
+		})
+	}
+	t.Run("through a pass", func(t *testing.T) {
+		f, o := expiredOrderAndTransfer(t)
+		_, finish, err := beginPaymentSettlement(context.Background(), f.client)
+		require.NoError(t, err)
+		f.svc.usdtAutoSettler.now = func() func() time.Time {
+			start, late := time.Now(), f.now.Add(3*time.Hour)
+			return func() time.Time {
+				if time.Since(start) > 300*time.Millisecond {
+					return late
+				}
+				return f.now
+			}
+		}()
+		go func() { time.Sleep(600 * time.Millisecond); finish() }()
+		require.Equal(t, 0, f.run())
+		require.Equal(t, OrderStatusExpired, f.reload(o.ID).Status)
+		require.Equal(t, "settlement deadline passed", f.queue().transfers[autoSettleTxHash[2:]].lastReason)
+	})
+}
+
 func (f *autoSettleFixture) reviewPending(o *dbent.PaymentOrder) {
 	f.t.Helper()
 	require.NoError(f.t, f.client.PaymentTransactionClaim.Create().

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -521,6 +522,11 @@ func rivalDecision(q *autoSettleQueue, open []string, decisions map[string]autoS
 	var wait *autoSettleDecision
 	for _, h := range open {
 		t := q.transfers[h]
+		// A verdict binds every order it names, whether or not the amount fits.
+		if decisions[h].kind == autoSettleSkip && slices.Contains(decisions[h].orderIDs, c.order.ID) {
+			d := skipDecision("ALREADY_MANUAL", "transfer "+h+" already sent this order to an admin", c.order.ID)
+			return &d
+		}
 		if !inAutoSettleWindow(c.order, t) || !withinAutoSettleTolerance(t.amount, c.expected) {
 			continue
 		}
@@ -684,7 +690,7 @@ func (p *autoSettlePass) settle(ctx context.Context, t *autoSettleTransfer, c au
 	}
 	matched, received := matchSettlementTransfers(transfers, t.network, c.target)
 	if len(matched) == 0 {
-		return autoSettleDecision{kind: autoSettleDrop}
+		return retryDecision("verified transaction pays none of the order's addresses", c.order.ID)
 	}
 	for _, tr := range matched[1:] {
 		if !chainverify.SameAddress(t.network, matched[0].To, tr.To) {
@@ -707,7 +713,7 @@ func (p *autoSettlePass) settle(ctx context.Context, t *autoSettleTransfer, c au
 		return retryDecision("reload order: "+err.Error(), c.order.ID)
 	}
 	if !manualSettleAllowedStatus(fresh.Status) {
-		return autoSettleDecision{kind: autoSettleDrop}
+		return p.settledMeanwhile(ctx, t, fresh)
 	}
 	if !p.now().Before(t.deadline()) {
 		return retryDecision("settlement deadline passed", c.order.ID)
@@ -723,10 +729,14 @@ func (p *autoSettlePass) settle(ctx context.Context, t *autoSettleTransfer, c au
 		operator:     autoSettleOperator,
 		claimSource:  claimSourceAuto,
 		auditAction:  auditActionAutoSettled,
+		expired:      func() bool { return !p.now().Before(t.deadline()) },
 	})
 	if err != nil {
-		if infraerrors.Reason(err) == reviewPendingReason {
+		switch infraerrors.Reason(err) {
+		case reviewPendingReason:
 			return skipDecision(reviewPendingReason, err.Error(), c.order.ID)
+		case settleDeadlineReason:
+			return retryDecision("settlement deadline passed", c.order.ID)
 		}
 		return skipDecision("SETTLE_FAILED", err.Error(), c.order.ID)
 	}
@@ -735,6 +745,18 @@ func (p *autoSettlePass) settle(ctx context.Context, t *autoSettleTransfer, c au
 		slog.Error("[USDTAutoSettle] fulfillment failed after settlement", "orderID", fresh.ID, "error", outcome.fulfillErr)
 	}
 	return autoSettleDecision{kind: autoSettleDone}
+}
+
+// settledMeanwhile handles an order that was paid while its transfer was being
+// verified. Settled from chain data by another transaction, this one is a
+// second payment somebody has to look at.
+func (p *autoSettlePass) settledMeanwhile(ctx context.Context, t *autoSettleTransfer, o *dbent.PaymentOrder) autoSettleDecision {
+	if usedBy, err := p.svc.orderUsingTxHash(ctx, t.hash); err != nil {
+		return retryDecision("claim lookup failed: "+err.Error(), o.ID)
+	} else if usedBy == "" && PaymentOrderSettledBy(o) != "" {
+		return skipDecision("MULTIPLE_TRANSFERS", "this order was settled by another transfer in the meantime", o.ID)
+	}
+	return autoSettleDecision{kind: autoSettleDrop}
 }
 
 func (p *autoSettlePass) target(ctx context.Context, o *dbent.PaymentOrder) (*payment.OnChainSettlementTarget, error) {

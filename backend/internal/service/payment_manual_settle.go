@@ -266,6 +266,8 @@ type chainSettlement struct {
 	claimSource     string
 	auditAction     string
 	extraAudit      map[string]any
+	// expired, if set, is asked under the lock and again right before commit.
+	expired func() bool
 }
 
 type chainSettlementOutcome struct {
@@ -284,6 +286,9 @@ func (s *PaymentService) commitChainSettlement(ctx context.Context, o *dbent.Pay
 		return nil, fmt.Errorf("begin chain settlement: %w", err)
 	}
 	defer finish()
+	if err := cs.rejectExpired(); err != nil {
+		return nil, err
+	}
 	client := tx.Client()
 	// The preview is advisory. Recheck under the same cross-process lock used
 	// by hashless confirmations before committing ownership.
@@ -367,6 +372,9 @@ func (s *PaymentService) commitChainSettlement(ctx context.Context, o *dbent.Pay
 		detail[k] = v
 	}
 	if err := writePaymentAudit(ctx, client, o.ID, cs.auditAction, cs.operator, detail); err != nil {
+		return nil, err
+	}
+	if err := cs.rejectExpired(); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
