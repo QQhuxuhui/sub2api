@@ -292,6 +292,12 @@ func (s *PaymentService) commitChainSettlement(ctx context.Context, o *dbent.Pay
 	} else if paidBy != 0 {
 		return nil, infraerrors.Conflict("HASHLESS_PAYMENT_NEARBY", fmt.Sprintf("order %d has an unresolved hashless confirmation", paidBy))
 	}
+	// Settling clears a pending review below; only an admin may decide that.
+	if cs.claimSource == claimSourceAuto {
+		if err := rejectReviewPending(ctx, client, o.ID); err != nil {
+			return nil, err
+		}
+	}
 	if _, err := claimPaymentTransaction(ctx, client, o.ID, cs.txHash); err != nil {
 		return nil, err
 	}

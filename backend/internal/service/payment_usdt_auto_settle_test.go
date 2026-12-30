@@ -29,6 +29,9 @@ type autoSettleProvider struct {
 	targets    map[string]*payment.OnChainSettlementTarget
 	gateway    []payment.GatewayOrder
 	gatewayErr error
+	// own holds the gateway's record of every order of the fixture; an entry in
+	// gateway with the same trade number replaces it.
+	own []payment.GatewayOrder
 }
 
 func (p *autoSettleProvider) OnChainSettlementTarget(_ context.Context, tradeNo string) (*payment.OnChainSettlementTarget, error) {
@@ -45,8 +48,18 @@ func (p *autoSettleProvider) AutoSettleScope() (string, string, []string) {
 }
 
 func (p *autoSettleProvider) GatewayOrdersSince(_ context.Context, _, _, _ string, since time.Time) ([]payment.GatewayOrder, error) {
-	var out []payment.GatewayOrder
+	rows := append([]payment.GatewayOrder{}, p.gateway...)
+	explicit := map[string]bool{}
 	for _, g := range p.gateway {
+		explicit[g.TradeNo] = true
+	}
+	for _, g := range p.own {
+		if !explicit[g.TradeNo] {
+			rows = append(rows, g)
+		}
+	}
+	var out []payment.GatewayOrder
+	for _, g := range rows {
 		if !g.CreatedAt.Before(since) {
 			out = append(out, g)
 		}
@@ -118,7 +131,10 @@ type autoSettleFixture struct {
 	redeem   *autoSettleRedeemRepo
 	instance string
 	orderIn  string
-	now      time.Time
+	// now is the settler's clock; move it with expire or advance.
+	now time.Time
+	// firstTime lists payers without an earlier completed payment.
+	firstTime map[string]bool
 }
 
 func newAutoSettleFixture(t *testing.T) *autoSettleFixture {
@@ -157,7 +173,6 @@ func newAutoSettleFixture(t *testing.T) *autoSettleFixture {
 
 	now := time.Now()
 	settler := newUSDTAutoSettler()
-	settler.now = func() time.Time { return now }
 	svc := &PaymentService{
 		entClient:       client,
 		registry:        payment.NewRegistry(),
@@ -167,10 +182,33 @@ func newAutoSettleFixture(t *testing.T) *autoSettleFixture {
 		providersLoaded: true,
 		usdtAutoSettler: settler,
 	}
-	return &autoSettleFixture{
+	f := &autoSettleFixture{
 		t: t, svc: svc, client: client, provider: provider, scanner: scanner,
-		userRepo: userRepo, redeem: redeem, instance: strconv.FormatInt(inst.ID, 10), now: now,
+		userRepo: userRepo, redeem: redeem, instance: strconv.FormatInt(inst.ID, 10), now: now, firstTime: map[string]bool{},
 	}
+	settler.now = func() time.Time { return f.now }
+	return f
+}
+
+func (f *autoSettleFixture) advance(d time.Duration) { f.now = f.now.Add(d) }
+
+// expire closes the orders the way the expiry job does and moves the clock past
+// their deadline.
+func (f *autoSettleFixture) expire(orders ...*dbent.PaymentOrder) {
+	f.t.Helper()
+	for _, o := range orders {
+		require.NoError(f.t, f.client.PaymentOrder.UpdateOneID(o.ID).SetStatus(OrderStatusExpired).Exec(context.Background()))
+		if !f.now.After(o.ExpiresAt) {
+			f.now = o.ExpiresAt.Add(time.Second)
+		}
+	}
+}
+
+// restart drops everything the settler keeps in memory.
+func (f *autoSettleFixture) restart() {
+	settler := newUSDTAutoSettler()
+	settler.now = func() time.Time { return f.now }
+	f.svc.usdtAutoSettler = settler
 }
 
 func (f *autoSettleFixture) orderInstance() string {
@@ -196,6 +234,17 @@ func (f *autoSettleFixture) order(userEmail, status, trade string, usdt, expecte
 		u, err := f.client.User.Create().SetEmail(userEmail).SetPasswordHash("hash").SetUsername(userEmail).Save(ctx)
 		require.NoError(f.t, err)
 		uid = u.ID
+		if !f.firstTime[userEmail] {
+			_, err = f.client.PaymentOrder.Create().
+				SetUserID(uid).SetUserEmail(userEmail).SetUserName(userEmail).
+				SetAmount(10).SetPayAmount(10).SetFeeRate(0).
+				SetRechargeCode("PRIOR-" + userEmail).SetOutTradeNo("prior_" + userEmail).
+				SetPaymentType("alipay").SetPaymentTradeNo("prior-" + userEmail).
+				SetOrderType(payment.OrderTypeBalance).SetStatus(OrderStatusCompleted).
+				SetCreatedAt(f.now.Add(-30 * 24 * time.Hour)).SetExpiresAt(f.now.Add(-30 * 24 * time.Hour)).
+				SetClientIP("127.0.0.1").SetSrcHost("api.example.com").Save(ctx)
+			require.NoError(f.t, err)
+		}
 	}
 	q := &usdtQuote{rate: decimal.RequireFromString(autoSettleRate), multiplier: 1}
 	amount := decimal.RequireFromString(usdt)
@@ -214,6 +263,11 @@ func (f *autoSettleFixture) order(userEmail, status, trade string, usdt, expecte
 	f.provider.targets[trade] = &payment.OnChainSettlementTarget{
 		Network: "binance", Token: "USDT", ReceiveAddress: manualSettleAddress, ExpectedAmount: expected,
 	}
+	f.provider.own = append(f.provider.own, payment.GatewayOrder{
+		TradeNo: trade, OrderID: "sub2_" + trade, ActualAmount: decimal.RequireFromString(expected),
+		ReceiveAddress: manualSettleAddress, Token: "USDT", Network: "binance",
+		Status: payment.GatewayOrderExpired, CreatedAt: created,
+	})
 	return o
 }
 
@@ -288,9 +342,13 @@ func TestAutoSettleLeavesExactPaymentToGatewayWhilePending(t *testing.T) {
 	require.Equal(t, OrderStatusPending, f.reload(o.ID).Status)
 	require.Contains(t, f.queue().transfers, autoSettleTxHash[2:], "kept for the next pass")
 
+	// Closed early here, the gateway still accepts payment until the deadline.
+	require.NoError(t, f.client.PaymentOrder.UpdateOneID(o.ID).SetStatus(OrderStatusExpired).Exec(context.Background()))
+	require.Equal(t, 0, f.run())
+	require.Contains(t, f.queue().transfers, autoSettleTxHash[2:])
+
 	// The gateway let the order expire without a callback: settle it now.
-	_, err := f.client.PaymentOrder.UpdateOneID(o.ID).SetStatus(OrderStatusExpired).Save(context.Background())
-	require.NoError(t, err)
+	f.expire(o)
 	require.Equal(t, 1, f.run())
 	require.Equal(t, OrderStatusCompleted, f.reload(o.ID).Status)
 }
@@ -339,6 +397,12 @@ func TestAutoSettleSkipsWhenSeveralUsersMatch(t *testing.T) {
 	require.Equal(t, 0, f.run())
 	require.Equal(t, OrderStatusPending, f.reload(a.ID).Status)
 	require.Equal(t, OrderStatusPending, f.reload(b.ID).Status)
+	require.Empty(t, f.audits(a.ID, auditActionAutoSkipped), "the gateway may still match one of them")
+
+	f.expire(a, b)
+	require.Equal(t, 0, f.run())
+	require.Equal(t, OrderStatusExpired, f.reload(a.ID).Status)
+	require.Equal(t, OrderStatusExpired, f.reload(b.ID).Status)
 	require.Len(t, f.audits(a.ID, auditActionAutoSkipped), 1)
 	require.Len(t, f.audits(b.ID, auditActionAutoSkipped), 1)
 }
@@ -349,6 +413,8 @@ func TestAutoSettlePicksNewestOrderOfTheSamePayer(t *testing.T) {
 	newer := f.order("a@example.com", OrderStatusPending, "trade-new", "100", "100.01", f.now.Add(-10*time.Minute))
 	f.transfer(autoSettleTxHash, "99.2", f.now.Add(-5*time.Minute), 900)
 
+	require.Equal(t, 0, f.run(), "still pending")
+	f.expire(newer)
 	require.Equal(t, 1, f.run())
 	require.Equal(t, OrderStatusCancelled, f.reload(older.ID).Status)
 	require.Equal(t, OrderStatusCompleted, f.reload(newer.ID).Status)
@@ -446,7 +512,7 @@ func TestAutoSettleCreditFollowsQuoteIncludingFee(t *testing.T) {
 // transfer evaluated after a newer one still needs its own, older window.
 func TestAutoSettleGatewayWindowFollowsEachTransfer(t *testing.T) {
 	f := newAutoSettleFixture(t)
-	f.order("x@example.com", OrderStatusPending, "trade-x", "50", "50.01", f.now.Add(-15*time.Minute))
+	f.order("x@example.com", OrderStatusExpired, "trade-x", "50", "50.01", f.now.Add(-15*time.Minute))
 	old := f.order("y@example.com", OrderStatusExpired, "trade-y", "150", "150.01", f.now.Add(-3*time.Hour))
 	f.transfer("0x0a"+autoSettleTxHash[4:], "49.9", f.now.Add(-10*time.Minute), 900)
 	f.transfer("0x0b"+autoSettleTxHash[4:], "149.93", f.now.Add(-175*time.Minute), 901)
@@ -528,11 +594,14 @@ func TestAutoSettleSkipsWhenPaidGatewayOrderHasNoHash(t *testing.T) {
 	f.transfer(autoSettleTxHash, "99.9", f.now.Add(-time.Minute), 900)
 	f.provider.gateway = []payment.GatewayOrder{
 		{TradeNo: "foreign-paid", Status: payment.GatewayOrderPaid, ActualAmount: decimal.RequireFromString("99.9"), CreatedAt: f.now.Add(-4 * time.Minute)},
-		{TradeNo: "foreign-hashed", Status: payment.GatewayOrderPaid, TxHash: "0xbeef", ActualAmount: decimal.RequireFromString("99.9"), CreatedAt: f.now.Add(-4 * time.Minute)},
+		{TradeNo: "foreign-hashed", Status: payment.GatewayOrderPaid, TxHash: "0x" + "b1" + autoSettleTxHash[4:], ActualAmount: decimal.RequireFromString("99.9"), CreatedAt: f.now.Add(-4 * time.Minute)},
 	}
 
 	require.Equal(t, 0, f.run())
 	require.Equal(t, OrderStatusPending, f.reload(o.ID).Status)
+	f.expire(o)
+	require.Equal(t, 0, f.run())
+	require.Equal(t, OrderStatusExpired, f.reload(o.ID).Status)
 	skips := f.audits(o.ID, auditActionAutoSkipped)
 	require.Len(t, skips, 1)
 	require.Contains(t, skips[0].Detail, "foreign-paid")

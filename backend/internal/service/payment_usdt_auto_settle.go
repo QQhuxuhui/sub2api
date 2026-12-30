@@ -18,22 +18,25 @@ import (
 	"github.com/Wei-Shaw/sub2api/ent/paymentproviderinstance"
 	"github.com/Wei-Shaw/sub2api/internal/payment"
 	"github.com/Wei-Shaw/sub2api/internal/payment/chainverify"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
-// Automatic settlement of short USDT payments.
+// Automatic settlement of USDT payments the gateway did not recognize.
 //
 // The gateway only recognizes a transfer whose amount equals the quote, so a
 // payer who withdraws 150 USDT from an exchange and receives 149.93 is never
-// called back. For USDT-quoted orders the auto-settler watches the merchant's
-// receiving addresses on chain and settles such a transfer itself when it can
-// be attributed beyond doubt:
+// called back, and now and then it misses an exact payment too. For USDT-quoted
+// orders the auto-settler watches the merchant's receiving addresses on chain
+// and settles such a transfer itself, once the order has expired both here and
+// at the gateway, when it can be attributed beyond doubt:
 //
-//   - the amount is within max(2 USDT, 2%) of exactly one site's order
-//     (several open orders of the same user count as one: the newest wins);
-//   - the transfer happened between order creation and two hours after expiry;
+//   - the amount is within max(2 USDT, 2%) of exactly one payer's order, and
+//     that order was created before the transfer;
+//   - no other transfer points at the same order;
 //   - the gateway has not matched the transaction to any order, and no other
-//     gateway order on the shared address (other sites included) is waiting
-//     for a similar amount.
+//     gateway order on the shared address (other sites included) could own it;
+//   - the order passes the anti-ambush checks in
+//     payment_usdt_auto_settle_guard.go.
 //
 // Anything else is left for an admin to settle by hash. The balance credited is
 // what arrived, at the rate locked when the order was created.
@@ -46,8 +49,8 @@ const (
 	autoSettleGraceAfterExpiry = 2 * time.Hour
 	// Orders created further back than this cannot have a transfer in window.
 	autoSettleOrderLookback = 6 * time.Hour
-	// A transfer is kept for re-evaluation (exact amount still owned by the
-	// gateway, RPC hiccups) at most this long.
+	// A transfer is re-evaluated (order still open, gateway or RPC hiccups)
+	// until it is this old on chain; after that only an admin settles it.
 	autoSettleTransferTTL = 3 * time.Hour
 	// Public BSC nodes serve logs for about an hour; never start further back.
 	autoSettleMaxCatchUpBlocks = 6000
@@ -81,9 +84,13 @@ type autoSettleTransfer struct {
 	to                 string
 	amount             decimal.Decimal
 	blockTime          time.Time
-	firstSeen          time.Time
 	multipleRecipients bool
+	// Why the last pass could not decide, for the audit line on expiry.
+	lastReason string
+	lastOrders []int64
 }
+
+func (t *autoSettleTransfer) deadline() time.Time { return t.blockTime.Add(autoSettleTransferTTL) }
 
 // usdtAutoSettler keeps, per instance and network, the scan cursor and the
 // transfers awaiting a decision. Instances may share a receiving address, so
@@ -124,6 +131,7 @@ func (s *PaymentService) AutoSettleUSDTTransfers(ctx context.Context) (int, erro
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.expire(ctx, s)
 
 	instances, err := s.entClient.PaymentProviderInstance.Query().Where(
 		paymentproviderinstance.EnabledEQ(true),
@@ -144,7 +152,6 @@ func (s *PaymentService) AutoSettleUSDTTransfers(ctx context.Context) (int, erro
 			}
 		}
 	}
-	a.expire()
 	return settled, firstErr
 }
 
@@ -166,28 +173,31 @@ func (s *PaymentService) autoSettleInstance(ctx context.Context, a *usdtAutoSett
 	network = chainverify.NormalizeNetwork(network)
 	instanceID := strconv.FormatInt(int64(inst.ID), 10)
 	now := a.now()
-	orders, err := s.entClient.PaymentOrder.Query().Where(
+	all, err := s.entClient.PaymentOrder.Query().Where(
 		paymentorder.ProviderInstanceIDEQ(instanceID),
-		paymentorder.StatusIn(OrderStatusPending, OrderStatusExpired, OrderStatusCancelled),
 		paymentorder.CreatedAtGTE(now.Add(-autoSettleOrderLookback)),
 	).All(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("query candidate orders: %w", err)
 	}
-	quoted := orders[:0]
-	for _, o := range orders {
-		if orderUSDTQuote(o) != nil && strings.TrimSpace(o.PaymentTradeNo) != "" {
-			quoted = append(quoted, o)
+	var orders, relevant []*dbent.PaymentOrder
+	for _, o := range all {
+		if strings.TrimSpace(o.PaymentTradeNo) == "" {
+			continue // the payer was never given anything to pay
+		}
+		orders = append(orders, o)
+		if orderUSDTQuote(o) != nil && (manualSettleAllowedStatus(o.Status) || PaymentOrderSettledBy(o) != "") {
+			relevant = append(relevant, o)
 		}
 	}
 
 	overrides, _ := chainverify.ParseEndpointOverrides(cfg["chainRpc"])
 	scanner := newIncomingScanner(overrides)
 	q := a.queueFor(instanceID + "/" + network)
-	if err := a.scan(ctx, scanner, q, network, token, addresses, len(quoted) > 0); err != nil {
+	if err := a.scan(ctx, scanner, q, network, token, addresses, len(relevant) > 0); err != nil {
 		return 0, err
 	}
-	if len(quoted) == 0 {
+	if len(relevant) == 0 {
 		return 0, nil
 	}
 
@@ -196,10 +206,11 @@ func (s *PaymentService) autoSettleInstance(ctx context.Context, a *usdtAutoSett
 		settler:   settler,
 		ledger:    ledger,
 		scanner:   scanner,
-		orders:    quoted,
+		all:       orders,
+		orders:    relevant,
 		targets:   map[int64]*payment.OnChainSettlementTarget{},
 		gateway:   map[string][]payment.GatewayOrder{},
-		now:       now,
+		now:       a.now,
 		addresses: addresses,
 	}
 	settled := 0
@@ -210,9 +221,10 @@ func (s *PaymentService) autoSettleInstance(ctx context.Context, a *usdtAutoSett
 		}
 	}
 	sort.Strings(hashes)
+	decisions := pass.decide(ctx, q, hashes)
 	for _, h := range hashes {
 		t := q.transfers[h]
-		decision := pass.evaluate(ctx, t)
+		decision := decisions[h]
 		switch decision.kind {
 		case autoSettleDone:
 			settled++
@@ -225,7 +237,8 @@ func (s *PaymentService) autoSettleInstance(ctx context.Context, a *usdtAutoSett
 			recordAutoSettleSkip(ctx, s, t, decision)
 		case autoSettleRetry:
 			if decision.reason != "" {
-				slog.Info("[USDTAutoSettle] transfer deferred", "tx", h, "reason", decision.reason)
+				t.lastReason, t.lastOrders = decision.reason, decision.orderIDs
+				slog.Info("[USDTAutoSettle] transfer deferred", "tx", h, "reason", decision.reason, "orders", decision.orderIDs)
 			}
 		}
 	}
@@ -291,6 +304,9 @@ func (q *autoSettleQueue) add(now time.Time, network string, addresses []string,
 		if _, queued := q.transfers[hash]; queued {
 			continue
 		}
+		if !now.Before(tr.BlockTime.Add(autoSettleTransferTTL)) {
+			continue
+		}
 		if t, ok := batch[hash]; ok {
 			t.amount = t.amount.Add(tr.Amount)
 			t.multipleRecipients = t.multipleRecipients || !chainverify.SameAddress(network, t.to, tr.To)
@@ -310,7 +326,6 @@ func (q *autoSettleQueue) add(now time.Time, network string, addresses []string,
 			to:        to,
 			amount:    tr.Amount,
 			blockTime: tr.BlockTime,
-			firstSeen: now,
 		}
 		order = append(order, hash)
 	}
@@ -319,13 +334,19 @@ func (q *autoSettleQueue) add(now time.Time, network string, addresses []string,
 	}
 }
 
-func (a *usdtAutoSettler) expire() {
+// expire gives up on transfers that stayed undecided too long, leaving a trace
+// on the orders they may belong to.
+func (a *usdtAutoSettler) expire(ctx context.Context, s *PaymentService) {
 	now := a.now()
 	for _, q := range a.queues {
 		for h, t := range q.transfers {
-			if now.Sub(t.firstSeen) > autoSettleTransferTTL {
-				slog.Warn("[USDTAutoSettle] transfer left unsettled", "tx", h, "amount", t.amount.String())
-				delete(q.transfers, h)
+			if now.Before(t.deadline()) {
+				continue
+			}
+			delete(q.transfers, h)
+			slog.Warn("[USDTAutoSettle] transfer left unsettled", "tx", h, "amount", t.amount.String(), "reason", t.lastReason)
+			if t.lastReason != "" && len(t.lastOrders) > 0 {
+				recordAutoSettleSkip(ctx, s, t, skipDecision("RETRY_TIMED_OUT", t.lastReason, t.lastOrders...))
 			}
 		}
 		if len(q.skipped) > 10000 {
@@ -334,9 +355,12 @@ func (a *usdtAutoSettler) expire() {
 	}
 }
 
-// recordSkip writes one audit line per candidate order so the admin sees in
-// the order history why a payment was not settled automatically.
+// recordAutoSettleSkip writes one audit line per candidate order so the admin sees in
+// the order history why a payment was not settled automatically. It must not be
+// lost to the pass running out of time.
 func recordAutoSettleSkip(ctx context.Context, s *PaymentService, t *autoSettleTransfer, d autoSettleDecision) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	slog.Warn("[USDTAutoSettle] transfer needs manual settlement", "tx", t.hash, "amount", t.amount.String(), "reason", d.reason, "orders", d.orderIDs)
 	for _, id := range d.orderIDs {
 		s.writeAuditLog(ctx, id, auditActionAutoSkipped, autoSettleOperator, map[string]any{
@@ -366,21 +390,28 @@ type autoSettleDecision struct {
 	orderIDs []int64
 }
 
-func retryDecision(reason string) autoSettleDecision {
-	return autoSettleDecision{kind: autoSettleRetry, reason: reason}
+func retryDecision(reason string, orderIDs ...int64) autoSettleDecision {
+	return autoSettleDecision{kind: autoSettleRetry, reason: reason, orderIDs: orderIDs}
+}
+
+func skipDecision(reason, detail string, orderIDs ...int64) autoSettleDecision {
+	return autoSettleDecision{kind: autoSettleSkip, reason: reason, detail: detail, orderIDs: orderIDs}
 }
 
 // autoSettlePass caches gateway reads for one instance pass.
 type autoSettlePass struct {
-	svc          *PaymentService
-	settler      payment.OnChainSettlementProvider
-	ledger       payment.GatewayLedgerProvider
-	scanner      incomingScanner
+	svc     *PaymentService
+	settler payment.OnChainSettlementProvider
+	ledger  payment.GatewayLedgerProvider
+	scanner incomingScanner
+	// all holds every recent order of the instance that could be paid; orders
+	// the USDT-quoted ones still unpaid or already settled from chain data.
+	all          []*dbent.PaymentOrder
 	orders       []*dbent.PaymentOrder
 	targets      map[int64]*payment.OnChainSettlementTarget
 	gateway      map[string][]payment.GatewayOrder
 	gatewaySince map[string]time.Time
-	now          time.Time
+	now          func() time.Time
 	addresses    []string
 }
 
@@ -394,36 +425,81 @@ func autoSettleTolerance(expected decimal.Decimal) decimal.Decimal {
 	return decimal.Max(expected.Mul(autoSettleToleranceRatio), autoSettleToleranceFloor)
 }
 
-func (p *autoSettlePass) evaluate(ctx context.Context, t *autoSettleTransfer) autoSettleDecision {
+func withinAutoSettleTolerance(amount, expected decimal.Decimal) bool {
+	return amount.Sub(expected).Abs().LessThanOrEqual(autoSettleTolerance(expected))
+}
+
+// createdBeforeTransfer compares at the chain's precision: an order created in
+// the very second of the transfer counts as created before it.
+func createdBeforeTransfer(o *dbent.PaymentOrder, t *autoSettleTransfer) bool {
+	return !o.CreatedAt.Truncate(time.Second).After(t.blockTime)
+}
+
+func inAutoSettleWindow(o *dbent.PaymentOrder, t *autoSettleTransfer) bool {
+	return createdBeforeTransfer(o, t) && !t.blockTime.After(o.ExpiresAt.Add(autoSettleGraceAfterExpiry))
+}
+
+// decide attributes every transfer first and settles afterwards, so that two
+// transfers pointing at one order are seen together whatever their hashes.
+func (p *autoSettlePass) decide(ctx context.Context, q *autoSettleQueue, hashes []string) map[string]autoSettleDecision {
+	decisions := make(map[string]autoSettleDecision, len(hashes))
+	chosen := map[string]autoSettleCandidate{}
+	byOrder := map[int64][]string{}
+	var undecided []*autoSettleTransfer
+	for _, h := range hashes {
+		c, decision := p.attribute(ctx, q.transfers[h])
+		if c != nil {
+			chosen[h] = *c
+			byOrder[c.order.ID] = append(byOrder[c.order.ID], h)
+			continue
+		}
+		decisions[h] = decision
+		if decision.kind == autoSettleRetry && decision.reason != "" {
+			undecided = append(undecided, q.transfers[h])
+		}
+	}
+	for _, h := range hashes {
+		c, ok := chosen[h]
+		if !ok {
+			continue
+		}
+		if rivals := byOrder[c.order.ID]; len(rivals) > 1 {
+			decisions[h] = skipDecision("MULTIPLE_TRANSFERS", "several transfers match this order: "+strings.Join(rivals, ", "), c.order.ID)
+			continue
+		}
+		if other := undecidedRival(undecided, c); other != "" {
+			decisions[h] = retryDecision("transfer "+other+" could not be checked and may pay the same order", c.order.ID)
+			continue
+		}
+		decisions[h] = p.settle(ctx, q.transfers[h], c)
+	}
+	return decisions
+}
+
+func undecidedRival(undecided []*autoSettleTransfer, c autoSettleCandidate) string {
+	for _, t := range undecided {
+		if inAutoSettleWindow(c.order, t) && withinAutoSettleTolerance(t.amount, c.expected) {
+			return t.hash
+		}
+	}
+	return ""
+}
+
+// attribute finds the one order a transfer pays. It returns either that order
+// or the decision to take without one.
+func (p *autoSettlePass) attribute(ctx context.Context, t *autoSettleTransfer) (*autoSettleCandidate, autoSettleDecision) {
 	if usedBy, err := p.svc.orderUsingTxHash(ctx, t.hash); err != nil {
-		return retryDecision("claim lookup failed: " + err.Error())
+		return nil, retryDecision("claim lookup failed: " + err.Error())
 	} else if usedBy != "" {
-		return autoSettleDecision{kind: autoSettleDrop}
+		return nil, autoSettleDecision{kind: autoSettleDrop}
 	}
 
-	var candidates []autoSettleCandidate
-	for _, o := range p.orders {
-		if t.blockTime.Before(o.CreatedAt.Add(-manualSettleClockSkew)) || t.blockTime.After(o.ExpiresAt.Add(autoSettleGraceAfterExpiry)) {
-			continue
-		}
-		target, err := p.target(ctx, o)
-		if err != nil {
-			return retryDecision(fmt.Sprintf("gateway quote of order %d unavailable: %v", o.ID, err))
-		}
-		if chainverify.NormalizeNetwork(target.Network) != t.network || !strings.EqualFold(target.Token, t.token) {
-			continue
-		}
-		expected, err := decimal.NewFromString(strings.TrimSpace(target.ExpectedAmount))
-		if err != nil || !expected.IsPositive() {
-			continue
-		}
-		if t.amount.Sub(expected).Abs().GreaterThan(autoSettleTolerance(expected)) {
-			continue
-		}
-		candidates = append(candidates, autoSettleCandidate{order: o, target: target, expected: expected})
+	candidates, undecided := p.candidates(ctx, t)
+	if undecided != nil {
+		return nil, *undecided
 	}
 	if len(candidates) == 0 {
-		return autoSettleDecision{kind: autoSettleDrop}
+		return nil, autoSettleDecision{kind: autoSettleDrop}
 	}
 	ids := make([]int64, 0, len(candidates))
 	users := map[int64]struct{}{}
@@ -431,80 +507,83 @@ func (p *autoSettlePass) evaluate(ctx context.Context, t *autoSettleTransfer) au
 		ids = append(ids, c.order.ID)
 		users[c.order.UserID] = struct{}{}
 	}
-	if t.multipleRecipients {
-		return autoSettleDecision{kind: autoSettleSkip, reason: "MULTIPLE_RECEIVING_ADDRESSES", detail: "one transaction pays several receiving addresses; verify each transfer before settling", orderIDs: ids}
-	}
-	if len(users) > 1 {
-		return autoSettleDecision{kind: autoSettleSkip, reason: "AMBIGUOUS_ORDERS", detail: "several users have open orders matching this amount", orderIDs: ids}
-	}
-	// One payer with several open orders: the newest one created before the
-	// transfer is the one they were paying.
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].order.CreatedAt.After(candidates[j].order.CreatedAt) })
-	chosen := candidates[0]
-	for _, c := range candidates {
-		if !c.order.CreatedAt.After(t.blockTime) {
-			chosen = c
-			break
-		}
-	}
 
-	// The gateway still owns an exact payment to an open order; it will call back.
-	if t.amount.Equal(chosen.expected) && chosen.order.Status == OrderStatusPending {
-		return retryDecision("")
+	// Until every order it could pay has expired, the gateway may still
+	// recognize the transfer. Judging ambiguity earlier would give it up.
+	for _, c := range candidates {
+		if !manualSettleAllowedStatus(c.order.Status) {
+			continue
+		}
+		if p.now().Before(c.order.ExpiresAt) {
+			return nil, retryDecision("")
+		}
+		if c.order.Status == OrderStatusPending {
+			return nil, retryDecision(fmt.Sprintf("order %d is past its expiry but still pending", c.order.ID), ids...)
+		}
 	}
 
 	gatewayOrders, err := p.gatewayOrders(ctx, t)
 	if err != nil {
-		return retryDecision("gateway ledger unavailable: " + err.Error())
-	}
-	ours := map[string]struct{}{}
-	for _, c := range candidates {
-		ours[strings.TrimSpace(c.order.PaymentTradeNo)] = struct{}{}
-		ours[strings.TrimSpace(c.order.OutTradeNo)] = struct{}{}
+		return nil, retryDecision("gateway ledger unavailable: "+err.Error(), ids...)
 	}
 	for _, g := range gatewayOrders {
 		if sameTxHash(g.TxHash, t.hash) {
 			// The gateway matched this transfer itself; its callback settles
 			// whichever order it belongs to.
-			return autoSettleDecision{kind: autoSettleDrop}
-		}
-	}
-	for _, g := range gatewayOrders {
-		switch g.Status {
-		case payment.GatewayOrderWaiting, payment.GatewayOrderExpired:
-		case payment.GatewayOrderPaid:
-			// A paid order with a known hash was paid by another transfer. One
-			// without a hash (a cashier sub-order's parent) may have been paid
-			// by this very transfer, so it still competes.
-			if strings.TrimSpace(g.TxHash) != "" {
-				continue
-			}
-		default:
-			continue
-		}
-		if _, mine := ours[g.TradeNo]; mine {
-			continue
-		}
-		if _, mine := ours[g.ParentTradeNo]; mine {
-			continue
-		}
-		if _, mine := ours[g.OrderID]; mine {
-			continue
-		}
-		if g.CreatedAt.After(t.blockTime.Add(manualSettleClockSkew)) || !g.ActualAmount.IsPositive() {
-			continue
-		}
-		if t.amount.Sub(g.ActualAmount).Abs().LessThanOrEqual(autoSettleTolerance(g.ActualAmount)) {
-			return autoSettleDecision{
-				kind:     autoSettleSkip,
-				reason:   "GATEWAY_ORDER_CONFLICT",
-				detail:   fmt.Sprintf("gateway order %s (%s %s, %s) could also own this transfer", g.TradeNo, g.ActualAmount.String(), g.Token, g.Status),
-				orderIDs: []int64{chosen.order.ID},
-			}
+			return nil, autoSettleDecision{kind: autoSettleDrop}
 		}
 	}
 
-	return p.settle(ctx, t, chosen)
+	if t.multipleRecipients {
+		return nil, skipDecision("MULTIPLE_RECEIVING_ADDRESSES", "one transaction pays several receiving addresses; verify each transfer before settling", ids...)
+	}
+	if len(users) > 1 {
+		return nil, skipDecision("AMBIGUOUS_ORDERS", "several users have open orders matching this amount", ids...)
+	}
+	// One payer with several orders: the newest one is the one they were paying.
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].order.CreatedAt.After(candidates[j].order.CreatedAt) })
+	chosen := candidates[0]
+	if !manualSettleAllowedStatus(chosen.order.Status) {
+		return nil, skipDecision("MULTIPLE_TRANSFERS", "this order was already settled by another transfer", chosen.order.ID)
+	}
+	if decision := p.gatewayConflict(t, candidates, chosen, gatewayOrders); decision != nil {
+		return nil, *decision
+	}
+	if reason := gatewayEvidenceProblem(t, chosen, gatewayOrders); reason != "" {
+		return nil, retryDecision(reason, chosen.order.ID)
+	}
+	if decision := p.ambushGuard(ctx, t, chosen); decision != nil {
+		return nil, *decision
+	}
+	return &chosen, autoSettleDecision{}
+}
+
+// candidates lists the orders whose window and amount fit the transfer. An
+// order whose quote cannot be read might be one of them, so it blocks a verdict.
+func (p *autoSettlePass) candidates(ctx context.Context, t *autoSettleTransfer) ([]autoSettleCandidate, *autoSettleDecision) {
+	var out []autoSettleCandidate
+	for _, o := range p.orders {
+		if !inAutoSettleWindow(o, t) {
+			continue
+		}
+		target, err := p.target(ctx, o)
+		if err != nil {
+			d := retryDecision(fmt.Sprintf("gateway quote of order %d unavailable: %v", o.ID, err), o.ID)
+			return nil, &d
+		}
+		expected, err := decimal.NewFromString(strings.TrimSpace(target.ExpectedAmount))
+		if err != nil || !expected.IsPositive() || strings.TrimSpace(target.Network) == "" || strings.TrimSpace(target.Token) == "" {
+			d := retryDecision(fmt.Sprintf("gateway quote of order %d is incomplete", o.ID), o.ID)
+			return nil, &d
+		}
+		if chainverify.NormalizeNetwork(target.Network) != t.network || !strings.EqualFold(target.Token, t.token) {
+			continue
+		}
+		if withinAutoSettleTolerance(t.amount, expected) {
+			out = append(out, autoSettleCandidate{order: o, target: target, expected: expected})
+		}
+	}
+	return out, nil
 }
 
 func (p *autoSettlePass) settle(ctx context.Context, t *autoSettleTransfer, c autoSettleCandidate) autoSettleDecision {
@@ -513,7 +592,7 @@ func (p *autoSettlePass) settle(ctx context.Context, t *autoSettleTransfer, c au
 		if errors.Is(err, chainverify.ErrTxFailed) {
 			return autoSettleDecision{kind: autoSettleDrop}
 		}
-		return retryDecision("verify transaction: " + err.Error())
+		return retryDecision("verify transaction: "+err.Error(), c.order.ID)
 	}
 	matched, received := matchSettlementTransfers(transfers, t.network, c.target)
 	if len(matched) == 0 {
@@ -524,21 +603,26 @@ func (p *autoSettlePass) settle(ctx context.Context, t *autoSettleTransfer, c au
 			return autoSettleDecision{kind: autoSettleSkip, reason: "MULTIPLE_RECEIVING_ADDRESSES", detail: "verified transaction pays several receiving addresses; verify each transfer before settling", orderIDs: []int64{c.order.ID}}
 		}
 	}
-	if received.Sub(c.expected).Abs().GreaterThan(autoSettleTolerance(c.expected)) {
-		return autoSettleDecision{kind: autoSettleSkip, reason: "AMOUNT_MISMATCH", detail: "verified amount " + received.String() + " is outside the tolerance", orderIDs: []int64{c.order.ID}}
+	// The receipt is a second, independent read. The order was picked from the
+	// scanned values, so crediting different ones would bypass that decision.
+	if !chainverify.SameAddress(t.network, matched[0].To, t.to) || matched[0].BlockTime.Unix() != t.blockTime.Unix() || !received.Equal(t.amount) {
+		return retryDecision("verified transaction differs from the scanned transfer", c.order.ID)
 	}
 	if paidBy, err := hashlessPaidOrderNear(ctx, p.svc.entClient, matched[0].BlockTime, c.order.ID); err != nil {
-		return retryDecision("hashless check: " + err.Error())
+		return retryDecision("hashless check: "+err.Error(), c.order.ID)
 	} else if paidBy != 0 {
 		return autoSettleDecision{kind: autoSettleSkip, reason: "HASHLESS_PAYMENT_NEARBY", detail: fmt.Sprintf("order %d was credited around this time without a transaction hash", paidBy), orderIDs: []int64{c.order.ID}}
 	}
 	// Re-read: the order may have been paid by the gateway since the pass began.
 	fresh, err := p.svc.entClient.PaymentOrder.Get(ctx, c.order.ID)
 	if err != nil {
-		return retryDecision("reload order: " + err.Error())
+		return retryDecision("reload order: "+err.Error(), c.order.ID)
 	}
 	if !manualSettleAllowedStatus(fresh.Status) {
 		return autoSettleDecision{kind: autoSettleDrop}
+	}
+	if !p.now().Before(t.deadline()) {
+		return retryDecision("settlement deadline passed", c.order.ID)
 	}
 	outcome, err := p.svc.commitChainSettlement(ctx, fresh, chainSettlement{
 		txHash:       t.hash,
@@ -553,7 +637,10 @@ func (p *autoSettlePass) settle(ctx context.Context, t *autoSettleTransfer, c au
 		auditAction:  auditActionAutoSettled,
 	})
 	if err != nil {
-		return autoSettleDecision{kind: autoSettleSkip, reason: "SETTLE_FAILED", detail: err.Error(), orderIDs: []int64{c.order.ID}}
+		if infraerrors.Reason(err) == reviewPendingReason {
+			return skipDecision(reviewPendingReason, err.Error(), c.order.ID)
+		}
+		return skipDecision("SETTLE_FAILED", err.Error(), c.order.ID)
 	}
 	slog.Info("[USDTAutoSettle] order settled", "orderID", fresh.ID, "tx", t.hash, "received", received.String(), "expected", c.expected.String(), "credited", outcome.creditedAmount)
 	if outcome.fulfillErr != nil {

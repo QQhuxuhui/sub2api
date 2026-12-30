@@ -267,6 +267,76 @@ describe('PaymentStatusPanel', () => {
     stripe.unmount()
   })
 
+  describe('after a USDT order expires', () => {
+    const mountUsdt = (usdtAutoSettle: boolean, msLeft = 5000) => mount(PaymentStatusPanel, {
+      props: {
+        orderId: 42,
+        payAmount: 150,
+        qrCode: '',
+        payUrl: 'https://pay.example.com/42',
+        expiresAt: new Date(Date.now() + msLeft).toISOString(),
+        paymentType: 'usdt',
+        currency: 'USD',
+        usdtNetwork: 'binance',
+        usdtAutoSettle,
+      },
+      global: { stubs: { Icon: true } },
+    })
+    const usdtOrder = (status: string) => ({ ...orderFactory(status), payment_type: 'usdt', pay_amount: 150 })
+    const tick = async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); await flushPromises() }
+
+    it.each(['countdown', 'EXPIRED'])('keeps checking and turns into success (%s)', async (via) => {
+      pollOrderStatus.mockResolvedValue(usdtOrder(via === 'EXPIRED' ? 'EXPIRED' : 'PENDING'))
+      const wrapper = mountUsdt(true, via === 'EXPIRED' ? 60_000 : 5000)
+      await tick(6000)
+      expect(wrapper.text()).toContain('payment.usdtQuote.checkingDesc')
+      expect(wrapper.text()).not.toContain('payment.qr.expired')
+      const verified = verifyOrder.mock.calls.length
+
+      pollOrderStatus.mockResolvedValue(usdtOrder('COMPLETED'))
+      await tick(3000)
+      expect(wrapper.text()).toContain('payment.result.success')
+      expect(wrapper.emitted('success')).toHaveLength(1)
+      expect(verifyOrder).toHaveBeenCalledTimes(verified)
+      const polls = pollOrderStatus.mock.calls.length
+      await tick(30_000)
+      expect(pollOrderStatus).toHaveBeenCalledTimes(polls)
+    })
+
+    it('stops checking after 15 minutes', async () => {
+      pollOrderStatus.mockResolvedValue(usdtOrder('EXPIRED'))
+      const wrapper = mountUsdt(true)
+      await tick(16 * 60 * 1000)
+      const polls = pollOrderStatus.mock.calls.length
+      expect(polls).toBeGreaterThan(250)
+      await tick(60_000)
+      expect(pollOrderStatus).toHaveBeenCalledTimes(polls)
+      expect(wrapper.text()).toContain('payment.usdtQuote.checkingDesc')
+    })
+
+    it('does not promise anything for a failed order', async () => {
+      pollOrderStatus.mockResolvedValue(usdtOrder('FAILED'))
+      const wrapper = mountUsdt(true)
+      await tick(9000)
+      expect(wrapper.text()).toContain('payment.qr.expiredDesc')
+      expect(pollOrderStatus).toHaveBeenCalledTimes(1)
+    })
+
+    it('stops at once when short payments are not settled automatically', async () => {
+      pollOrderStatus.mockResolvedValue(usdtOrder('EXPIRED'))
+      const wrapper = mountUsdt(false)
+      await tick(9000)
+      expect(wrapper.text()).toContain('payment.qr.expiredDesc')
+      expect(pollOrderStatus).toHaveBeenCalledTimes(1)
+    })
+
+    it('names the waiting time that fits the order', async () => {
+      pollOrderStatus.mockResolvedValue(usdtOrder('PENDING'))
+      expect(mountUsdt(true, 60_000).text()).toContain('payment.usdtQuote.helpAuto')
+      expect(mountUsdt(false, 60_000).text()).not.toContain('payment.usdtQuote.helpAuto')
+    })
+  })
+
   it('actively verifies a pending mobile Alipay precreate order', async () => {
     const originalLocation = window.location
     const originalHidden = Object.getOwnPropertyDescriptor(document, 'hidden')

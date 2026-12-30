@@ -65,8 +65,8 @@
               <path stroke-linecap="round" stroke-linejoin="round" d="M12 6v6h4.5m4.5 0a9 9 0 11-18 0 9 9 0 0118 0z" />
             </svg>
           </div>
-          <p class="text-lg font-bold text-gray-900 dark:text-white">{{ t('payment.qr.expired') }}</p>
-          <p class="text-sm text-gray-500 dark:text-gray-400">{{ t('payment.qr.expiredDesc') }}</p>
+          <p class="text-lg font-bold text-gray-900 dark:text-white">{{ checkingTransfer ? t('payment.usdtQuote.checking') : t('payment.qr.expired') }}</p>
+          <p class="text-sm text-gray-500 dark:text-gray-400">{{ checkingTransfer ? t('payment.usdtQuote.checkingDesc') : t('payment.qr.expiredDesc') }}</p>
           <button class="btn btn-primary" @click="handleDone">{{ t('common.confirm') }}</button>
         </div>
       </div>
@@ -292,6 +292,9 @@ const localeCode = computed(() => {
 
 // Terminal outcome: null = still active, 'success' | 'cancelled' | 'expired'
 const outcome = ref<PaymentOutcome | null>(null)
+// 自动补单要等订单过期后才入账：过期后继续查一段时间，到账即转为成功。
+const checkingTransfer = ref(false)
+let checkingUntil = 0
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
 let countdownTimer: ReturnType<typeof setInterval> | null = null
@@ -300,6 +303,7 @@ let lastVerifyAt = 0
 let alipayLauncher: AlipayDeepLinkLauncher | null = null
 
 const VERIFY_RETRY_INTERVAL_MS = 15000
+const CHECKING_WINDOW_MS = 15 * 60 * 1000
 const VERIFY_RETRY_MAX_ATTEMPTS = 6
 
 const isAlipay = computed(() => isBuiltInAlipayMethod(props.paymentType))
@@ -430,7 +434,8 @@ async function tryRecoverPendingOrder(order: PaymentOrder): Promise<PaymentOrder
 
 let pollInFlight = false
 async function pollStatus() {
-  if (!props.orderId || outcome.value) return
+  if (!props.orderId || (outcome.value && !checkingTransfer.value)) return
+  if (checkingTransfer.value && Date.now() >= checkingUntil) { cleanup(); return }
   // 防重入：接口（含 verifyOrder 二次确认）响应慢于 3 秒轮询间隔时避免并发重叠请求。
   if (pollInFlight) return
   pollInFlight = true
@@ -438,33 +443,50 @@ async function pollStatus() {
     let order = await paymentStore.pollOrderStatus(props.orderId)
     if (!order) return
     // 已进入终态则不再处理迟到的响应。
-    if (outcome.value) return
-    order = await tryRecoverPendingOrder(order)
-    if (outcome.value) return
+    if (outcome.value && !checkingTransfer.value) return
+    if (!checkingTransfer.value) order = await tryRecoverPendingOrder(order)
+    if (outcome.value && !checkingTransfer.value) return
     if (isSuccessStatus(order.status)) {
       cleanup()
+      checkingTransfer.value = false
       paidOrder.value = order
       setOutcome('success')
       emit('success')
     } else if (order.status === 'CANCELLED') {
       cleanup()
+      checkingTransfer.value = false
       setOutcome('cancelled')
-    } else if (order.status === 'EXPIRED' || order.status === 'FAILED') {
+    } else if (order.status === 'FAILED') {
       cleanup()
+      checkingTransfer.value = false
       setOutcome('expired')
+    } else if (order.status === 'EXPIRED') {
+      expireOrder()
     }
   } finally {
     pollInFlight = false
   }
 }
 
+function expireOrder() {
+  if (outcome.value) return
+  if (!usdtQuoted.value || !props.usdtAutoSettle) {
+    cleanup()
+  } else {
+    if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null }
+    checkingTransfer.value = true
+    checkingUntil = Date.now() + CHECKING_WINDOW_MS
+  }
+  setOutcome('expired')
+}
+
 function startCountdown(seconds: number) {
   remainingSeconds.value = Math.max(0, seconds)
   const deadline = Date.now() + remainingSeconds.value * 1000
-  if (remainingSeconds.value <= 0) { setOutcome('expired'); return }
+  if (remainingSeconds.value <= 0) { expireOrder(); return }
   countdownTimer = setInterval(() => {
     remainingSeconds.value = Math.max(0, Math.floor((deadline - Date.now()) / 1000))
-    if (remainingSeconds.value <= 0) { setOutcome('expired'); cleanup() }
+    if (remainingSeconds.value <= 0) expireOrder()
   }, 1000)
 }
 

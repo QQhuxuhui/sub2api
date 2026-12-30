@@ -235,6 +235,7 @@ func TestAutoSettleScalesDiscountBonus(t *testing.T) {
 	f.run()
 	f.transfer(autoSettleTxHash, "97.02", f.now.Add(-2*time.Minute), 1001)
 	f.scanner.head = 1010
+	f.expire(o)
 	f.run()
 	got := f.reload(o.ID)
 	require.Equal(t, 702.9, got.Amount)

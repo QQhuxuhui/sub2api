@@ -28,6 +28,7 @@ const (
 	epusdtAdminOrdersPath = "/admin/api/v1/orders"
 	epusdtAdminPageSize   = 200
 	epusdtAdminMaxPages   = 5
+	epusdtAdminClockSkew  = 2 * time.Minute
 	// Gateway timestamps are rendered in its local zone without an offset;
 	// the deployment runs on Asia/Shanghai.
 	epusdtAdminTokenTTL = 30 * time.Minute
@@ -72,64 +73,127 @@ func (e *Epusdt) AutoSettleScope() (string, string, []string) {
 
 // GatewayOrdersSince lists gateway orders (all merchants, including chain
 // sub-orders) paying into address on network/token created at or after since.
+// Money is attributed from this list, so anything that leaves its completeness
+// or a row's meaning in doubt is an error rather than a shorter list.
 func (e *Epusdt) GatewayOrdersSince(ctx context.Context, network, token, address string, since time.Time) ([]payment.GatewayOrder, error) {
 	if !e.AutoSettleConfigured() {
 		return nil, fmt.Errorf("epusdt admin login not configured")
 	}
+	since = since.Truncate(time.Second)
+	now := time.Now()
 	var out []payment.GatewayOrder
+	seen := map[string]struct{}{}
+	total := 0
 	for page := 1; page <= epusdtAdminMaxPages; page++ {
 		q := url.Values{}
 		q.Set("network", strings.ToLower(network))
 		q.Set("token", strings.ToUpper(token))
 		q.Set("address", address)
+		// The gateway filters on start_at (unix seconds, inclusive). It is what
+		// makes clock-only created_at values resolvable below.
+		q.Set("start_at", strconv.FormatInt(since.Unix(), 10))
 		q.Set("page", strconv.Itoa(page))
 		q.Set("page_size", strconv.Itoa(epusdtAdminPageSize))
 		var data struct {
-			List []struct {
-				TradeID            string  `json:"trade_id"`
-				OrderID            string  `json:"order_id"`
-				ParentTradeID      string  `json:"parent_trade_id"`
-				BlockTransactionID string  `json:"block_transaction_id"`
-				ActualAmount       float64 `json:"actual_amount"`
-				ReceiveAddress     string  `json:"receive_address"`
-				Token              string  `json:"token"`
-				Network            string  `json:"network"`
-				Status             int     `json:"status"`
-				CreatedAt          string  `json:"created_at"`
-			} `json:"list"`
-			Total int `json:"total"`
+			List  []epusdtAdminOrderRow `json:"list"`
+			Total *int                  `json:"total"`
 		}
 		if err := e.adminGet(ctx, epusdtAdminOrdersPath+"?"+q.Encode(), &data); err != nil {
 			return nil, err
 		}
-		reachedOlder := false
+		if data.Total == nil {
+			return nil, fmt.Errorf("epusdt admin orders: page %d has no total", page)
+		}
+		total = max(total, *data.Total)
+		progressed := false
 		for _, row := range data.List {
-			created, err := time.ParseInLocation("2006-01-02 15:04:05", strings.TrimSpace(row.CreatedAt), epusdtGatewayZone)
+			order, err := row.gatewayOrder(since, now)
 			if err != nil {
-				return nil, fmt.Errorf("epusdt admin orders: bad created_at %q", row.CreatedAt)
+				return nil, err
 			}
-			if created.Before(since) {
-				reachedOlder = true
+			if _, dup := seen[order.TradeNo]; dup {
 				continue
 			}
-			out = append(out, payment.GatewayOrder{
-				TradeNo:        row.TradeID,
-				OrderID:        row.OrderID,
-				ParentTradeNo:  row.ParentTradeID,
-				TxHash:         row.BlockTransactionID,
-				ActualAmount:   decimal.NewFromFloat(row.ActualAmount),
-				ReceiveAddress: row.ReceiveAddress,
-				Token:          strings.ToUpper(row.Token),
-				Network:        strings.ToLower(row.Network),
-				Status:         epusdtGatewayStatus(row.Status),
-				CreatedAt:      created,
-			})
+			seen[order.TradeNo] = struct{}{}
+			progressed = true
+			if !order.CreatedAt.Before(since) {
+				out = append(out, order)
+			}
 		}
-		if reachedOlder || len(data.List) < epusdtAdminPageSize {
+		if len(seen) >= total {
 			return out, nil
+		}
+		if !progressed {
+			return nil, fmt.Errorf("epusdt admin orders: read %d of %d orders", len(seen), total)
 		}
 	}
 	return nil, fmt.Errorf("epusdt admin orders: more than %d orders in the window", epusdtAdminPageSize*epusdtAdminMaxPages)
+}
+
+type epusdtAdminOrderRow struct {
+	TradeID            string   `json:"trade_id"`
+	OrderID            string   `json:"order_id"`
+	ParentTradeID      string   `json:"parent_trade_id"`
+	BlockTransactionID string   `json:"block_transaction_id"`
+	ActualAmount       *float64 `json:"actual_amount"`
+	ReceiveAddress     string   `json:"receive_address"`
+	Token              string   `json:"token"`
+	Network            string   `json:"network"`
+	Status             *int     `json:"status"`
+	CreatedAt          string   `json:"created_at"`
+}
+
+func (r epusdtAdminOrderRow) gatewayOrder(since, now time.Time) (payment.GatewayOrder, error) {
+	tradeNo := strings.TrimSpace(r.TradeID)
+	if tradeNo == "" || r.ActualAmount == nil || r.Status == nil ||
+		strings.TrimSpace(r.ReceiveAddress) == "" || strings.TrimSpace(r.Token) == "" || strings.TrimSpace(r.Network) == "" {
+		return payment.GatewayOrder{}, fmt.Errorf("epusdt admin orders: order %q is missing fields", tradeNo)
+	}
+	created, err := parseEpusdtGatewayTime(r.CreatedAt, since, now)
+	if err != nil {
+		return payment.GatewayOrder{}, err
+	}
+	return payment.GatewayOrder{
+		TradeNo:        tradeNo,
+		OrderID:        strings.TrimSpace(r.OrderID),
+		ParentTradeNo:  strings.TrimSpace(r.ParentTradeID),
+		TxHash:         strings.TrimSpace(r.BlockTransactionID),
+		ActualAmount:   decimal.NewFromFloat(*r.ActualAmount),
+		ReceiveAddress: strings.TrimSpace(r.ReceiveAddress),
+		Token:          strings.ToUpper(strings.TrimSpace(r.Token)),
+		Network:        strings.ToLower(strings.TrimSpace(r.Network)),
+		Status:         epusdtGatewayStatus(*r.Status),
+		CreatedAt:      created,
+	}, nil
+}
+
+// parseEpusdtGatewayTime reads an order's created_at. The gateway renders it
+// in its local zone, and the admin API as deployed sends only the clock part
+// ("09:34:05") with no date. Rows are already filtered to created_at >= since,
+// so a clock-only value is the first instant at or after since with that time
+// of day; that is unambiguous only while the window is shorter than a day.
+func parseEpusdtGatewayTime(raw string, since, now time.Time) (time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	if t, err := time.ParseInLocation("2006-01-02 15:04:05", raw, epusdtGatewayZone); err == nil {
+		return t, nil
+	}
+	clock, err := time.Parse("15:04:05", raw)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("epusdt admin orders: bad created_at %q", raw)
+	}
+	if now.Sub(since) >= 24*time.Hour {
+		return time.Time{}, fmt.Errorf("epusdt admin orders: created_at %q has no date and the window exceeds a day", raw)
+	}
+	start := since.In(epusdtGatewayZone).Truncate(time.Second)
+	t := time.Date(start.Year(), start.Month(), start.Day(), clock.Hour(), clock.Minute(), clock.Second(), 0, epusdtGatewayZone)
+	if t.Before(start) {
+		t = t.AddDate(0, 0, 1)
+	}
+	// Later than now means the zone or the window filter is not what we assume.
+	if t.After(now.Add(epusdtAdminClockSkew)) {
+		return time.Time{}, fmt.Errorf("epusdt admin orders: created_at %q falls outside the window", raw)
+	}
+	return t, nil
 }
 
 func epusdtGatewayStatus(status int) string {

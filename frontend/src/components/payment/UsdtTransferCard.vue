@@ -11,7 +11,7 @@
       </button>
     </div>
     <p data-test="usdt-transfer-rule" class="mt-2 text-sm text-amber-900 dark:text-amber-100">{{ autoSettle ? t('payment.usdtQuote.feeDeducted') : t('payment.usdtQuote.exactOnly') }}</p>
-    <p class="mt-1 text-xs text-amber-800 dark:text-amber-200">{{ t('payment.usdtQuote.help') }}</p>
+    <p class="mt-1 text-xs text-amber-800 dark:text-amber-200">{{ autoSettle ? t('payment.usdtQuote.helpAuto') : t('payment.usdtQuote.help') }}</p>
   </div>
 </template>
 

@@ -46,15 +46,16 @@ func TestPaymentSettlementRegressionRepeatGatewayCallbackRemainsIdempotent(t *te
 }
 func TestPaymentSettlementRegressionDelayedQueueCoversOldCompetingGatewayOrder(t *testing.T) {
 	f := newAutoSettleFixture(t)
-	o := f.order("a@example.com", OrderStatusExpired, "first", "100", "100", f.now.Add(-4*time.Hour-5*time.Minute))
-	f.transfer(autoSettleTxHash, "99.9", f.now.Add(-4*time.Hour), 900)
-	// Discovered 2h30 ago, still within the 3h queue TTL.
+	o := f.order("a@example.com", OrderStatusExpired, "first", "100", "100", f.now.Add(-155*time.Minute))
+	f.transfer(autoSettleTxHash, "99.9", f.now.Add(-150*time.Minute), 900)
+	// Discovered an hour ago, still within the 3h deadline.
 	q := f.queue()
-	q.add(f.now.Add(-150*time.Minute), "binance", []string{manualSettleAddress}, f.scanner.incoming)
+	q.add(f.now.Add(-time.Hour), "binance", []string{manualSettleAddress}, f.scanner.incoming)
 	q.cursor = f.scanner.head - chainverify.MinConfirmations("binance")
-	f.provider.gateway = []payment.GatewayOrder{{TradeNo: "other-site", ActualAmount: decimal.RequireFromString("100"), Status: payment.GatewayOrderExpired, CreatedAt: f.now.Add(-390 * time.Minute)}}
+	f.provider.gateway = []payment.GatewayOrder{{TradeNo: "other-site", ActualAmount: decimal.RequireFromString("100"), Status: payment.GatewayOrderExpired, CreatedAt: f.now.Add(-320 * time.Minute)}}
 	n := f.run()
 	t.Logf("settled=%d status=%s", n, f.reload(o.ID).Status)
+	require.Len(t, f.audits(o.ID, auditActionAutoSkipped), 1)
 	require.Zero(t, n, "gateway window must start from the actual transfer time, not its discovery time")
 }
 
@@ -93,10 +94,13 @@ func TestPaymentSettlementRegressionBatchTransferChecksAllReceivingAddresses(t *
 	p := &regressionMultiAddressProvider{autoSettleProvider: f.provider}
 	p.gateway = []payment.GatewayOrder{{TradeNo: "other-site-b", ReceiveAddress: regressionAddressB, ActualAmount: decimal.RequireFromString("49.9"), Status: payment.GatewayOrderWaiting, CreatedAt: f.now.Add(-4 * time.Minute)}}
 	createPaymentProviderFromInstance = func(string, string, map[string]string) (payment.Provider, error) { return p, nil }
+	require.Zero(t, f.run())
+	require.Equal(t, OrderStatusPending, f.reload(o.ID).Status)
+	f.expire(o)
 	n := f.run()
 	t.Logf("settled=%d queried=%v balance=%v", n, p.queried, f.userRepo.getByIDUser.Balance)
 	require.Zero(t, n, "batch transaction includes a payment matching another merchant at the second address")
-	require.Equal(t, OrderStatusPending, f.reload(o.ID).Status)
+	require.Equal(t, OrderStatusExpired, f.reload(o.ID).Status)
 	require.Zero(t, f.userRepo.getByIDUser.Balance)
 	logs := f.audits(o.ID, auditActionAutoSkipped)
 	require.Len(t, logs, 1)
@@ -107,6 +111,8 @@ func TestPaymentSettlementRegressionCallbackAfterAutoSettlement(t *testing.T) {
 	f := newAutoSettleFixture(t)
 	o := f.order("a@example.com", OrderStatusPending, "first", "150", "150.15", f.now.Add(-5*time.Minute))
 	f.transfer(autoSettleTxHash, "149.9", f.now.Add(-time.Minute), 900)
+	require.Equal(t, 0, f.run(), "still pending")
+	f.expire(o)
 	require.Equal(t, 1, f.run())
 	balance := f.userRepo.getByIDUser.Balance
 	ctx := context.Background()
@@ -136,6 +142,8 @@ func TestPaymentSettlementRegressionSingleAddressMultipleLogs(t *testing.T) {
 	f.scanner.incoming = append(f.scanner.incoming, second)
 	hash, _ := chainverify.NormalizeTxHash(autoSettleTxHash)
 	f.scanner.transfers[hash] = append(f.scanner.transfers[hash], second.Transfer)
+	require.Equal(t, 0, f.run(), "still pending")
+	f.expire(o)
 	require.Equal(t, 1, f.run())
 	require.Equal(t, 709.29, f.reload(o.ID).Amount)
 }
@@ -149,8 +157,9 @@ func TestPaymentSettlementRegressionReceiptDetectsAdditionalRecipient(t *testing
 	second.To = regressionAddressB
 	second.Amount = decimal.RequireFromString("0.9")
 	f.scanner.transfers[hash] = append(f.scanner.transfers[hash], second)
+	f.expire(o)
 	require.Zero(t, f.run(), "full receipt must be checked even when the scan only returned one recipient")
-	require.Equal(t, OrderStatusPending, f.reload(o.ID).Status)
+	require.Equal(t, OrderStatusExpired, f.reload(o.ID).Status)
 	require.Len(t, f.audits(o.ID, auditActionAutoSkipped), 1)
 }
 
