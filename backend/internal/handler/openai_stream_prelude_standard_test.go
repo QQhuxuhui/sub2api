@@ -67,6 +67,7 @@ func requireStandardStream(t *testing.T, events []gjson.Result) string {
 	require.NotContains(t, types[3:], "response.created")
 	require.NotContains(t, types[3:], "response.in_progress")
 	require.NotContains(t, types[3:], "response.queued")
+	require.NotContains(t, types, "keepalive", "not a Responses event type")
 	first := events[0].Get("response")
 	id := first.Get("id").String()
 	require.Regexp(t, `^resp_[0-9a-f]{50}$`, id)
@@ -201,7 +202,7 @@ func TestStandardOpening_KeepalivesUntilRealOutput(t *testing.T) {
 	events := parseSSE(t, body)
 	requireStandardStream(t, events)
 	require.Equal(t, "response.completed", events[len(events)-1].Get("type").String())
-	require.Contains(t, body, "event: keepalive\ndata: {\"type\":\"keepalive\",\"sequence_number\":3}\n\n")
+	require.Contains(t, body, "event: response.heartbeat\ndata: {\"type\":\"response.heartbeat\",\"sequence_number\":3}\n\n")
 }
 
 func TestStandardOpening_Failures(t *testing.T) {
@@ -509,6 +510,7 @@ func TestStandardOpening_BrokenKeepalivesInEveryOrder(t *testing.T) {
 					kept := 0
 					for i, e := range events {
 						require.EqualValues(t, i, e.Get("sequence_number").Int(), name)
+						require.NotEqual(t, "keepalive", e.Get("type").String(), name)
 						if e.Get("delta").String() == "kept" {
 							kept++
 						}

@@ -393,7 +393,7 @@ func (w *openAIStreamPreludeWriter) neutralEvent(first bool) []byte {
 			if first {
 				return w.std.opening(w.req.model, w.event)
 			}
-			return w.std.event("keepalive")
+			return w.std.event(w.event)
 		}
 		if !first {
 			return []byte("event: keepalive\ndata: {\"type\":\"keepalive\"}\n\n")

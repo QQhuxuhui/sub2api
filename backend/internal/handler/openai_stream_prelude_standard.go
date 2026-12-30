@@ -22,7 +22,9 @@ import (
 // response.in_progress, then the early event — and fits the upstream's stream
 // behind it: its own lifecycle openings are dropped, every event is numbered on
 // from ours, and the response keeps the id and creation time it was opened
-// with. Nothing else of an event is touched.
+// with. Nothing else of an event is touched, except that a keepalive, the
+// upstream's or ours, goes out as another early event: "keepalive" is not a
+// Responses event type, and strict checkers of the stream reject it.
 //
 // The client therefore sees another response id than the upstream's, so the
 // option is only used for responses that cannot be continued (store false).
@@ -58,6 +60,7 @@ func openAIResponsesStateless(body []byte, previousResponseID string) bool {
 // lock guards it.
 type openAIStreamPreludeStandard struct {
 	id         string
+	early      string // the early event's type; keepalives go out as it too
 	createdAt  int64
 	next       int    // the next event's sequence_number
 	upstreamID string // the last id an upstream gave the response
@@ -83,6 +86,7 @@ func (s *openAIStreamPreludeStandard) event(eventType string) []byte {
 
 // opening is response.created, response.in_progress and the early event.
 func (s *openAIStreamPreludeStandard) opening(model, event string) []byte {
+	s.early = event
 	s.id = "resp_" + openAIStreamPreludeRandomHex(25)
 	s.createdAt = time.Now().Unix()
 	if s.skipping {
@@ -301,6 +305,8 @@ func (s *openAIStreamPreludeStandard) rewrite(frame []byte) (out []byte, real bo
 	switch eventType {
 	case "response.created", "response.in_progress", "response.queued":
 		return nil, false
+	case "keepalive":
+		return s.event(s.early), false
 	}
 
 	var err error
@@ -338,7 +344,7 @@ func (s *openAIStreamPreludeStandard) rewrite(frame []byte) (out []byte, real bo
 		out = append(out, payload...)
 		out = append(out, line[len(bytes.TrimRight(line, "\r\n")):]...)
 	}
-	return out, eventType != "keepalive"
+	return out, true
 }
 
 // writeStandard passes the handler's output on through the rewriter.
