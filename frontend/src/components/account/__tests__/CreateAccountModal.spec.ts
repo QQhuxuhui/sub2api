@@ -360,6 +360,24 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     expect(createAccountMock.mock.calls[0]?.[0]?.extra?.openai_long_context_billing_enabled).toBe(false)
   })
 
+  it('sends claude_code_only only when the toggle is on, and shows it for Claude accounts only', async () => {
+    await submitApiKeyAccount('anthropic')
+    expect(createAccountMock.mock.calls[0]?.[0]?.extra ?? {}).not.toHaveProperty('claude_code_only')
+
+    const openai = mountModal()
+    await selectButtonByText(openai, 'OpenAI')
+    expect(openai.find('[data-testid="claude-code-only"]').exists()).toBe(false)
+
+    const wrapper = mountModal()
+    await selectButtonByText(wrapper, 'admin.accounts.claudeConsole')
+    await wrapper.get('[data-testid="claude-code-only"] button[role="switch"]').trigger('click')
+    await wrapper.get('form#create-account-form input[type="text"]').setValue('Claude')
+    await wrapper.get('form#create-account-form input[type="password"]').setValue('test-api-key')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await flushPromises()
+    expect(createAccountMock.mock.calls[1]?.[0]?.extra?.claude_code_only).toBe(true)
+  })
+
   it('omits the upstream request id header from extra when left empty', async () => {
     await submitApiKeyAccount('openai')
 

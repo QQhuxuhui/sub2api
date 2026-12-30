@@ -338,6 +338,29 @@ describe('EditAccountModal', () => {
 
   afterEach(() => vi.useRealTimers())
 
+  it('toggles claude_code_only for Claude accounts and hides it elsewhere', async () => {
+    expect(mountModal().find('[data-testid="claude-code-only"]').exists()).toBe(false)
+
+    const account = {
+      ...buildAccount(),
+      platform: 'anthropic',
+      credentials: { base_url: 'https://api.anthropic.com' },
+      credentials_status: { has_api_key: true },
+      extra: { keep: 1, claude_code_only: true },
+    }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    const toggle = wrapper.get('[data-testid="claude-code-only"] button[role="switch"]')
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    await toggle.trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+    const extra = updateAccountMock.mock.calls[0]?.[1]?.extra
+    expect(extra).toMatchObject({ keep: 1 })
+    expect(extra).not.toHaveProperty('claude_code_only')
+  })
+
   it('uses the saved connection until the administrator changes the upstream', async () => {
     const account = buildAccount()
     account.notes = 'local notes'

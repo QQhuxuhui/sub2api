@@ -3343,6 +3343,7 @@
           <label class="input-label">{{ t('common.status') }}</label>
           <Select v-model="form.status" :options="statusOptions" />
         </div>
+        <ClaudeCodeOnlyToggle v-if="account?.platform === 'anthropic'" v-model="claudeCodeOnly" class="mt-3" />
         <TempUnschedExemptToggle v-model="tempUnschedExempt" />
 
         <!-- Mixed Scheduling (only for antigravity accounts, read-only in edit mode) -->
@@ -3499,6 +3500,8 @@ import GroupSelector from '@/components/common/GroupSelector.vue'
 import ModelWhitelistSelector from '@/components/account/ModelWhitelistSelector.vue'
 import GrokModelDiagnosticsPanel from '@/components/account/GrokModelDiagnosticsPanel.vue'
 import QuotaLimitCard from '@/components/account/QuotaLimitCard.vue'
+import ClaudeCodeOnlyToggle from '@/components/account/ClaudeCodeOnlyToggle.vue'
+import { applyClaudeCodeOnly, readClaudeCodeOnly } from '@/components/account/claudeCodeOnly'
 import TempUnschedExemptToggle from '@/components/account/TempUnschedExemptToggle.vue'
 import { applyTempUnschedExempt, readTempUnschedExempt } from '@/components/account/tempUnschedExempt'
 import GrokBaseUrlPresets from '@/components/account/GrokBaseUrlPresets.vue'
@@ -4179,6 +4182,7 @@ const upstreamBillingRateSyncEnabled = ref(false)
 const mixedScheduling = ref(false) // For antigravity accounts: enable mixed scheduling
 // 上游ID：直接上游声明请求标识的响应头名，留空不记录。
 const upstreamRequestIdHeader = ref('')
+const claudeCodeOnly = ref(false)
 const tempUnschedExempt = ref(false)
 let tempUnschedExemptNewlyEnabled = false
 
@@ -4765,6 +4769,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
 	mixedScheduling.value = extra?.mixed_scheduling === true
 	allowOverages.value = extra?.allow_overages === true
 	upstreamRequestIdHeader.value = readUpstreamRequestIdHeader(extra)
+	claudeCodeOnly.value = readClaudeCodeOnly(newAccount)
 	tempUnschedExempt.value = readTempUnschedExempt(extra)
 	openAIImagesUrlToB64JsonEnabled.value = extra?.images_url_to_b64_json === true
 	openAIImageSizeTiers.value = readOpenAIImageSizeTiers(extra)
@@ -6573,6 +6578,7 @@ const handleSubmit = async () => {
     }
 
     tempUnschedExemptNewlyEnabled = applyTempUnschedExempt(updatePayload, props.account.extra, tempUnschedExempt.value)
+    applyClaudeCodeOnly(updatePayload, props.account, claudeCodeOnly.value)
 
     const canContinue = await ensureAntigravityMixedChannelConfirmed(async () => {
       await submitUpdateAccount(accountID, updatePayload)

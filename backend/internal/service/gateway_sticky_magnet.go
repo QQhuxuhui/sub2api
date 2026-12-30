@@ -60,7 +60,7 @@ func stickyMagnetAccountStateUsable(account *Account) bool {
 // that the account gives a reliable health signal: others are never kept or
 // targeted there (magnet off for them). count_tokens keeps the state test.
 func stickyMagnetAccountUsableFor(ctx context.Context, account *Account) bool {
-	if !stickyMagnetAccountStateUsable(account) {
+	if !stickyMagnetAccountStateUsable(account) || claudeCodeOnlyBlocks(ctx, account) {
 		return false
 	}
 	return anthropicStickyMagnetHealthFromContext(ctx) == nil || stickyMagnetHealthEligible(account)

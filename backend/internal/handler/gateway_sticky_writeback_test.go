@@ -159,7 +159,9 @@ func TestGatewayMessagesStickyWritebackAfterForward(t *testing.T) {
 			// rebindOnServe runs during on the serving forward instead of the
 			// failing one.
 			rebindOnServe bool
-			wantSeen      []int64
+			// claudeCodeOnly restricts account 9455 to Claude Code clients.
+			claudeCodeOnly bool
+			wantSeen       []int64
 			// wantWrites counts the terminal writes; reads and admission-time
 			// writes made before the forward are not counted.
 			wantWrites       int
@@ -213,6 +215,11 @@ func TestGatewayMessagesStickyWritebackAfterForward(t *testing.T) {
 				during: func(c *stickyWritebackCache) { c.accountID = 9455 },
 			},
 			{
+				// 会话绑在「仅限 Claude Code」账号上：先清绑定，换号后绑到最终接单的账号。
+				name: "profit gate bound to a Claude Code only account failover", bound: 9455, claudeCodeOnly: true, failover: true, profitGate: true,
+				wantSeen: []int64{9401, 9499}, wantWrites: 1, checkFinal: true, wantFinal: 9499, wantSecondLookup: 9499,
+			},
+			{
 				// Without a profit gate the scheduler binds before every forward,
 				// so a failed account found in the key was bound by another request
 				// and is kept.
@@ -244,6 +251,7 @@ func TestGatewayMessagesStickyWritebackAfterForward(t *testing.T) {
 				// third is only bound by the other request; it only has to resolve
 				// as a known account.
 				third := newAccount(9455, 2, true)
+				third.Extra[service.AccountExtraClaudeCodeOnly] = tt.claudeCodeOnly
 				servedID := account.ID
 				if tt.failover {
 					servedID = other.ID

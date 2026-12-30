@@ -143,6 +143,7 @@ type magnetEnv struct {
 	mem      *magnetHandlerMem
 	upstream *magnetUpstream
 	key      *service.APIKey
+	cheap    *service.Account
 }
 
 func runMagnetMessages(t *testing.T, bound int64, status map[int64]int) (*magnetHandlerMem, *magnetUpstream) {
@@ -194,7 +195,7 @@ func newMagnetEnv(t *testing.T, bound int64, status map[int64]int) *magnetEnv {
 		anthropicStickyMagnetService: magnet,
 	}
 	key := &service.APIKey{ID: 9503, UserID: 9504, GroupID: &groupID, Group: group, User: &service.User{ID: 9504, Balance: 100}}
-	return &magnetEnv{h: h, mem: mem, upstream: upstream, key: key}
+	return &magnetEnv{h: h, mem: mem, upstream: upstream, key: key, cheap: cheap}
 }
 
 // run sends one Messages request of the session and returns the status.

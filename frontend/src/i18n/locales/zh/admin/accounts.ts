@@ -1332,6 +1332,11 @@ export default {
       mixedSchedulingHint: '启用后可参与 Anthropic/Gemini 分组的调度',
       mixedSchedulingTooltip:
         '！！注意！！ Antigravity Claude 和 Anthropic Claude 无法在同个上下文中使用，如果你同时有 Anthropic 账号和 Antigravity 账号，开启此选项会导致经常 400 报错。开启后，请用分组功能做好 Antigravity 账号和 Anthropic 账号的隔离。一定要弄明白再开启！！',
+      claudeCodeOnly: {
+        label: '仅限 Claude Code 客户端',
+        tooltip: '其他客户端的请求会跳过此账号',
+        badge: '仅 CC'
+      },
       tempUnschedExempt: {
         label: '永不临时下线',
         tooltip:

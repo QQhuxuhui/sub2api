@@ -242,6 +242,8 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 		_, excluded := excludedIDs[accountID]
 		return excluded
 	}
+	// 会话绑在「仅限 Claude Code」账号上而本请求不是：清掉绑定，按新会话处理。
+	stickyAccountID = s.dropClaudeCodeOnlyBinding(ctx, groupID, sessionHash, stickyAccountID, accountByID[stickyAccountID])
 	// 优先级磁性：记录本次选号的粘性号（本请求已回流时换成回流目标），见 gateway_sticky_magnet.go。
 	stickyAccountID = s.anthropicStickyMagnetObserve(ctx, groupID, stickyAccountID, accountByID)
 
@@ -312,7 +314,9 @@ func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, gro
 			}
 			if !s.isAccountSchedulableForModelSelection(ctx, account, requestedModel) {
 				filteredModelScope++
-				modelScopeSkippedIDs = append(modelScopeSkippedIDs, account.ID)
+				if !claudeCodeOnlyBlocks(ctx, account) {
+					modelScopeSkippedIDs = append(modelScopeSkippedIDs, account.ID)
+				}
 				continue
 			}
 			// 配额检查
@@ -1180,6 +1184,11 @@ func (s *GatewayService) isAccountSchedulableForSelection(account *Account) bool
 
 func (s *GatewayService) isAccountSchedulableForModelSelection(ctx context.Context, account *Account, requestedModel string) bool {
 	if account == nil {
+		return false
+	}
+	// 账号「仅限 Claude Code 客户端」：见 account_claude_code_only.go。
+	if claudeCodeOnlyBlocks(ctx, account) {
+		slog.Debug("account.claude_code_only_skip", "account_id", account.ID, "model", requestedModel)
 		return false
 	}
 	return account.IsSchedulableForModelWithContext(ctx, requestedModel)
@@ -2463,6 +2472,7 @@ type selectionFailureStats struct {
 	ModelRateLimited   int
 	ProfitThreshold    int
 	ProfitInvalidRate  int
+	ClientRestricted   int
 	SamplePlatformIDs  []int64
 	SampleMappingIDs   []int64
 	SampleRateLimitIDs []string
@@ -2486,7 +2496,7 @@ func (s *GatewayService) logDetailedSelectionFailure(
 	stats := s.collectSelectionFailureStats(ctx, accounts, requestedModel, platform, excludedIDs, allowMixedScheduling)
 	logger.LegacyPrintf(
 		"service.gateway",
-		"[SelectAccountDetailed] group_id=%v model=%s platform=%s session=%s total=%d eligible=%d excluded=%d unschedulable=%d platform_filtered=%d model_unsupported=%d model_rate_limited=%d profit_threshold=%d profit_invalid_account_rate=%d sample_platform_filtered=%v sample_model_unsupported=%v sample_model_rate_limited=%v",
+		"[SelectAccountDetailed] group_id=%v model=%s platform=%s session=%s total=%d eligible=%d excluded=%d unschedulable=%d platform_filtered=%d model_unsupported=%d model_rate_limited=%d profit_threshold=%d profit_invalid_account_rate=%d sample_platform_filtered=%v sample_model_unsupported=%v sample_model_rate_limited=%v client_restricted=%d",
 		derefGroupID(groupID),
 		requestedModel,
 		platform,
@@ -2503,6 +2513,7 @@ func (s *GatewayService) logDetailedSelectionFailure(
 		stats.SamplePlatformIDs,
 		stats.SampleMappingIDs,
 		stats.SampleRateLimitIDs,
+		stats.ClientRestricted,
 	)
 	return stats
 }
@@ -2541,6 +2552,8 @@ func (s *GatewayService) collectSelectionFailureStats(
 			stats.ProfitThreshold++
 		case openAIProfitFilterReasonInvalidAccountRate:
 			stats.ProfitInvalidRate++
+		case selectionFailureClientRestricted:
+			stats.ClientRestricted++
 		default:
 			stats.Eligible++
 		}
@@ -2577,6 +2590,9 @@ func (s *GatewayService) diagnoseSelectionFailure(
 			Category: "model_unsupported",
 			Detail:   fmt.Sprintf("model=%s", requestedModel),
 		}
+	}
+	if claudeCodeOnlyBlocks(ctx, acc) {
+		return selectionFailureDiagnosis{Category: selectionFailureClientRestricted}
 	}
 	if !s.isAccountSchedulableForModelSelection(ctx, acc, requestedModel) {
 		remaining := acc.GetRateLimitRemainingTimeWithContext(ctx, requestedModel).Truncate(time.Second)
@@ -2625,7 +2641,7 @@ func appendSelectionFailureRateSample(samples []string, accountID int64, remaini
 
 func summarizeSelectionFailureStats(stats selectionFailureStats) string {
 	return fmt.Sprintf(
-		"total=%d eligible=%d excluded=%d unschedulable=%d platform_filtered=%d model_unsupported=%d model_rate_limited=%d profit_threshold=%d profit_invalid_account_rate=%d",
+		"total=%d eligible=%d excluded=%d unschedulable=%d platform_filtered=%d model_unsupported=%d model_rate_limited=%d profit_threshold=%d profit_invalid_account_rate=%d client_restricted=%d",
 		stats.Total,
 		stats.Eligible,
 		stats.Excluded,
@@ -2635,6 +2651,7 @@ func summarizeSelectionFailureStats(stats selectionFailureStats) string {
 		stats.ModelRateLimited,
 		stats.ProfitThreshold,
 		stats.ProfitInvalidRate,
+		stats.ClientRestricted,
 	)
 }
 

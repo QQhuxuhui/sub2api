@@ -1690,6 +1690,8 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		"quota_weekly_reset_hour",
 		"quota_reset_timezone",
 		"mixed_scheduling",
+		// 「仅限 Claude Code 客户端」在候选过滤阶段判定，裁掉后非客户端仍会选到受限账号。
+		service.AccountExtraClaudeCodeOnly,
 		// Antigravity overage/credits 调度依赖：调度器选号时 IsOveragesEnabled() 读 allow_overages、
 		// IsPrivacySet() 读 privacy_mode。若不放进快照，被模型限流的 overage 账号会因
 		// IsOveragesEnabled()==false 而无法触发 overage 放行分支，被错误踢出调度
