@@ -266,7 +266,8 @@ func TestStandardOpening_KeepaliveWithOddData(t *testing.T) {
 	openAIStreamPreludeHeartbeat = 10 * time.Millisecond
 	t.Cleanup(func() { openAIStreamPreludeHeartbeat = old })
 	for _, data := range []string{"data: ping\n", "data:\n", "data: null\n", "data: {}\n", "data: {\"type\":\"keepalive\"}\n", "",
-		"data: null\ndata: ping\n", "data: {}\ndata: ping\ndata: pong\n", "data: 1\ndata: 2\n", "data: ping\ndata: null\n"} {
+		"data: null\ndata: ping\n", "data: {}\ndata: ping\ndata: pong\n", "data: 1\ndata: 2\n", "data: ping\ndata: null\n",
+		"data: {}\ndata: {}\n", "data: {\"a\":1}\n: note\ndata: {\"b\":2}\n"} {
 		for _, size := range []int{1, 7, 1 << 20} {
 			frame := "event: keepalive\n" + data + "\n"
 			body := serveStandard(t, func(c *gin.Context) {
@@ -617,18 +618,16 @@ func TestStandardOpening_HugeKeepalive(t *testing.T) {
 		"event: keepalive\ndata: " + strings.Repeat("x", 256-len("event: keepalive\ndata: \n")) + "\n\n",
 		"data: {\"type\":\"keepalive\",\"pad\":\"" + pad + "\"}\n\n",
 	} {
-		for _, size := range []int{1, 50, 1 << 20} {
+		for cut := 0; cut < len(frame); cut++ {
 			s := &openAIStreamPreludeStandard{}
 			s.opening("gpt-6.1", "response.custom")
 			var out []byte
-			for rest := frame; rest != ""; {
-				n := min(size, len(rest))
-				got, real := feedStandard(s, []byte(rest[:n]))
+			for _, piece := range []string{frame[:cut], frame[cut:]} {
+				got, real := feedStandard(s, []byte(piece))
 				require.False(t, real, frame)
 				out = append(out, got...)
-				rest = rest[n:]
 			}
-			require.Equal(t, want, string(out), "%q by %d", frame, size)
+			require.Equal(t, want, string(out), "%q cut at %d", frame, cut)
 			got, real := feedStandard(s, []byte(next))
 			require.True(t, real)
 			require.Equal(t, wantNext, string(got))
@@ -637,20 +636,30 @@ func TestStandardOpening_HugeKeepalive(t *testing.T) {
 	// Broken off before a huge event of the next account: that one is kept.
 	for _, broken := range []string{"event: keepalive\n", "event: keepalive\ndata: {}\n"} {
 		huge := "data: {\"type\":\"z\",\"pad\":\"" + pad + "\"}\n\n"
-		for _, size := range []int{50, 1 << 20} {
+		for cut := 0; cut <= len(broken)+len("data: {\"type\":\"z\""); cut++ {
 			s := &openAIStreamPreludeStandard{}
 			s.opening("gpt-6.1", "response.custom")
-			var out []byte
-			var output bool
-			for rest := broken + huge; rest != ""; {
-				n := min(size, len(rest))
-				got, real := feedStandard(s, []byte(rest[:n]))
-				output = output || real
-				out = append(out, got...)
-				rest = rest[n:]
+			all := broken + huge
+			out, _ := feedStandard(s, []byte(all[:cut]))
+			got, real := feedStandard(s, []byte(all[cut:]))
+			require.True(t, real)
+			require.Equal(t, huge, string(append(out, got...)), "%q cut at %d", broken, cut)
+		}
+	}
+	// The huge one broke off, then the next account.
+	for _, start := range []string{next, "event: y\n" + next, "data: {\"error\":{}}\n\n", "data: [DONE]\n\n"} {
+		for _, broken := range []string{"event: keepalive\ndata: " + pad + "\n", "data: {\"type\":\"keepalive\",\"pad\":\"" + pad + "\"}\n"} {
+			for cut := 0; cut < len(broken+start); cut++ {
+				s := &openAIStreamPreludeStandard{}
+				s.opening("gpt-6.1", "response.custom")
+				out, a := feedStandard(s, []byte((broken + start)[:cut]))
+				got, b := feedStandard(s, []byte((broken + start)[cut:]))
+				require.True(t, a || b)
+				plain := &openAIStreamPreludeStandard{}
+				plain.opening("gpt-6.1", "response.custom")
+				want, _ := feedStandard(plain, []byte(start))
+				require.Equal(t, string(want), string(append(out, got...)), "%q cut at %d", start, cut)
 			}
-			require.True(t, output)
-			require.Equal(t, huge, string(out))
 		}
 	}
 	// Begun before the opening, it was dropped already: no event for the rest.

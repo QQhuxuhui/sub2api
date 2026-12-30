@@ -68,11 +68,10 @@ type openAIStreamPreludeStandard struct {
 	frame     []byte // the event being received, without its closing blank line
 	lineStart int    // where the current line starts in frame
 	lineOpen  bool   // the current line has content
-	keepalive bool   // frame starts as a keepalive event
-	complete  bool   // that keepalive has its data already
+	keepalive bool   // frame is a keepalive event, kept as openAIStreamKeepalive*
+	dropLine  bool   // the rest of the current line belongs to that keepalive
 	skipping  bool   // the current event is a keepalive begun before the opening: drop it
 	passing   bool   // passing the current event up to its blank line
-	dropping  bool   // while passing: it is a keepalive already answered for
 }
 
 func (s *openAIStreamPreludeStandard) take() int {
@@ -92,7 +91,7 @@ func (s *openAIStreamPreludeStandard) opening(model, event string) []byte {
 	s.createdAt = time.Now().Unix()
 	if s.skipping {
 		// Stands for the part already dropped, so that feed sees whose rest follows.
-		s.frame = append(s.frame, "event: keepalive\n"...)
+		s.frame = append(s.frame, openAIStreamKeepaliveHead...)
 		s.lineStart, s.keepalive = len(s.frame), true
 	}
 	var out []byte
@@ -149,10 +148,22 @@ func (s *openAIStreamPreludeStandard) dropKeepalives(p []byte) []byte {
 	return out
 }
 
-// startsOpenAIStreamEvent reports whether a line cannot belong to the keepalive
-// event before it. An upstream may break off inside a keepalive, which the
-// service writes line by line; the next account's stream then follows without
-// a blank line between them and must not be taken for its rest.
+// What is kept of a keepalive event while it is received: that it is one, and
+// whether it has data. So it needs no memory, whatever the upstream puts in it.
+const (
+	openAIStreamKeepaliveHead = "event: keepalive\n"
+	openAIStreamKeepaliveData = "data: {}\n"
+)
+
+// openAIStreamPreludeSniffMax is how much of a line over the limit is read to
+// tell what it is.
+const openAIStreamPreludeSniffMax = 64 << 10
+
+// startsOpenAIStreamEvent reports whether a line, or the beginning of one,
+// cannot belong to the keepalive event before it. An upstream may break off
+// inside a keepalive, which the service writes line by line; the next account's
+// stream then follows without a blank line between them and must not be taken
+// for its rest.
 func startsOpenAIStreamEvent(line []byte) bool {
 	if bytes.HasPrefix(line, []byte("event:")) {
 		return true
@@ -161,51 +172,61 @@ func startsOpenAIStreamEvent(line []byte) bool {
 	if !ok {
 		return false
 	}
-	eventType := gjson.GetBytes(value, "type").String()
-	return eventType != "" && eventType != "keepalive"
+	value = bytes.TrimSpace(value)
+	if !bytes.HasPrefix(value, []byte("{")) {
+		return bytes.Equal(value, []byte("[DONE]"))
+	}
+	if eventType := gjson.GetBytes(value, "type").String(); eventType != "" {
+		return eventType != "keepalive"
+	}
+	return gjson.GetBytes(value, "error").Exists()
 }
 
-// startsOpenAIStreamData reports whether data after a keepalive's complete data
-// is an event of its own rather than one more line of the keepalive's.
-func startsOpenAIStreamData(data []byte) bool {
-	data = bytes.TrimSpace(data)
-	return bytes.HasPrefix(data, []byte("{")) || bytes.Equal(data, []byte("[DONE]"))
-}
-
-// oversizedKeepalive reports whether the event that outgrew the limit with part
-// is a keepalive. The line it outgrew it in may be incomplete.
-func (s *openAIStreamPreludeStandard) oversizedKeepalive(part []byte) bool {
+// endLine judges the line just completed. A keepalive that broke off is
+// forgotten when the line starts another event.
+func (s *openAIStreamPreludeStandard) endLine() {
 	line := s.frame[s.lineStart:]
-	if len(line) == 0 {
-		line = part
+	switch {
+	case s.lineStart == 0:
+		s.keepalive = firstbyte.IsSSEHeartbeatOnly(line)
+	case s.keepalive && startsOpenAIStreamEvent(line):
+		s.frame = s.frame[:copy(s.frame, line)]
+		s.lineStart, s.skipping = 0, false
+		line = s.frame
+		s.keepalive = firstbyte.IsSSEHeartbeatOnly(line)
+	}
+	if s.keepalive {
+		s.keepKeepalive(bytes.HasPrefix(line, []byte("data:")))
+	}
+	s.lineStart = len(s.frame)
+}
+
+// keepKeepalive reduces the frame, a keepalive, to what is kept of one.
+func (s *openAIStreamPreludeStandard) keepKeepalive(data bool) {
+	data = data || s.lineStart > len(openAIStreamKeepaliveHead)
+	s.keepalive = true
+	s.frame = append(s.frame[:0], openAIStreamKeepaliveHead...)
+	if data {
+		s.frame = append(s.frame, openAIStreamKeepaliveData...)
+	}
+	s.lineStart = len(s.frame)
+}
+
+// overLimitKeepalive reports whether the current line, which part takes over
+// the limit, belongs to a keepalive.
+func (s *openAIStreamPreludeStandard) overLimitKeepalive(part []byte) bool {
+	line := s.frame[s.lineStart:]
+	if len(line) < openAIStreamPreludeSniffMax {
+		more := part[:min(len(part), openAIStreamPreludeSniffMax-len(line))]
+		line = append(append(make([]byte, 0, len(line)+len(more)), line...), more...)
+	} else {
+		line = line[:openAIStreamPreludeSniffMax]
 	}
 	if s.keepalive {
 		return !startsOpenAIStreamEvent(line)
 	}
 	value, isData := bytes.CutPrefix(line, []byte("data:"))
 	return s.lineStart == 0 && isData && gjson.GetBytes(value, "type").String() == "keepalive"
-}
-
-// dropBrokenKeepalive forgets a keepalive event that broke off, when the line
-// just completed starts another one.
-func (s *openAIStreamPreludeStandard) dropBrokenKeepalive() {
-	line := s.frame[s.lineStart:]
-	data, isData := bytes.CutPrefix(line, []byte("data:"))
-	switch {
-	case s.lineStart == 0:
-		s.keepalive = firstbyte.IsSSEHeartbeatOnly(line)
-	case !s.keepalive:
-		return
-	case startsOpenAIStreamEvent(line) || isData && s.complete && startsOpenAIStreamData(data):
-		s.frame = s.frame[:copy(s.frame, line)]
-		s.skipping = false
-		s.keepalive = firstbyte.IsSSEHeartbeatOnly(s.frame)
-		data, isData = bytes.CutPrefix(s.frame, []byte("data:"))
-		s.complete = false
-	}
-	if s.keepalive && isData && gjson.ValidBytes(data) {
-		s.complete = true
-	}
 }
 
 // feed takes what the handler wrote and emits what the client gets for it:
@@ -229,38 +250,39 @@ func (s *openAIStreamPreludeStandard) feed(p []byte, emit func([]byte)) (real bo
 		}
 		switch {
 		case s.passing:
-			if !s.dropping {
-				emit(part)
-			}
+			emit(part)
 			s.passing = !frameEnd
-			s.dropping = s.dropping && s.passing
+		case s.dropLine:
+			s.dropLine = !ended
 		case ended && len(s.frame) == 0 && part[0] == ':':
 			emit(part) // a comment between events goes out at once
 		case len(s.frame)+len(part) > openAIStreamPreludeFrameMax:
 			slog.Warn("openai_stream_prelude.frame_too_large", "buffered", len(s.frame), "bytes", len(part))
-			if s.oversizedKeepalive(part) {
-				if !s.skipping {
-					emit(s.event(s.early))
-				}
-				s.dropping = !frameEnd
-			} else {
-				rest := s.frame
-				if s.keepalive { // one that broke off before this event
-					rest = s.frame[s.lineStart:]
-				}
-				if len(rest) > 0 {
-					emit(rest)
-				}
-				emit(part)
-				real = true
+			if s.overLimitKeepalive(part) {
+				s.keepKeepalive(true)
+				s.dropLine = !ended
+				continue
 			}
+			rest := s.frame
+			if s.keepalive { // one that broke off before this event
+				rest = s.frame[s.lineStart:]
+			}
+			if len(rest) > 0 {
+				emit(rest)
+			}
+			emit(part)
+			real = true
 			s.resetFrame()
 			s.frame, s.passing = nil, !frameEnd
 		default:
 			s.frame = append(s.frame, part...)
+			if ended && s.lineStart == 0 && s.frame[0] == ':' {
+				emit(s.frame) // the same comment, written in pieces
+				s.resetFrame()
+				continue
+			}
 			if ended && !frameEnd {
-				s.dropBrokenKeepalive()
-				s.lineStart = len(s.frame)
+				s.endLine()
 			}
 			if !frameEnd {
 				continue
@@ -283,12 +305,15 @@ func (s *openAIStreamPreludeStandard) resetFrame() {
 	if cap(s.frame) > openAIStreamPreludeLineBufferMax {
 		s.frame = nil
 	}
-	s.lineStart, s.skipping, s.keepalive, s.complete = 0, false, false, false
+	s.lineStart, s.skipping, s.keepalive = 0, false, false
 }
 
 // flush returns what is left of an event the stream ended in.
 func (s *openAIStreamPreludeStandard) flush() (out []byte, real bool) {
-	if len(s.frame) == 0 || s.skipping {
+	if len(s.frame) > s.lineStart {
+		s.endLine()
+	}
+	if len(s.frame) == 0 || s.keepalive {
 		return nil, false
 	}
 	out, real = s.rewrite(s.frame)
