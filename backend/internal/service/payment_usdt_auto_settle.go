@@ -377,6 +377,20 @@ func (q *autoSettleQueue) giveToAdmin(ctx context.Context, s *PaymentService, t 
 	q.skipped[t.hash] = struct{}{}
 }
 
+// unrecordedVerdict returns the transfer whose unwritten verdict names the
+// order. It looks at every queue: the transfer may have paid an address or
+// network the instance no longer uses, and then no pass visits it.
+func (a *usdtAutoSettler) unrecordedVerdict(orderID int64) string {
+	for _, q := range a.queues {
+		for h, t := range q.transfers {
+			if t.unrecorded != nil && slices.Contains(t.unrecorded.orderIDs, orderID) {
+				return h
+			}
+		}
+	}
+	return ""
+}
+
 // recordAutoSettleSkip writes one audit line per candidate order so the admin sees in
 // the order history why a payment was not settled automatically. It must not be
 // lost to the pass running out of time.
@@ -623,6 +637,10 @@ func (p *autoSettlePass) attribute(ctx context.Context, t *autoSettleTransfer) (
 
 // obstacle reports why an attributed transfer may not be credited, or nil.
 func (p *autoSettlePass) obstacle(ctx context.Context, t *autoSettleTransfer, a *autoSettleAttribution) *autoSettleDecision {
+	if hash := p.svc.usdtAutoSettler.unrecordedVerdict(a.order.ID); hash != "" {
+		d := skipDecision("ALREADY_MANUAL", "transfer "+hash+" already sent this order to an admin", a.order.ID)
+		return &d
+	}
 	if !p.now().Before(t.deadline()) {
 		d := skipDecision("RETRY_TIMED_OUT", "not settled within three hours of the transfer", a.order.ID)
 		return &d
@@ -732,6 +750,12 @@ func (p *autoSettlePass) settle(ctx context.Context, t *autoSettleTransfer, c au
 		expired:      func() bool { return !p.now().Before(t.deadline()) },
 	})
 	if err != nil {
+		// Somebody else may have settled the order while this waited for the lock.
+		if cur, getErr := p.svc.entClient.PaymentOrder.Get(ctx, c.order.ID); getErr != nil {
+			return retryDecision("reload order: "+getErr.Error(), c.order.ID)
+		} else if !manualSettleAllowedStatus(cur.Status) {
+			return p.settledMeanwhile(ctx, t, cur)
+		}
 		switch infraerrors.Reason(err) {
 		case reviewPendingReason:
 			return skipDecision(reviewPendingReason, err.Error(), c.order.ID)

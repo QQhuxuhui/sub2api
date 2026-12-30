@@ -608,7 +608,7 @@ func TestAutoSettleReceiptWithoutOurAddressIsKept(t *testing.T) {
 	}
 }
 
-func TestAutoSettleOrderPaidWhileVerifying(t *testing.T) {
+func TestAutoSettleOrderPaidMeanwhile(t *testing.T) {
 	for name, tc := range map[string]struct {
 		hash, settledBy string
 		reported        bool
@@ -617,10 +617,10 @@ func TestAutoSettleOrderPaidWhileVerifying(t *testing.T) {
 		"by an admin with this transfer":    {autoSettleTxHash, "manual", false},
 		"by the gateway":                    {"", "", false},
 	} {
-		t.Run(name, func(t *testing.T) {
-			f, o := expiredOrderAndTransfer(t)
-			newIncomingScanner = func(map[string][]string) incomingScanner {
-				return &reviewRaisingScanner{f.scanner, func() {
+		for _, when := range []string{"while verifying", "while waiting for the lock"} {
+			t.Run(name+" "+when, func(t *testing.T) {
+				f, o := expiredOrderAndTransfer(t)
+				pay := func() {
 					ctx := context.Background()
 					snapshot := map[string]any{}
 					for k, v := range o.ProviderSnapshot {
@@ -632,18 +632,72 @@ func TestAutoSettleOrderPaidWhileVerifying(t *testing.T) {
 							SetSource(claimSourceManual).Exec(ctx))
 					}
 					require.NoError(t, f.client.PaymentOrder.UpdateOneID(o.ID).SetStatus(OrderStatusCompleted).SetProviderSnapshot(snapshot).Exec(ctx))
-				}}
+				}
+				settled := 0
+				if when == "while verifying" {
+					newIncomingScanner = func(map[string][]string) incomingScanner { return &reviewRaisingScanner{f.scanner, pay} }
+					settled = f.run()
+				} else {
+					paymentSettlementTestGate <- struct{}{}
+					done := make(chan int, 1)
+					go func() {
+						n, _ := f.svc.AutoSettleUSDTTransfers(context.Background())
+						done <- n
+					}()
+					time.Sleep(300 * time.Millisecond)
+					require.Empty(t, done, "the pass waits for the lock")
+					pay()
+					<-paymentSettlementTestGate
+					settled = <-done
+				}
+				require.Equal(t, 0, settled)
+				require.Zero(t, f.userRepo.getByIDUser.Balance)
+				logs := f.audits(o.ID, auditActionAutoSkipped)
+				if tc.reported {
+					require.Len(t, logs, 1)
+					require.Contains(t, logs[0].Detail, "MULTIPLE_TRANSFERS")
+				} else {
+					require.Empty(t, logs)
+				}
+				require.Empty(t, f.queue().transfers)
+			})
+		}
+	}
+}
+
+// The verdict's own transfer went to an address or network the instance has
+// dropped since, so no pass looks at it any more.
+func TestAutoSettleUnrecordedVerdictSurvivesConfigChange(t *testing.T) {
+	for _, change := range []string{"address", "network"} {
+		t.Run(change, func(t *testing.T) {
+			f, o := expiredOrderAndTransfer(t)
+			broken := true
+			f.client.PaymentAuditLog.Use(func(next dbent.Mutator) dbent.Mutator {
+				return dbent.MutateFunc(func(ctx context.Context, m dbent.Mutation) (dbent.Value, error) {
+					if action, _ := m.Field("action"); broken && action == auditActionAutoSkipped {
+						return nil, errors.New("database unavailable")
+					}
+					return next.Mutate(ctx, m)
+				})
+			})
+			old := &autoSettleTransfer{
+				hash: txHash("0a")[2:], network: "binance", token: "USDT", to: regressionAddressB, amount: decimal.NewFromInt(150),
+				blockTime: f.now.Add(-3 * time.Hour), lastReason: "gateway quote unavailable", lastOrders: []int64{o.ID},
 			}
+			q := f.queue()
+			if change == "network" {
+				old.network = "polygon"
+				q = f.svc.usdtAutoSettler.queueFor(f.instance + "/polygon")
+			}
+			q.transfers[old.hash] = old
 			require.Equal(t, 0, f.run())
-			require.Zero(t, f.userRepo.getByIDUser.Balance)
-			logs := f.audits(o.ID, auditActionAutoSkipped)
-			if tc.reported {
-				require.Len(t, logs, 1)
-				require.Contains(t, logs[0].Detail, "MULTIPLE_TRANSFERS")
-			} else {
-				require.Empty(t, logs)
-			}
-			require.Empty(t, f.queue().transfers)
+			require.Equal(t, OrderStatusExpired, f.reload(o.ID).Status)
+
+			broken = false
+			require.Equal(t, 0, f.run())
+			require.Equal(t, OrderStatusExpired, f.reload(o.ID).Status)
+			require.Len(t, f.audits(o.ID, auditActionAutoSkipped), 2)
+			require.Empty(t, q.transfers)
 		})
 	}
 }
