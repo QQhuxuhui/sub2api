@@ -72,6 +72,7 @@ type openAIStreamPreludeStandard struct {
 	complete  bool   // that keepalive has its data already
 	skipping  bool   // the current event is a keepalive begun before the opening: drop it
 	passing   bool   // passing the current event up to its blank line
+	dropping  bool   // while passing: it is a keepalive already answered for
 }
 
 func (s *openAIStreamPreludeStandard) take() int {
@@ -164,6 +165,27 @@ func startsOpenAIStreamEvent(line []byte) bool {
 	return eventType != "" && eventType != "keepalive"
 }
 
+// startsOpenAIStreamData reports whether data after a keepalive's complete data
+// is an event of its own rather than one more line of the keepalive's.
+func startsOpenAIStreamData(data []byte) bool {
+	data = bytes.TrimSpace(data)
+	return bytes.HasPrefix(data, []byte("{")) || bytes.Equal(data, []byte("[DONE]"))
+}
+
+// oversizedKeepalive reports whether the event that outgrew the limit with part
+// is a keepalive. The line it outgrew it in may be incomplete.
+func (s *openAIStreamPreludeStandard) oversizedKeepalive(part []byte) bool {
+	line := s.frame[s.lineStart:]
+	if len(line) == 0 {
+		line = part
+	}
+	if s.keepalive {
+		return !startsOpenAIStreamEvent(line)
+	}
+	value, isData := bytes.CutPrefix(line, []byte("data:"))
+	return s.lineStart == 0 && isData && gjson.GetBytes(value, "type").String() == "keepalive"
+}
+
 // dropBrokenKeepalive forgets a keepalive event that broke off, when the line
 // just completed starts another one.
 func (s *openAIStreamPreludeStandard) dropBrokenKeepalive() {
@@ -174,7 +196,7 @@ func (s *openAIStreamPreludeStandard) dropBrokenKeepalive() {
 		s.keepalive = firstbyte.IsSSEHeartbeatOnly(line)
 	case !s.keepalive:
 		return
-	case startsOpenAIStreamEvent(line) || isData && s.complete:
+	case startsOpenAIStreamEvent(line) || isData && s.complete && startsOpenAIStreamData(data):
 		s.frame = s.frame[:copy(s.frame, line)]
 		s.skipping = false
 		s.keepalive = firstbyte.IsSSEHeartbeatOnly(s.frame)
@@ -207,17 +229,31 @@ func (s *openAIStreamPreludeStandard) feed(p []byte, emit func([]byte)) (real bo
 		}
 		switch {
 		case s.passing:
-			emit(part)
+			if !s.dropping {
+				emit(part)
+			}
 			s.passing = !frameEnd
+			s.dropping = s.dropping && s.passing
 		case ended && len(s.frame) == 0 && part[0] == ':':
 			emit(part) // a comment between events goes out at once
 		case len(s.frame)+len(part) > openAIStreamPreludeFrameMax:
 			slog.Warn("openai_stream_prelude.frame_too_large", "buffered", len(s.frame), "bytes", len(part))
-			if len(s.frame) > 0 && !s.skipping {
-				emit(s.frame)
+			if s.oversizedKeepalive(part) {
+				if !s.skipping {
+					emit(s.event(s.early))
+				}
+				s.dropping = !frameEnd
+			} else {
+				rest := s.frame
+				if s.keepalive { // one that broke off before this event
+					rest = s.frame[s.lineStart:]
+				}
+				if len(rest) > 0 {
+					emit(rest)
+				}
+				emit(part)
+				real = true
 			}
-			emit(part)
-			real = true
 			s.resetFrame()
 			s.frame, s.passing = nil, !frameEnd
 		default:

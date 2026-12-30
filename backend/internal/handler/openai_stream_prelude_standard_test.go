@@ -265,7 +265,8 @@ func TestStandardOpening_KeepaliveWithOddData(t *testing.T) {
 	old := openAIStreamPreludeHeartbeat
 	openAIStreamPreludeHeartbeat = 10 * time.Millisecond
 	t.Cleanup(func() { openAIStreamPreludeHeartbeat = old })
-	for _, data := range []string{"data: ping\n", "data:\n", "data: null\n", "data: {}\n", "data: {\"type\":\"keepalive\"}\n", ""} {
+	for _, data := range []string{"data: ping\n", "data:\n", "data: null\n", "data: {}\n", "data: {\"type\":\"keepalive\"}\n", "",
+		"data: null\ndata: ping\n", "data: {}\ndata: ping\ndata: pong\n", "data: 1\ndata: 2\n", "data: ping\ndata: null\n"} {
 		for _, size := range []int{1, 7, 1 << 20} {
 			frame := "event: keepalive\n" + data + "\n"
 			body := serveStandard(t, func(c *gin.Context) {
@@ -597,4 +598,66 @@ func TestStandardOpening_HugeEventIsNotGathered(t *testing.T) {
 		out, _ := feedStandard(s, []byte("data: {\"type\":\"y\"}\n\n"))
 		require.Equal(t, "data: {\"type\":\"y\",\"sequence_number\":3}\n\n", string(out))
 	}
+}
+
+// A keepalive over the limit is answered with one early event, whatever way it
+// is written, and is neither output nor in the way of the next event.
+func TestStandardOpening_HugeKeepalive(t *testing.T) {
+	old := openAIStreamPreludeFrameMax
+	openAIStreamPreludeFrameMax = 256
+	t.Cleanup(func() { openAIStreamPreludeFrameMax = old })
+	pad := strings.Repeat("x", 300)
+	const next = "data: {\"type\":\"y\"}\n\n"
+	const want = "event: response.custom\ndata: {\"type\":\"response.custom\",\"sequence_number\":3}\n\n"
+	const wantNext = "data: {\"type\":\"y\",\"sequence_number\":4}\n\n"
+	for _, frame := range []string{
+		"event: keepalive\ndata: " + pad + "\n\n",
+		"event: keepalive\ndata: {}\ndata: " + pad + "\n\n",
+		"event: keepalive\ndata: " + pad + "\ndata: more\n\n",
+		"event: keepalive\ndata: " + strings.Repeat("x", 256-len("event: keepalive\ndata: \n")) + "\n\n",
+		"data: {\"type\":\"keepalive\",\"pad\":\"" + pad + "\"}\n\n",
+	} {
+		for _, size := range []int{1, 50, 1 << 20} {
+			s := &openAIStreamPreludeStandard{}
+			s.opening("gpt-6.1", "response.custom")
+			var out []byte
+			for rest := frame; rest != ""; {
+				n := min(size, len(rest))
+				got, real := feedStandard(s, []byte(rest[:n]))
+				require.False(t, real, frame)
+				out = append(out, got...)
+				rest = rest[n:]
+			}
+			require.Equal(t, want, string(out), "%q by %d", frame, size)
+			got, real := feedStandard(s, []byte(next))
+			require.True(t, real)
+			require.Equal(t, wantNext, string(got))
+		}
+	}
+	// Broken off before a huge event of the next account: that one is kept.
+	for _, broken := range []string{"event: keepalive\n", "event: keepalive\ndata: {}\n"} {
+		huge := "data: {\"type\":\"z\",\"pad\":\"" + pad + "\"}\n\n"
+		for _, size := range []int{50, 1 << 20} {
+			s := &openAIStreamPreludeStandard{}
+			s.opening("gpt-6.1", "response.custom")
+			var out []byte
+			var output bool
+			for rest := broken + huge; rest != ""; {
+				n := min(size, len(rest))
+				got, real := feedStandard(s, []byte(rest[:n]))
+				output = output || real
+				out = append(out, got...)
+				rest = rest[n:]
+			}
+			require.True(t, output)
+			require.Equal(t, huge, string(out))
+		}
+	}
+	// Begun before the opening, it was dropped already: no event for the rest.
+	s := &openAIStreamPreludeStandard{}
+	require.Empty(t, s.dropKeepalives([]byte("event: keepalive\n")))
+	s.opening("gpt-6.1", "response.custom")
+	got, real := feedStandard(s, []byte("data: "+pad+"\n\n"))
+	require.False(t, real)
+	require.Empty(t, string(got))
 }
