@@ -88,6 +88,8 @@ type autoSettleTransfer struct {
 	// Why the last pass could not decide, for the audit line on expiry.
 	lastReason string
 	lastOrders []int64
+	// A verdict that could not be written yet. It stands until it is.
+	unrecorded *autoSettleDecision
 }
 
 func (t *autoSettleTransfer) deadline() time.Time { return t.blockTime.Add(autoSettleTransferTTL) }
@@ -205,6 +207,7 @@ func (s *PaymentService) autoSettleInstance(ctx context.Context, a *usdtAutoSett
 		all:       all,
 		orders:    relevant,
 		targets:   map[int64]*payment.OnChainSettlementTarget{},
+		targetErr: map[int64]error{},
 		gateway:   map[string][]payment.GatewayOrder{},
 		now:       a.now,
 		addresses: addresses,
@@ -228,12 +231,13 @@ func (s *PaymentService) autoSettleInstance(ctx context.Context, a *usdtAutoSett
 		case autoSettleDrop:
 			delete(q.transfers, h)
 		case autoSettleSkip:
-			delete(q.transfers, h)
-			q.skipped[h] = struct{}{}
-			recordAutoSettleSkip(ctx, s, t, decision)
+			q.giveToAdmin(ctx, s, t, decision)
 		case autoSettleRetry:
 			if decision.reason != "" {
-				t.lastReason, t.lastOrders = decision.reason, decision.orderIDs
+				t.lastReason = decision.reason
+				if len(decision.orderIDs) > 0 {
+					t.lastOrders = decision.orderIDs
+				}
 				slog.Info("[USDTAutoSettle] transfer deferred", "tx", h, "reason", decision.reason, "orders", decision.orderIDs)
 			}
 		}
@@ -339,10 +343,14 @@ func (a *usdtAutoSettler) expire(ctx context.Context, s *PaymentService) {
 			if now.Before(t.deadline()) {
 				continue
 			}
-			delete(q.transfers, h)
 			slog.Warn("[USDTAutoSettle] transfer left unsettled", "tx", h, "amount", t.amount.String(), "reason", t.lastReason)
-			if t.lastReason != "" && len(t.lastOrders) > 0 {
-				recordAutoSettleSkip(ctx, s, t, skipDecision("RETRY_TIMED_OUT", t.lastReason, t.lastOrders...))
+			switch {
+			case t.unrecorded != nil:
+				q.giveToAdmin(ctx, s, t, *t.unrecorded)
+			case t.lastReason != "" && len(t.lastOrders) > 0:
+				q.giveToAdmin(ctx, s, t, skipDecision("RETRY_TIMED_OUT", t.lastReason, t.lastOrders...))
+			default:
+				delete(q.transfers, h)
 			}
 		}
 		if len(q.skipped) > 10000 {
@@ -351,27 +359,47 @@ func (a *usdtAutoSettler) expire(ctx context.Context, s *PaymentService) {
 	}
 }
 
+// giveToAdmin ends the automatic handling of a transfer. The audit lines are
+// what keeps its orders manual later on, so until they are written the transfer
+// stays queued with its verdict and holds those orders back itself.
+func (q *autoSettleQueue) giveToAdmin(ctx context.Context, s *PaymentService, t *autoSettleTransfer, d autoSettleDecision) {
+	if err := recordAutoSettleSkip(ctx, s, t, d); err != nil {
+		slog.Error("[USDTAutoSettle] could not record the manual decision, will retry", "tx", t.hash, "orders", d.orderIDs, "error", err)
+		t.unrecorded = &d
+		return
+	}
+	delete(q.transfers, t.hash)
+	q.skipped[t.hash] = struct{}{}
+}
+
 // recordAutoSettleSkip writes one audit line per candidate order so the admin sees in
 // the order history why a payment was not settled automatically. It must not be
 // lost to the pass running out of time.
-func recordAutoSettleSkip(ctx context.Context, s *PaymentService, t *autoSettleTransfer, d autoSettleDecision) {
+func recordAutoSettleSkip(ctx context.Context, s *PaymentService, t *autoSettleTransfer, d autoSettleDecision) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	slog.Warn("[USDTAutoSettle] transfer needs manual settlement", "tx", t.hash, "amount", t.amount.String(), "reason", d.reason, "orders", d.orderIDs)
+	var errs []error
 	for _, id := range d.orderIDs {
 		// A restart rescans recent blocks; report each transfer once.
-		if reported, err := autoSettleSkipExists(ctx, s.entClient, id, t.hash); err == nil && reported {
+		reported, err := autoSettleSkipExists(ctx, s.entClient, id, t.hash)
+		if err != nil {
+			errs = append(errs, err)
 			continue
 		}
-		s.writeAuditLog(ctx, id, auditActionAutoSkipped, autoSettleOperator, map[string]any{
+		if reported {
+			continue
+		}
+		errs = append(errs, writePaymentAudit(ctx, s.entClient, id, auditActionAutoSkipped, autoSettleOperator, map[string]any{
 			"txHash":         t.hash,
 			"network":        t.network,
 			"receivedAmount": t.amount.String(),
 			"blockTime":      t.blockTime.UTC().Format(time.RFC3339),
 			"reason":         d.reason,
 			"detail":         d.detail,
-		})
+		}))
 	}
+	return errors.Join(errs...)
 }
 
 type autoSettleDecisionKind int
@@ -409,6 +437,7 @@ type autoSettlePass struct {
 	all          []*dbent.PaymentOrder
 	orders       []*dbent.PaymentOrder
 	targets      map[int64]*payment.OnChainSettlementTarget
+	targetErr    map[int64]error
 	gateway      map[string][]payment.GatewayOrder
 	gatewaySince map[string]time.Time
 	now          func() time.Time
@@ -522,6 +551,9 @@ func (p *autoSettlePass) attribute(ctx context.Context, t *autoSettleTransfer) (
 	} else if usedBy != "" {
 		return nil, autoSettleDecision{kind: autoSettleDrop}
 	}
+	if t.unrecorded != nil {
+		return nil, *t.unrecorded
+	}
 
 	candidates, undecided := p.candidates(ctx, t)
 	if undecided != nil {
@@ -591,22 +623,31 @@ func (p *autoSettlePass) obstacle(ctx context.Context, t *autoSettleTransfer, a 
 }
 
 // candidates lists the orders whose window and amount fit the transfer. An
-// order whose quote cannot be read might be one of them, so it blocks a verdict.
+// order whose quote cannot be read might be one of them, so it blocks a verdict;
+// the verdict still names every order that does fit, for the trace on expiry.
 func (p *autoSettlePass) candidates(ctx context.Context, t *autoSettleTransfer) ([]autoSettleCandidate, *autoSettleDecision) {
 	var out []autoSettleCandidate
+	var blocked *autoSettleDecision
+	block := func(o *dbent.PaymentOrder, reason string) {
+		if blocked == nil {
+			d := retryDecision(reason)
+			blocked = &d
+		}
+		blocked.orderIDs = append(blocked.orderIDs, o.ID)
+	}
 	for _, o := range p.orders {
 		if !inAutoSettleWindow(o, t) {
 			continue
 		}
 		target, err := p.target(ctx, o)
 		if err != nil {
-			d := retryDecision(fmt.Sprintf("gateway quote of order %d unavailable: %v", o.ID, err), o.ID)
-			return nil, &d
+			block(o, fmt.Sprintf("gateway quote of order %d unavailable: %v", o.ID, err))
+			continue
 		}
 		expected, err := decimal.NewFromString(strings.TrimSpace(target.ExpectedAmount))
 		if err != nil || !expected.IsPositive() || strings.TrimSpace(target.Network) == "" || strings.TrimSpace(target.Token) == "" {
-			d := retryDecision(fmt.Sprintf("gateway quote of order %d is incomplete", o.ID), o.ID)
-			return nil, &d
+			block(o, fmt.Sprintf("gateway quote of order %d is incomplete", o.ID))
+			continue
 		}
 		if chainverify.NormalizeNetwork(target.Network) != t.network || !strings.EqualFold(target.Token, t.token) {
 			continue
@@ -614,6 +655,12 @@ func (p *autoSettlePass) candidates(ctx context.Context, t *autoSettleTransfer) 
 		if withinAutoSettleTolerance(t.amount, expected) {
 			out = append(out, autoSettleCandidate{order: o, target: target, expected: expected})
 		}
+	}
+	if blocked != nil {
+		for _, c := range out {
+			blocked.orderIDs = append(blocked.orderIDs, c.order.ID)
+		}
+		return nil, blocked
 	}
 	return out, nil
 }
@@ -685,8 +732,16 @@ func (p *autoSettlePass) target(ctx context.Context, o *dbent.PaymentOrder) (*pa
 	if t, ok := p.targets[o.ID]; ok {
 		return t, nil
 	}
+	// One failure per order and pass; a slow gateway must not eat the pass.
+	if err, ok := p.targetErr[o.ID]; ok {
+		return nil, err
+	}
 	t, err := p.settler.OnChainSettlementTarget(ctx, strings.TrimSpace(o.PaymentTradeNo))
 	if err != nil {
+		if p.targetErr == nil {
+			p.targetErr = map[int64]error{}
+		}
+		p.targetErr[o.ID] = err
 		return nil, err
 	}
 	p.targets[o.ID] = t

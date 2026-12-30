@@ -5,6 +5,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -382,6 +383,85 @@ func TestAutoSettleWaitsForAnUncheckedRival(t *testing.T) {
 	f.provider.targets["trade-b"] = quote
 	require.Equal(t, 0, f.run())
 	require.Len(t, f.audits(o.ID, auditActionAutoSkipped), 2)
+}
+
+// The rival gives up first; the order it may have paid must not be credited for
+// the younger transfer afterwards.
+func TestAutoSettleTimedOutRivalStillDisputesTheOrder(t *testing.T) {
+	f := newAutoSettleFixture(t)
+	start := f.now.Add(-20 * time.Minute)
+	o := f.order("a@example.com", OrderStatusExpired, "trade-a", "150", "150", start)
+	broken := f.order("b@example.com", OrderStatusExpired, "trade-b", "20", "20", start.Add(-127*time.Minute))
+	delete(f.provider.targets, "trade-b")
+	f.transfer(txHash("0a"), "150", start.Add(time.Minute), 900)
+	f.transfer(txHash("0b"), "150", start.Add(6*time.Minute), 901)
+	require.Equal(t, 0, f.run())
+	require.Empty(t, f.audits(o.ID, auditActionAutoSkipped))
+
+	f.now = start.Add(181*time.Minute + time.Second)
+	require.Equal(t, 0, f.run())
+	require.Equal(t, OrderStatusExpired, f.reload(o.ID).Status)
+	require.Len(t, f.audits(broken.ID, auditActionAutoSkipped), 1)
+	logs := f.audits(o.ID, auditActionAutoSkipped)
+	require.Len(t, logs, 2)
+	require.Contains(t, logs[0].Detail, "RETRY_TIMED_OUT")
+	require.Contains(t, logs[1].Detail, "ALREADY_MANUAL")
+}
+
+// The audit line is the only lasting record of the verdict, so a failed write
+// must neither lose it nor let another transfer through.
+func TestAutoSettleVerdictSurvivesFailedAuditWrites(t *testing.T) {
+	setup := func(t *testing.T) (*autoSettleFixture, *dbent.PaymentOrder, *bool) {
+		f := newAutoSettleFixture(t)
+		broken := true
+		f.client.PaymentAuditLog.Use(func(next dbent.Mutator) dbent.Mutator {
+			return dbent.MutateFunc(func(ctx context.Context, m dbent.Mutation) (dbent.Value, error) {
+				if action, _ := m.Field("action"); broken && action == auditActionAutoSkipped {
+					return nil, errors.New("database unavailable")
+				}
+				return next.Mutate(ctx, m)
+			})
+		})
+		o := f.order("a@example.com", OrderStatusExpired, "trade-a", "150", "150", f.now.Add(-30*time.Minute))
+		return f, o, &broken
+	}
+	t.Run("several transfers", func(t *testing.T) {
+		f, o, broken := setup(t)
+		f.transfer(txHash("0a"), "150", f.now.Add(-26*time.Minute), 900)
+		f.transfer(txHash("0b"), "150", f.now.Add(-25*time.Minute), 901)
+		require.Equal(t, 0, f.run())
+		require.Len(t, f.queue().transfers, 2)
+
+		// Only one of them left, and a third one arriving.
+		delete(f.queue().transfers, txHash("0b")[2:])
+		f.transfer(txHash("0c"), "150", f.now.Add(-24*time.Minute), 1001)
+		f.scanner.head = 1100
+		require.Equal(t, 0, f.run())
+		require.Equal(t, OrderStatusExpired, f.reload(o.ID).Status)
+
+		*broken = false
+		require.Equal(t, 0, f.run())
+		require.Equal(t, OrderStatusExpired, f.reload(o.ID).Status)
+		require.Len(t, f.audits(o.ID, auditActionAutoSkipped), 2)
+		require.Empty(t, f.queue().transfers)
+	})
+	t.Run("on expiry", func(t *testing.T) {
+		f, o, broken := setup(t)
+		f.transfer(txHash("0a"), "150", f.now.Add(-26*time.Minute), 900)
+		f.provider.gatewayErr = errors.New("gateway down")
+		require.Equal(t, 0, f.run())
+		f.advance(3 * time.Hour)
+		require.Equal(t, 0, f.run())
+		require.Len(t, f.queue().transfers, 1)
+		*broken = false
+		f.provider.gatewayErr = nil
+		require.Equal(t, 0, f.run())
+		require.Equal(t, OrderStatusExpired, f.reload(o.ID).Status)
+		logs := f.audits(o.ID, auditActionAutoSkipped)
+		require.Len(t, logs, 1)
+		require.Contains(t, logs[0].Detail, "RETRY_TIMED_OUT")
+		require.Empty(t, f.queue().transfers)
+	})
 }
 
 func TestAutoSettleReceiptMustEqualTheScan(t *testing.T) {
