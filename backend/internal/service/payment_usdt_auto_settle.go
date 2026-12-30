@@ -180,13 +180,9 @@ func (s *PaymentService) autoSettleInstance(ctx context.Context, a *usdtAutoSett
 	if err != nil {
 		return 0, fmt.Errorf("query candidate orders: %w", err)
 	}
-	var orders, relevant []*dbent.PaymentOrder
+	var relevant []*dbent.PaymentOrder
 	for _, o := range all {
-		if strings.TrimSpace(o.PaymentTradeNo) == "" {
-			continue // the payer was never given anything to pay
-		}
-		orders = append(orders, o)
-		if orderUSDTQuote(o) != nil && (manualSettleAllowedStatus(o.Status) || PaymentOrderSettledBy(o) != "") {
+		if strings.TrimSpace(o.PaymentTradeNo) != "" && orderUSDTQuote(o) != nil && (manualSettleAllowedStatus(o.Status) || PaymentOrderSettledBy(o) != "") {
 			relevant = append(relevant, o)
 		}
 	}
@@ -206,7 +202,7 @@ func (s *PaymentService) autoSettleInstance(ctx context.Context, a *usdtAutoSett
 		settler:   settler,
 		ledger:    ledger,
 		scanner:   scanner,
-		all:       orders,
+		all:       all,
 		orders:    relevant,
 		targets:   map[int64]*payment.OnChainSettlementTarget{},
 		gateway:   map[string][]payment.GatewayOrder{},
@@ -404,8 +400,8 @@ type autoSettlePass struct {
 	settler payment.OnChainSettlementProvider
 	ledger  payment.GatewayLedgerProvider
 	scanner incomingScanner
-	// all holds every recent order of the instance that could be paid; orders
-	// the USDT-quoted ones still unpaid or already settled from chain data.
+	// all holds every recent order of the instance, whatever became of it;
+	// orders the USDT-quoted ones still unpaid or already settled from chain data.
 	all          []*dbent.PaymentOrder
 	orders       []*dbent.PaymentOrder
 	targets      map[int64]*payment.OnChainSettlementTarget
@@ -439,17 +435,18 @@ func inAutoSettleWindow(o *dbent.PaymentOrder, t *autoSettleTransfer) bool {
 	return createdBeforeTransfer(o, t) && !t.blockTime.After(o.ExpiresAt.Add(autoSettleGraceAfterExpiry))
 }
 
-// decide attributes every transfer first and settles afterwards, so that two
-// transfers pointing at one order are seen together whatever their hashes.
+// decide attributes every transfer first and only then checks whether it may be
+// credited, so that two transfers pointing at one order are seen together
+// whatever their hashes and even if one of them could not be credited anyway.
 func (p *autoSettlePass) decide(ctx context.Context, q *autoSettleQueue, hashes []string) map[string]autoSettleDecision {
 	decisions := make(map[string]autoSettleDecision, len(hashes))
-	chosen := map[string]autoSettleCandidate{}
+	chosen := map[string]*autoSettleAttribution{}
 	byOrder := map[int64][]string{}
 	var undecided []*autoSettleTransfer
 	for _, h := range hashes {
 		c, decision := p.attribute(ctx, q.transfers[h])
 		if c != nil {
-			chosen[h] = *c
+			chosen[h] = c
 			byOrder[c.order.ID] = append(byOrder[c.order.ID], h)
 			continue
 		}
@@ -467,11 +464,15 @@ func (p *autoSettlePass) decide(ctx context.Context, q *autoSettleQueue, hashes 
 			decisions[h] = skipDecision("MULTIPLE_TRANSFERS", "several transfers match this order: "+strings.Join(rivals, ", "), c.order.ID)
 			continue
 		}
-		if other := undecidedRival(undecided, c); other != "" {
+		if other := undecidedRival(undecided, c.autoSettleCandidate); other != "" {
 			decisions[h] = retryDecision("transfer "+other+" could not be checked and may pay the same order", c.order.ID)
 			continue
 		}
-		decisions[h] = p.settle(ctx, q.transfers[h], c)
+		if obstacle := p.obstacle(ctx, q.transfers[h], c); obstacle != nil {
+			decisions[h] = *obstacle
+			continue
+		}
+		decisions[h] = p.settle(ctx, q.transfers[h], c.autoSettleCandidate)
 	}
 	return decisions
 }
@@ -485,9 +486,17 @@ func undecidedRival(undecided []*autoSettleTransfer, c autoSettleCandidate) stri
 	return ""
 }
 
+// autoSettleAttribution is the order a transfer pays, with what was read to
+// find it.
+type autoSettleAttribution struct {
+	autoSettleCandidate
+	candidates    []autoSettleCandidate
+	gatewayOrders []payment.GatewayOrder
+}
+
 // attribute finds the one order a transfer pays. It returns either that order
 // or the decision to take without one.
-func (p *autoSettlePass) attribute(ctx context.Context, t *autoSettleTransfer) (*autoSettleCandidate, autoSettleDecision) {
+func (p *autoSettlePass) attribute(ctx context.Context, t *autoSettleTransfer) (*autoSettleAttribution, autoSettleDecision) {
 	if usedBy, err := p.svc.orderUsingTxHash(ctx, t.hash); err != nil {
 		return nil, retryDecision("claim lookup failed: " + err.Error())
 	} else if usedBy != "" {
@@ -546,16 +555,19 @@ func (p *autoSettlePass) attribute(ctx context.Context, t *autoSettleTransfer) (
 	if !manualSettleAllowedStatus(chosen.order.Status) {
 		return nil, skipDecision("MULTIPLE_TRANSFERS", "this order was already settled by another transfer", chosen.order.ID)
 	}
-	if decision := p.gatewayConflict(t, candidates, chosen, gatewayOrders); decision != nil {
-		return nil, *decision
+	return &autoSettleAttribution{chosen, candidates, gatewayOrders}, autoSettleDecision{}
+}
+
+// obstacle reports why an attributed transfer may not be credited, or nil.
+func (p *autoSettlePass) obstacle(ctx context.Context, t *autoSettleTransfer, a *autoSettleAttribution) *autoSettleDecision {
+	if decision := p.gatewayConflict(t, a.candidates, a.autoSettleCandidate, a.gatewayOrders); decision != nil {
+		return decision
 	}
-	if reason := gatewayEvidenceProblem(t, chosen, gatewayOrders); reason != "" {
-		return nil, retryDecision(reason, chosen.order.ID)
+	if reason := gatewayEvidenceProblem(t, a.autoSettleCandidate, a.gatewayOrders); reason != "" {
+		d := retryDecision(reason, a.order.ID)
+		return &d
 	}
-	if decision := p.ambushGuard(ctx, t, chosen); decision != nil {
-		return nil, *decision
-	}
-	return &chosen, autoSettleDecision{}
+	return p.ambushGuard(ctx, t, a.autoSettleCandidate)
 }
 
 // candidates lists the orders whose window and amount fit the transfer. An

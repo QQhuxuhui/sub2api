@@ -211,6 +211,29 @@ func TestAutoSettleSeveralTransfersForOneOrderGoToAnAdmin(t *testing.T) {
 	}
 }
 
+// One of the two could not be credited on its own; the order is still disputed.
+func TestAutoSettleLateSecondTransferStillDisputesTheOrder(t *testing.T) {
+	for _, late := range []string{"0a", "0b"} {
+		t.Run("late "+late, func(t *testing.T) {
+			f := newAutoSettleFixture(t)
+			o := f.order("a@example.com", OrderStatusExpired, "trade-a", "150", "150", f.now.Add(-40*time.Minute))
+			for _, h := range []string{"0a", "0b"} {
+				at := f.now.Add(-35 * time.Minute)
+				if h == late {
+					at = f.now.Add(-19 * time.Minute)
+				}
+				f.transfer(txHash(h), "150", at, 900)
+			}
+			require.Equal(t, 0, f.run())
+			require.Equal(t, OrderStatusExpired, f.reload(o.ID).Status)
+			logs := f.audits(o.ID, auditActionAutoSkipped)
+			require.Len(t, logs, 2)
+			require.Contains(t, logs[0].Detail, "MULTIPLE_TRANSFERS")
+			require.Contains(t, logs[1].Detail, "MULTIPLE_TRANSFERS")
+		})
+	}
+}
+
 func TestAutoSettleTwoOrdersTwoTransfers(t *testing.T) {
 	t.Run("pay, order again, pay", func(t *testing.T) {
 		f := newAutoSettleFixture(t)
@@ -359,6 +382,12 @@ func TestAutoSettleAmbushGuard(t *testing.T) {
 	t.Run("only the latest order counts", func(t *testing.T) {
 		f, o := expiredOrderAndTransfer(t)
 		f.order("a@example.com", OrderStatusCancelled, "trade-next", "300", "300", f.now.Add(-29*time.Minute))
+		f.requireSkip(o, "NOT_LATEST_ORDER")
+	})
+	t.Run("a later order that never reached the gateway counts too", func(t *testing.T) {
+		f, o := expiredOrderAndTransfer(t)
+		failed := f.order("a@example.com", OrderStatusFailed, "trade-failed", "300", "300", f.now.Add(-29*time.Minute))
+		require.NoError(t, f.client.PaymentOrder.UpdateOneID(failed.ID).SetPaymentTradeNo("").Exec(context.Background()))
 		f.requireSkip(o, "NOT_LATEST_ORDER")
 	})
 	t.Run("same second", func(t *testing.T) {
